@@ -13,6 +13,8 @@ This repository contains no game files, no game code, no keys and no console or 
 
 ## Measured gains
 
+Every change behind these numbers, by resource (CPU, GPU, RAM, VRAM), with its switch, its measurement and what was tried and left out: **[docs/performance.md](docs/performance.md)**.
+
 Setup: first cutscene, 2560x1440 native (`VICTORY_OUTPUT=2560x1440`, `VICTORY_RENDER_SCALE=1.0`), Series X profile. RTX 5080, Ryzen 7 9800X3D, 31 GB of RAM, Windows 11. The fps figures come from the game's own frame counter.
 
 | Build | fps over the scene | Median second | Low (10th percentile) |
