@@ -5413,10 +5413,37 @@ impl<'a> Lower<'a> {
     /// keeps for its barriers ([`Self::partial_active`]).
     fn memory_guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
         let g = self.guard(b, i)?;
-        Ok(match (g, self.partial_active) {
+        Ok(self.active_guard(g))
+    }
+
+    /// A lane guard with [`Self::partial_active`] as well: the threads a split wave64
+    /// group keeps alive for its barriers that were never launched are outside EXEC on
+    /// the console, so cross-lane reads (first lane, swizzle, permute, DPP, permlane) must
+    /// not take their values. (After upstream LooperSalty/AnyXboxX 91919d3b, Mauro
+    /// Alvarez.)
+    fn active_guard(&mut self, guard: Option<V>) -> Option<V> {
+        match (guard, self.partial_active) {
             (Some(g), Some(a)) => Some(self.s.m.bin(self.cur, Bin::And, g, a)),
             (g, a) => g.or(a),
-        })
+        }
+    }
+
+    /// Whether host lane `src` (in `0..wave_size`) has `cond`, by `waveActiveBallot`.
+    fn lane_active(&mut self, cond: V, src: V) -> V {
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let mask = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+        let lo = self.s.m.extract(c, mask, 0);
+        let hi = self.s.m.extract(c, mask, 1);
+        let (k31, k32, one, zero) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(1), self.s.m.i32(0));
+        let lower = self.s.m.cmp(c, pred::IULT, src, k32);
+        let word = self.s.m.select(c, lower, lo, hi);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+        let bit = self.s.m.bin(c, Bin::And, bit, one);
+        self.s.m.cmp(c, pred::NE, bit, zero)
     }
 
     /// `on` (the lanes of a mask, at `at`) without the threads a partial final group keeps
@@ -5893,7 +5920,7 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
         let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
-        let Some(g) = guard else {
+        let Some(g) = self.active_guard(guard) else {
             return (first, self.s.m.bool(true));
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -6083,8 +6110,9 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            // A lane masked by EXEC contributes zero to another lane's swizzle.
-            let x = if let Some(g) = guard {
+            // A lane masked by EXEC (or never launched) contributes zero to another lane's
+            // swizzle.
+            let x = if let Some(g) = self.active_guard(guard) {
                 let zero = self.s.m.i32(0);
                 self.s.m.select(c, g, x, zero)
             } else {
@@ -6156,7 +6184,8 @@ impl<'a> Lower<'a> {
             } else {
                 src
             };
-            let x = match guard {
+            let enabled = self.active_guard(guard);
+            let x = match enabled {
                 Some(g) => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
@@ -6165,7 +6194,7 @@ impl<'a> Lower<'a> {
             };
             let r = if self.source_lanes() {
                 // (a source lane that left through a branch gives 0 too, `source_lanes`)
-                let (read, on) = self.read_lane_there(x, src, guard);
+                let (read, on) = self.read_lane_there(x, src, enabled);
                 let z = self.s.m.i32(0);
                 self.s.m.select(self.cur, on, read, z)
             } else {
@@ -9189,12 +9218,18 @@ impl<'a> Lower<'a> {
             // other hosts read the lanes as before.)
             self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else if self.source_lanes() {
-            let enabled = if fi { None } else { guard };
+            let enabled = if fi { None } else { self.active_guard(guard) };
             let (read, on) = self.read_lane_there(x, src, enabled);
             source = Some(on);
             read
         } else {
-            self.read_lane(x, src)
+            let read = self.read_lane(x, src);
+            // A never-launched tail lane of a split wave64 group is outside EXEC: with `fi`
+            // clear it reads as a source out of bounds would.
+            if !fi && let Some(a) = self.partial_active {
+                source = Some(self.lane_active(a, src));
+            }
+            read
         };
         let mut enable = None;
         if let Some(on) = source {
@@ -10090,7 +10125,7 @@ impl<'a> Lower<'a> {
                 } else {
                     // Ballot the console EXEC guard as well as the host's active
                     // invocations. Never shuffle from an inactive host lane.
-                    let enabled = guard.unwrap_or_else(|| self.s.m.bool(true));
+                    let enabled = self.active_guard(guard).unwrap_or_else(|| self.s.m.bool(true));
                     let i32t = self.s.t.i32;
                     let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
                     let mask = self.s.op(
@@ -10268,7 +10303,7 @@ impl<'a> Lower<'a> {
                         return Err("a first-lane read where not every lane runs");
                     }
                     let c = self.cur;
-                    if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
+                    if self.active_guard(guard).is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
                         // Every lane is in EXEC: the console's first lane is
                         // lane 0, which the lower half of every console wave
                         // has. No half needs to ask the other whether it has
