@@ -13,6 +13,10 @@
 //!
 //! `VICTORY_DLSS_MODE` picks the render scale ([`Mode`], Quality by default);
 //! the title is made to render at it (`victory_loader::resolution`).
+//! `VICTORY_DLSS_PRESET` picks the model, hinted for every mode before the
+//! feature is made ([`Preset`]): by default DLSS 4.5's second-generation
+//! transformer (preset M) where the model DLL has it (310.5.0 and later),
+//! else the DLL's own pick.
 
 #[cfg(test)]
 mod device_tests;
@@ -90,6 +94,115 @@ impl Mode {
             Mode::Performance => "Performance",
             Mode::UltraPerformance => "Ultra Performance",
             Mode::Dlaa => "DLAA",
+        }
+    }
+}
+
+/// A DLL's file version: major, minor, build, revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub [u16; 4]);
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b, c, d] = self.0;
+        write!(f, "{a}.{b}.{c}.{d}")
+    }
+}
+
+/// DLSS's render presets, the model that runs
+/// (`NVSDK_NGX_DLSS_Hint_Render_Preset`, SDK 310.9.16): the ones it still
+/// documents for use. A-D are gone from the SDK, E and F deprecated, G-I, N
+/// and O fall back to the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    /// The DLL's own pick for the mode (from 310.5.0: K for DLAA, Quality
+    /// and Balanced, M for Performance, L for Ultra Performance).
+    Default,
+    /// DLSS 4's transformer, near K: less ghosting, more flicker.
+    J,
+    /// DLSS 4's transformer.
+    K,
+    /// DLSS 4.5's second-generation transformer, made for Ultra Performance
+    /// at 4K.
+    L,
+    /// DLSS 4.5's second-generation transformer.
+    M,
+}
+
+impl Preset {
+    /// The first model DLL with presets L and M (DLSS 4.5, SDK 310.5.0).
+    pub const SECOND_GENERATION_FROM: Version = Version([310, 5, 0, 0]);
+
+    /// `VICTORY_DLSS_PRESET`'s values: a letter, or `default` for the DLL's
+    /// own pick.
+    pub fn parse(spec: &str) -> Option<Preset> {
+        let spec = spec.trim().to_ascii_lowercase();
+        let letter = spec.strip_prefix("preset").unwrap_or(&spec).trim();
+        Some(match letter {
+            "default" | "dll" | "0" => Preset::Default,
+            "j" => Preset::J,
+            "k" => Preset::K,
+            "l" => Preset::L,
+            "m" => Preset::M,
+            _ => return None,
+        })
+    }
+
+    /// The preset for `spec` (`VICTORY_DLSS_PRESET`) and a model DLL of
+    /// `version`: when none is asked for, M where the DLL has it, else the
+    /// DLL's own pick.
+    pub fn pick(spec: Option<&str>, version: Option<Version>) -> Result<Preset, String> {
+        match spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => Preset::parse(spec).ok_or_else(|| {
+                format!("VICTORY_DLSS_PRESET={spec}: expected J, K, L, M or default")
+            }),
+            None if version.is_some_and(|v| v >= Self::SECOND_GENERATION_FROM) => Ok(Preset::M),
+            None => Ok(Preset::Default),
+        }
+    }
+
+    /// `NVSDK_NGX_DLSS_Hint_Render_Preset`.
+    fn ngx(self) -> u32 {
+        match self {
+            Preset::Default => 0,
+            Preset::J => 10,
+            Preset::K => 11,
+            Preset::L => 12,
+            Preset::M => 13,
+        }
+    }
+
+    /// DLSS 4.5's models, which older DLLs do not have.
+    pub fn second_generation(self) -> bool {
+        matches!(self, Preset::L | Preset::M)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::Default => "the DLL's default",
+            Preset::J => "J (DLSS 4 transformer)",
+            Preset::K => "K (DLSS 4 transformer)",
+            Preset::L => "L (DLSS 4.5 second-generation transformer)",
+            Preset::M => "M (DLSS 4.5 second-generation transformer)",
+        }
+    }
+
+    /// Why a DLL of `version` may not run this preset (NGX then runs its
+    /// default), if it may not.
+    pub fn unsupported(self, version: Option<Version>) -> Option<String> {
+        if !self.second_generation() {
+            return None;
+        }
+        match version {
+            Some(v) if v >= Self::SECOND_GENERATION_FROM => None,
+            Some(v) => Some(format!(
+                "the model DLL is {v}; presets L and M came with {}: NGX runs its default",
+                Self::SECOND_GENERATION_FROM
+            )),
+            None => Some(
+                "the model DLL has no version: if it is older than 310.5.0, NGX runs its default"
+                    .into(),
+            ),
         }
     }
 }
@@ -223,8 +336,12 @@ pub enum Readiness {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setup {
     pub mode: Mode,
+    /// The model asked for every mode.
+    pub preset: Preset,
     /// The user's `nvngx_dlss.dll`.
     pub model: PathBuf,
+    /// Its file version, if it has one.
+    pub version: Option<Version>,
     /// The driver's `_nvngx.dll`.
     pub core: PathBuf,
 }
@@ -233,16 +350,18 @@ pub struct Setup {
 pub const MODEL_FILE: &str = "nvngx_dlss.dll";
 
 /// [`Readiness`] from the switches: `VICTORY_DLSS=1`, `VICTORY_DLSS_DLL`
-/// (the model or its folder), `VICTORY_DLSS_MODE`; said once.
+/// (the model or its folder), `VICTORY_DLSS_MODE`, `VICTORY_DLSS_PRESET`;
+/// said once.
 pub fn readiness() -> &'static Readiness {
     static READY: OnceLock<Readiness> = OnceLock::new();
     READY.get_or_init(|| {
-        let env = |name| std::env::var_os(name);
-        let mode = env("VICTORY_DLSS_MODE").map(|m| m.to_string_lossy().into_owned());
+        let env = |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
         let ready = check(
-            env("VICTORY_DLSS").as_deref().and_then(|v| v.to_str()),
-            mode.as_deref(),
+            env("VICTORY_DLSS").as_deref(),
+            env("VICTORY_DLSS_MODE").as_deref(),
+            env("VICTORY_DLSS_PRESET").as_deref(),
             env("VICTORY_DLSS_DLL").map(PathBuf::from).as_deref(),
+            ngx::file_version,
             ngx::core_path,
         );
         match &ready {
@@ -252,25 +371,34 @@ pub fn readiness() -> &'static Readiness {
                 println!("dlss           off: {why}; the title's own upscaler runs as without VICTORY_DLSS");
             }
             Readiness::Ready(s) => {
-                tracing::info!(mode = s.mode.name(), scale = s.mode.scale(), model = %s.model.display(), core = %s.core.display(), "DLSS: asked for");
+                let version = s.version.map_or("no version".into(), |v| v.to_string());
+                tracing::info!(mode = s.mode.name(), scale = s.mode.scale(), preset = s.preset.name(), model = %s.model.display(), %version, core = %s.core.display(), "DLSS: asked for");
                 println!(
-                    "dlss           asked: {} (render scale {}), model {}, NGX {}",
+                    "dlss           asked: {} (render scale {}), preset {}, model {} ({version}), NGX {}",
                     s.mode.name(),
                     s.mode.scale(),
+                    s.preset.name(),
                     s.model.display(),
                     s.core.display()
                 );
+                if let Some(why) = s.preset.unsupported(s.version) {
+                    tracing::warn!(%why, preset = s.preset.name(), "DLSS: the preset may not run");
+                    println!("dlss           preset {}: {why}", s.preset.name());
+                }
             }
         }
         ready
     })
 }
 
-/// [`readiness`]'s decision, apart from the environment.
+/// [`readiness`]'s decision, apart from the environment (`version` reads
+/// the model DLL's version).
 fn check(
     switch: Option<&str>,
     mode: Option<&str>,
+    preset: Option<&str>,
     model: Option<&Path>,
+    version: impl FnOnce(&Path) -> Option<Version>,
     core: impl FnOnce() -> Result<PathBuf, String>,
 ) -> Readiness {
     if switch.map(str::trim) != Some("1") {
@@ -312,8 +440,19 @@ fn check(
             model.display()
         ));
     }
+    let version = version(&model);
+    let preset = match Preset::pick(preset, version) {
+        Ok(preset) => preset,
+        Err(why) => return Readiness::Unusable(why),
+    };
     match core() {
-        Ok(core) => Readiness::Ready(Setup { mode, model, core }),
+        Ok(core) => Readiness::Ready(Setup {
+            mode,
+            preset,
+            model,
+            version,
+            core,
+        }),
         Err(why) => Readiness::Unusable(why),
     }
 }
@@ -324,6 +463,8 @@ struct Ngx {
     runtime: ngx::Runtime,
     params: ngx::Params,
     lock: Mutex<()>,
+    /// The model asked for every feature.
+    preset: Preset,
 }
 
 static NGX: OnceLock<Result<Ngx, String>> = OnceLock::new();
@@ -379,6 +520,7 @@ fn start(setup: &Setup) -> Result<Ngx, String> {
         runtime,
         params,
         lock: Mutex::new(()),
+        preset: setup.preset,
     })
 }
 
@@ -391,8 +533,12 @@ fn held(m: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 pub struct Feature {
     handle: usize,
     pub create: Create,
+    /// The model asked for.
+    pub preset: Preset,
     /// DLSS's own render size for the mode and output, for the log.
     pub optimal: Option<(u32, u32)>,
+    /// What making it added to DLSS's memory on the card, in bytes.
+    pub vram: Option<u64>,
     /// The first evaluation was said.
     said: std::sync::atomic::AtomicBool,
 }
@@ -407,6 +553,14 @@ impl Feature {
     }
 
     fn made(ngx: &'static Ngx, create: Create) -> Result<Arc<Feature>, String> {
+        Self::made_with(ngx, create, ngx.preset)
+    }
+
+    fn made_with(
+        ngx: &'static Ngx,
+        create: Create,
+        preset: Preset,
+    ) -> Result<Arc<Feature>, String> {
         let (w, h) = create.render;
         if w == 0 || h == 0 || create.display.0 < w || create.display.1 < h {
             return Err(format!(
@@ -415,6 +569,7 @@ impl Feature {
             ));
         }
         let optimal = optimal_size(ngx, create.display, create.mode);
+        let before = vram_bytes(ngx);
         let made = crate::external::run_now(|pass| {
             use ngx::name::*;
             // (Released before the card runs it: other lists' evaluations
@@ -430,23 +585,49 @@ impl Feature {
             p.set_i(PERF_QUALITY, create.mode.perf_quality());
             p.set_i(CREATE_FLAGS, create.flags.ngx());
             p.set_i(OUTPUT_SUBRECTS, 0);
+            // Every mode's hint: NGX reads the one of the mode made.
+            for hint in PRESET_HINTS {
+                p.set_ui(hint, preset.ngx());
+            }
             ngx.runtime.create(pass.command_list(), p)
         })
         .ok_or("no host GPU")?;
         let handle = made
             .map_err(|result| format!("NGX did not make the DLSS feature (result {result:#x})"))?;
+        // What the feature took on the card tells the model (`vram_bytes`).
+        let vram = vram_bytes(ngx);
+        let added = vram
+            .zip(before)
+            .map(|(after, before)| after.saturating_sub(before));
+        let mib = |b: Option<u64>| b.map_or("?".into(), |b| format!("{:.1}", b as f64 / 1048576.0));
         tracing::info!(
             render = format_args!("{w}x{h}"),
             output = format_args!("{}x{}", create.display.0, create.display.1),
             mode = create.mode.name(),
+            preset = preset.name(),
+            preset_value = preset.ngx(),
             flags = format_args!("{:#x}", create.flags.ngx()),
             ?optimal,
+            vram_mib = %mib(vram),
+            added_mib = %mib(added),
             "DLSS: feature made"
+        );
+        println!(
+            "dlss           feature made: {w}x{h} to {}x{} ({}), preset {} asked (hint {}); DLSS holds {} MiB on the card, {} MiB of it added by this feature",
+            create.display.0,
+            create.display.1,
+            create.mode.name(),
+            preset.name(),
+            preset.ngx(),
+            mib(vram),
+            mib(added)
         );
         Ok(Arc::new(Feature {
             handle: handle as usize,
             create,
+            preset,
             optimal,
+            vram: added,
             said: Default::default(),
         }))
     }
@@ -537,6 +718,24 @@ fn optimal_size(ngx: &Ngx, display: (u32, u32), mode: Mode) -> Option<(u32, u32)
         return None;
     }
     Some((p.get_ui(OUT_WIDTH)?, p.get_ui(OUT_HEIGHT)?))
+}
+
+/// What DLSS holds on the card for its features and its cache, in bytes
+/// (its stats callback). The model shows in it: NVIDIA's programming guide
+/// gives about 144 MB for presets J and K at 2560x1440 on RTX 40 and 50
+/// cards, 201 MB for L, 204 MB for M.
+fn vram_bytes(ngx: &Ngx) -> Option<u64> {
+    use ngx::name::*;
+    type Callback = unsafe extern "C" fn(*mut ngx::Param) -> ngx::NgxResult;
+    let _held = held(&ngx.lock);
+    let p = &ngx.params;
+    let callback = p.get_ptr(STATS).filter(|f| !f.is_null())?;
+    // SAFETY: NGX's callback of this signature, with its parameter object.
+    let result = unsafe { std::mem::transmute::<*mut c_void, Callback>(callback)(p.0) };
+    if !ngx::succeeded(result) {
+        return None;
+    }
+    p.get_ull(SIZE_IN_BYTES)
 }
 
 /// NGX takes 0 as "not given" only in its helpers: 1 here.
@@ -648,15 +847,17 @@ fn say_first(feature: &Feature, t: &Textures, frame: &Frame) {
         jitter = ?frame.jitter,
         motion_scale = ?frame.motion_scale,
         mode = feature.create.mode.name(),
+        preset = feature.preset.name(),
         "DLSS: first evaluation"
     );
     println!(
-        "dlss           upscaling {}x{} to {}x{} ({})",
+        "dlss           upscaling {}x{} to {}x{} ({}, preset {})",
         frame.render.0,
         frame.render.1,
         feature.create.display.0,
         feature.create.display.1,
-        feature.create.mode.name()
+        feature.create.mode.name(),
+        feature.preset.name()
     );
 }
 
@@ -759,6 +960,60 @@ mod tests {
     }
 
     #[test]
+    fn presets_parse() {
+        assert_eq!(Preset::parse("M"), Some(Preset::M));
+        assert_eq!(Preset::parse(" l "), Some(Preset::L));
+        assert_eq!(Preset::parse("K"), Some(Preset::K));
+        assert_eq!(Preset::parse("j"), Some(Preset::J));
+        assert_eq!(Preset::parse("Preset M"), Some(Preset::M));
+        assert_eq!(Preset::parse("preset_k"), None);
+        assert_eq!(Preset::parse("Default"), Some(Preset::Default));
+        assert_eq!(Preset::parse("0"), Some(Preset::Default));
+        // Gone, deprecated or falling back to the default in the SDK.
+        for gone in ["A", "D", "E", "F", "G", "N", "O", "Z", "MM", "", "4.5"] {
+            assert_eq!(Preset::parse(gone), None, "{gone}");
+        }
+        // NVSDK_NGX_DLSS_Hint_Render_Preset's values.
+        assert_eq!(
+            [Preset::Default, Preset::J, Preset::K, Preset::L, Preset::M].map(Preset::ngx),
+            [0, 10, 11, 12, 13]
+        );
+    }
+
+    #[test]
+    fn the_preset_is_dlss_4_5_s_where_the_dll_has_it() {
+        let v = |a, b, c| Some(Version([a, b, c, 0]));
+        // None asked: M from 310.5.0 (the user's 310.9.1), else the DLL's pick.
+        assert_eq!(Preset::pick(None, v(310, 9, 1)), Ok(Preset::M));
+        assert_eq!(Preset::pick(None, v(310, 5, 0)), Ok(Preset::M));
+        assert_eq!(Preset::pick(Some(" "), v(310, 9, 1)), Ok(Preset::M));
+        assert_eq!(Preset::pick(None, v(310, 4, 0)), Ok(Preset::Default));
+        assert_eq!(Preset::pick(None, v(3, 10, 0)), Ok(Preset::Default));
+        assert_eq!(Preset::pick(None, None), Ok(Preset::Default));
+        // Asked: as asked, whatever the DLL.
+        assert_eq!(Preset::pick(Some("k"), v(310, 9, 1)), Ok(Preset::K));
+        assert_eq!(
+            Preset::pick(Some("default"), v(310, 9, 1)),
+            Ok(Preset::Default)
+        );
+        assert_eq!(Preset::pick(Some("L"), v(310, 2, 1)), Ok(Preset::L));
+        let why = Preset::pick(Some("E"), v(310, 9, 1)).unwrap_err();
+        assert!(why.contains("VICTORY_DLSS_PRESET=E"), "{why}");
+        // An older DLL is said not to run DLSS 4.5's presets.
+        assert_eq!(Preset::M.unsupported(v(310, 9, 1)), None);
+        assert_eq!(Preset::K.unsupported(v(310, 2, 1)), None);
+        assert_eq!(Preset::Default.unsupported(None), None);
+        let why = Preset::L.unsupported(v(310, 2, 1)).unwrap();
+        assert!(
+            why.contains("310.2.1.0") && why.contains("310.5.0.0"),
+            "{why}"
+        );
+        assert!(Preset::M.unsupported(None).is_some());
+        assert_eq!(Version([310, 9, 1, 0]).to_string(), "310.9.1.0");
+        assert!(Version([310, 10, 0, 0]) > Version([310, 9, 16, 0]));
+    }
+
+    #[test]
     fn readiness_falls_back_when_something_is_missing() {
         let dir = std::env::temp_dir().join(format!("victory-dlss-ready-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -767,51 +1022,83 @@ mod tests {
         let wrong = dir.join("dlss.dll");
         std::fs::write(&wrong, b"not a dll").unwrap();
         let core = || Ok(PathBuf::from("C:/driver/_nvngx.dll"));
-        let ready = |m: Mode, model: &Path| {
+        const NEW: Option<Version> = Some(Version([310, 9, 1, 0]));
+        let new = |_: &Path| NEW;
+        let ready = |m: Mode, p: Preset, model: &Path, version: Option<Version>| {
             Readiness::Ready(Setup {
                 mode: m,
+                preset: p,
                 model: model.to_owned(),
+                version,
                 core: "C:/driver/_nvngx.dll".into(),
             })
         };
-        assert_eq!(check(None, None, Some(&model), core), Readiness::Off);
-        assert_eq!(check(Some("0"), None, Some(&model), core), Readiness::Off);
+        let check = |switch, mode, preset, model: Option<&Path>| {
+            check(switch, mode, preset, model, new, core)
+        };
+        assert_eq!(check(None, None, None, Some(&model)), Readiness::Off);
+        assert_eq!(check(Some("0"), None, None, Some(&model)), Readiness::Off);
         assert_eq!(
-            check(Some("1"), None, Some(&model), core),
-            ready(Mode::Quality, &model)
+            check(Some("1"), None, None, Some(&model)),
+            ready(Mode::Quality, Preset::M, &model, NEW)
         );
         // The folder names the model too.
         assert_eq!(
-            check(Some("1"), Some("performance"), Some(&dir), core),
-            ready(Mode::Performance, &model)
+            check(Some("1"), Some("performance"), Some("K"), Some(&dir)),
+            ready(Mode::Performance, Preset::K, &model, NEW)
         );
+        assert_eq!(
+            check(Some("1"), Some("dlaa"), Some("default"), Some(&model)),
+            ready(Mode::Dlaa, Preset::Default, &model, NEW)
+        );
+        // The version is read from the model itself; without one, the DLL picks.
+        let mut read = None;
+        assert_eq!(
+            super::check(
+                Some("1"),
+                None,
+                None,
+                Some(&dir),
+                |p| {
+                    read = Some(p.to_owned());
+                    None
+                },
+                core
+            ),
+            ready(Mode::Quality, Preset::Default, &model, None)
+        );
+        assert_eq!(read.as_deref(), Some(model.as_path()));
         let unusable = |r: Readiness, says: &str| match r {
             Readiness::Unusable(why) => assert!(why.contains(says), "{why}"),
             other => panic!("{other:?}"),
         };
         unusable(
-            check(Some("1"), None, None, core),
+            check(Some("1"), None, None, None),
             "VICTORY_DLSS_DLL is not set",
         );
         unusable(
-            check(Some("1"), None, Some(&wrong), core),
+            check(Some("1"), None, None, Some(&wrong)),
             "only a file named nvngx_dlss.dll",
         );
         unusable(
             check(
                 Some("1"),
                 None,
+                None,
                 Some(&dir.join("gone").join(MODEL_FILE)),
-                core,
             ),
             "is not there",
         );
         unusable(
-            check(Some("1"), Some("fast"), Some(&model), core),
+            check(Some("1"), Some("fast"), None, Some(&model)),
             "VICTORY_DLSS_MODE=fast",
         );
         unusable(
-            check(Some("1"), None, Some(&model), || {
+            check(Some("1"), None, Some("X"), Some(&model)),
+            "VICTORY_DLSS_PRESET=X",
+        );
+        unusable(
+            super::check(Some("1"), None, None, Some(&model), new, || {
                 Err("no NGXCore key".into())
             }),
             "no NGXCore key",
