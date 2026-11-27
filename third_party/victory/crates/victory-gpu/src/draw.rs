@@ -1446,6 +1446,27 @@ impl State {
         self.replay(list);
     }
 
+    /// [`State::replay`] onto `list`, a new host list that continues the
+    /// title's list after a cut (`crate::list::cut`, `crate::list::value_written`),
+    /// with the caches of the host list before it emptied first.
+    ///
+    /// A table made in dynamic slots holds constant buffer views of the
+    /// earlier host list's scratch memory, and a clamped indirect window or
+    /// batch is in that list's scratch too. The earlier part runs first and
+    /// its list is reset when it has run, which gives its scratch chunks to
+    /// other lists, maybe before this part runs (it waits for the memory
+    /// value): a draw here that found the table in the cache read another
+    /// list's constants, or stale ones (upstream LooperSalty/AnyXboxX#433,
+    /// Mauro Alvarez, a4f706aa). The dynamic slots themselves stay held in
+    /// `dynamic` until the title's list is reset, as before; only the
+    /// lookups are forgotten, so this part makes its own.
+    pub(crate) fn continue_on(&mut self, list: &HostList) {
+        self.fresh_tables.clear();
+        self.window = None;
+        self.batch = None;
+        self.replay(list);
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
