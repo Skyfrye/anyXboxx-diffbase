@@ -99,7 +99,7 @@ The Play page also has presets for 12 GB and 8 GB cards (not measured), the wind
 |---|---|---|
 | Engine base | Vice-Tay ([LooperSalty/AnyXboxX#454](https://github.com/LooperSalty/AnyXboxX/pull/454)) | The combined base of 26 November, plus our work |
 | Tuned on | AMD (RX 7900 XTX on Windows, RX 9070 XT on Linux) | NVIDIA (RTX 5080) |
-| NVIDIA settings | VIctory's `play.ps1` set, not measured on NVIDIA | Measured set: card budgets, RAM relief, submission-thread switches, the picture fixes (skin, eyes, intro video), no `VICTORY_CARD_AWAKE` |
+| NVIDIA settings | VIctory's `play.ps1` set, not measured on NVIDIA | Measured set: card budgets, RAM relief, submission-thread switches, the picture fixes (skin, eyes), no `VICTORY_CARD_AWAKE` |
 | Output size | The console's 3840x2160, rendered at two thirds | The screen's size, rendered at native size |
 | DLSS | No | Yes, experimental (`VICTORY_DLSS=1`) |
 | Stats overlay | Diagnostics builds only | Release builds too (F3) |
@@ -115,7 +115,7 @@ The engine is `third_party/victory`:
 - **Vice-Tay ports**: card budgets with a reservation, RAM relief under memory pressure, and BC7 decode fixes.
 - **Fixes**: the bake stamp, and the submission thread (helpers above normal, a core of its own, the D3D runtime's background threads on the first cores).
 - **Ray tracing**: pages that will never arrive no longer slow the structure walks.
-- **Picture**: the reflection bound (`VICTORY_AMBIENT_SPECULAR`), the skin confetti fix (`VICTORY_FIRST_UPLOAD_FRONT`), light tiles in rows on NVIDIA (no blocks or stripes of light), and the intro video's planes in their own upload buffers (`VICTORY_MOVIE_PLANES`, no colour-only frames).
+- **Picture**: the reflection bound (`VICTORY_AMBIENT_SPECULAR`), the skin confetti fix (`VICTORY_FIRST_UPLOAD_FRONT`), light tiles in rows on NVIDIA (no blocks or stripes of light).
 - **Hitches**: card steps read a copy's source instead of waiting for every flight (`VICTORY_PLACED_SOURCE`), and the memory line no longer locks the process heap.
 - **Additions**: NVIDIA DLSS (`VICTORY_DLSS=1`), and the stats overlay in release builds.
 
@@ -123,6 +123,7 @@ Every source and its author is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Known issues
 
+- The intro video sometimes shows frames in colour only. A fix exists (`VICTORY_MOVIE_PLANES=1`) but costs the submitting thread 2-3 ms a frame and stalls the first cutscene's cuts, so it is off until it copies only the planes that changed.
 - Textures sometimes swap to another image, or show noise, for a single frame, and some appear late (pop-in).
 - In the open world, dark rectangular blocks show on the water.
 - Scene cuts in the first cutscene stall for 240-570 ms while their pipelines are made.

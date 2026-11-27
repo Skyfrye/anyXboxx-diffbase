@@ -82,8 +82,8 @@ pub const LINUX_AMD: &[(&str, &str)] = &[
 /// Then, the same day: the journal port (the submitting thread's lock waits), card steps that read a
 /// copy's source instead of waiting for every flight (`VICTORY_PLACED_SOURCE`), preludes on their
 /// list's own allocator (about 1 GB less RAM), no upload over a texture the card wrote (the bake's
-/// skin and tattoos), reflections bounded so eyes are not lit white, the intro video's planes in
-/// per-list upload buffers (no colour-only frames). (The faster texture records, `VICTORY_COPIED_AT_ONCE` and
+/// skin and tattoos), and reflections bounded so eyes are not lit white. (`VICTORY_MOVIE_PLANES` stays out
+/// until it copies only planes that changed: it cost the submitting thread 2-3 ms a frame.) (The faster texture records, `VICTORY_COPIED_AT_ONCE` and
 /// `VICTORY_TABLED_ORPHANS`, stay out: with them faces turned to black masks in 2 of 6 runs.)
 pub const DIFFBASE_EXTRA: &[(&str, &str)] = &[
     ("VICTORY_PLACED_ORDER", "1"),
@@ -100,7 +100,6 @@ pub const DIFFBASE_EXTRA: &[(&str, &str)] = &[
     ("VICTORY_SHARE_PRELUDE", "1"),
     ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
     ("VICTORY_AMBIENT_SPECULAR", "1.5"),
-    ("VICTORY_MOVIE_PLANES", "1"),
 ];
 
 /// The switch [`DIFFBASE`] leaves out of [`TUNED`]: on NVIDIA the keep-awake loop halved the
@@ -140,7 +139,6 @@ pub const DIFFBASE: &[(&str, &str)] = &[
     ("VICTORY_SHARE_PRELUDE", "1"),
     ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
     ("VICTORY_AMBIENT_SPECULAR", "1.5"),
-    ("VICTORY_MOVIE_PLANES", "1"),
 ];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`. Draw-data windows
