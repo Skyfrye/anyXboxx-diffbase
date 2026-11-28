@@ -2751,15 +2751,31 @@ fn under_fused() -> bool {
 /// Plants and trees blinked out for a frame at a time where they stood with
 /// the merge (2026-11-28, the docks, one run, the switch every 15 s: 48% of
 /// frames with blips merging, 1% settling, as many frames in both).
+///
+/// Mode 4 settles copies of any size, but only where the merge would change
+/// bytes ([`Shadow::title_differs`]): most copies found written under
+/// flights hold what the title has (2026-11-28, RT on, the docks: the
+/// small ones merged every frame changed 0 KB), and settling each of them
+/// waited for the card 42 ms a frame (mode 2).
 fn merge_settles(len: u64) -> bool {
     let mode = merge_settle_mode();
     #[cfg(feature = "diagnostics")]
-    let mode = crate::ab::pick("VICTORY_MERGE_SETTLE").map_or(mode, |on| if on { 1 } else { 0 });
+    let mode = crate::ab::pick("VICTORY_MERGE_SETTLE").map_or(mode, |on| if !on { 0 } else if mode == 4 { 4 } else { 1 });
     match mode {
-        1 => true,
+        1 | 4 => true,
         2 => len < 4 << 20,
         _ => false,
     }
+}
+
+/// [`merge_settles`] settles only where bytes differ (mode 4).
+fn settle_when_differs() -> bool {
+    let mode = merge_settle_mode();
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_MERGE_SETTLE") == Some(true) {
+        return mode == 4;
+    }
+    mode == 4
 }
 
 /// Diagnostics: copies in the card's memory merged under flights' writes:
@@ -2792,6 +2808,7 @@ fn merge_settle_mode() -> u8 {
         Ok("1") => 1,
         Ok("2") => 2,
         Ok("3") => 3,
+        Ok("4") => 4,
         _ => 0,
     })
 }
@@ -4518,8 +4535,12 @@ impl Shadow {
             }
             // The title wrote pages of it that shaders may be writing.
             if self.card.is_some() && merge_settles(self.len) {
-                note_stale(0);
-                return true;
+                if !settle_when_differs() || self.title_differs(a, e, &stale) {
+                    note_stale(0);
+                    return true;
+                }
+                // The title's bytes are what the copy holds: nothing to merge.
+                continue;
             }
             merged |= self.card.is_some();
             // The lock of the copy's reference (the snapshot, or the
@@ -4666,6 +4687,34 @@ impl Shadow {
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
     /// bytes of it during the call.
+    /// Whether title memory differs from the CPU's side of this copy in the
+    /// card's memory on any of the `stale` pages within `[a, e)` (a page that
+    /// cannot be read counts as differing).
+    fn title_differs(&self, a: usize, e: usize, stale: &[usize]) -> bool {
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            stale.iter().any(|&page| {
+                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if lo >= hi {
+                    return false;
+                }
+                let n = hi - lo;
+                let title = &mut title[..n];
+                if !crate::host::read_into(lo as *const u8, title) {
+                    return true;
+                }
+                let at = lo - self.start as usize;
+                // SAFETY: the CPU's side of a copy in the card's memory covers
+                // the copy's span; `[lo, hi)` is inside it.
+                let held = unsafe { std::slice::from_raw_parts(self.data.cast_const().add(at), n) };
+                title[..] != held[..]
+            })
+        })
+    }
+
     unsafe fn merge_page_under_writes(
         &self,
         lo: usize,
