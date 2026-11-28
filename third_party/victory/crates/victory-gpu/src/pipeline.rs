@@ -546,6 +546,13 @@ pub(crate) fn is_one_shot(this: This) -> bool {
     !this.is_null() && make::is_one_shot(&pipeline(this).host)
 }
 
+/// Whether `this`'s dispatches are bound and declared but run no groups
+/// (`make::idle`).
+#[cfg(windows)]
+pub(crate) fn is_idle(this: This) -> bool {
+    !this.is_null() && make::is_idle(&pipeline(this).host)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

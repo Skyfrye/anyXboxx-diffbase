@@ -50,6 +50,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Bound as any other and its writes declared, but its dispatches run no
+    /// groups ([`idle`]).
+    idle: bool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -97,24 +100,65 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     // 40 s); with it run: 0 and 0 (bs2, ml2), as the line before it (0-18).
     // The title's own mapping calls (`XMemMapPhysicalPages`) are as many
     // either way but take longer and hold title memory's mapping lock longer
-    // with it left out; why is not known yet.
-    static SKIP_SHADOW_TRACE: OnceLock<bool> = OnceLock::new();
-    let skip_shadow = *SKIP_SHADOW_TRACE.get_or_init(|| {
-        std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
-            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
-    });
-    static SKIP_CHECKERBOARD: OnceLock<bool> = OnceLock::new();
-    let skip_checkerboard = skip_shadow
-        && *SKIP_CHECKERBOARD.get_or_init(|| std::env::var_os("VICTORY_SHADOW_CHECKERBOARD").is_some_and(|v| v == "0"));
-    if skip_shadow
+    // with it left out; why is not known yet. By default it is idle instead
+    // ([`idle`]).
+    if skip_shadow()
         && (named(shaders, b"CS_RTShadowTrace")
             || named(shaders, b"CS_RaytraceShadows_")
-            || skip_checkerboard && named(shaders, b"CS_TraceShadowRays")
+            || checkerboard() == Checkerboard::Out && named(shaders, b"CS_TraceShadowRays")
             || named(shaders, b"CS_RTDistantShadowTrace"))
     {
         return Some("ray-traced sun shadow trace without BVH, left out");
     }
     None
+}
+
+/// `VICTORY_RT_SHADOW_TRACE=0` without the structure builder: the sun shadow
+/// traces find nothing to hit ([`left_out`]).
+fn skip_shadow() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
+    })
+}
+
+/// What becomes of `CS_TraceShadowRays_Checkerboard` with [`skip_shadow`]
+/// (`VICTORY_SHADOW_CHECKERBOARD`): `0` left out, `1` run (its rays find
+/// nothing and its tiles come out lit), anything else idle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkerboard {
+    Out,
+    Run,
+    Idle,
+}
+
+fn checkerboard() -> Checkerboard {
+    static MODE: OnceLock<Checkerboard> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SHADOW_CHECKERBOARD").as_deref() {
+        Ok("0") => Checkerboard::Out,
+        Ok("1") => Checkerboard::Run,
+        _ => Checkerboard::Idle,
+    })
+}
+
+/// A pipeline made, bound and declared as any other, whose dispatches run no
+/// groups: the checkerboard sun shadow trace without the structure builder
+/// (`VICTORY_SHADOW_CHECKERBOARD` unset). Its program writes what its rays
+/// found over the shadow mask the shadow maps made; without a structure they
+/// find nothing, and those tiles came out lit (whole-tile steps along shadow
+/// edges: a shirt in the first scene's diner, a railing on the docks). Not
+/// run, the mask stands as the shadow maps made it. Left out instead (`0`),
+/// the dispatch and all that goes with it was dropped: what it writes was not
+/// declared, nor brought back to title memory, and the open world stuttered
+/// ([`left_out`]).
+fn idle(shaders: &[Arc<Shader>]) -> bool {
+    skip_shadow() && checkerboard() == Checkerboard::Idle && named(shaders, b"CS_TraceShadowRays")
+}
+
+/// Whether `p`'s dispatches run no groups ([`idle`]).
+pub(crate) fn is_idle(p: &Pending) -> bool {
+    p.idle
 }
 
 /// Whether the first scene's known producers ([`scene_input`]) are made at
@@ -194,10 +238,12 @@ impl Pending {
             graphics.as_ref().is_some_and(|g| g.screen_pass()) || scene_input
         };
         let left_out = left_out(&shaders);
+        let idle = left_out.is_none() && idle(&shaders);
         Pending {
             screen,
             scene_input,
             left_out,
+            idle,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),

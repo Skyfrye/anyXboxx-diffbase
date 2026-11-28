@@ -3549,8 +3549,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.dispatch_dump_when(list, p, None, true, true, &format!("groups {x} {y} {z}"));
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        // An idle program's dispatch runs no groups; all else is as for any.
+        if !crate::pipeline::is_idle(self.pipeline as This) {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
@@ -4970,18 +4973,23 @@ impl State {
         if kind == DISPATCH {
             self.dispatch_dump_when(list, p, Some((&bounded, at + groups_at)), true, true, "groups indirect");
         }
+        // An idle program's dispatch runs no groups (`crate::pipeline::is_idle`).
+        let idle = kind == DISPATCH && crate::pipeline::is_idle(self.pipeline as This);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        if !idle {
+            // SAFETY: as above.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_indirect();
         if kind == MESH {
