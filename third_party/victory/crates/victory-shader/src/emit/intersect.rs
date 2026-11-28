@@ -46,10 +46,31 @@ pub fn set_host_ray_query(on: bool) {
 /// with `VICTORY_RT_CORES=1` (which builds and binds the TLAS) on a host that
 /// takes ray queries. Otherwise the slot would be read unbound. (Tests take
 /// the trace switch alone.)
-pub fn hardware_rt_trace() -> bool {
+pub fn ray_query_switches() -> bool {
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     on("VICTORY_RT_CORES_TRACE")
         && (cfg!(test) || (on("VICTORY_RT_CORES") && HOST_RAY_QUERY.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+thread_local! {
+    /// Whether the program being translated on this thread may take the
+    /// ray-query lowering ([`ray_query_here`]).
+    static RAY_QUERY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// For the next translations on this thread: whether the program may take the
+/// ray-query lowering. The lowering answers hit or miss well, but hands the
+/// program a made-up node pointer on a hit: right for occlusion (shadow) rays,
+/// wrong for programs that read the hit's instance, triangle or material
+/// (closest-hit GI, reflections), which keep the emulated test.
+pub fn ray_query_here(on: bool) {
+    RAY_QUERY_HERE.set(on);
+}
+
+/// Whether this translation lowers the BVH node test to a ray query: the
+/// switches ([`ray_query_switches`]) and the program ([`ray_query_here`]).
+pub fn hardware_rt_trace() -> bool {
+    ray_query_switches() && RAY_QUERY_HERE.get()
 }
 
 #[cfg(test)]
