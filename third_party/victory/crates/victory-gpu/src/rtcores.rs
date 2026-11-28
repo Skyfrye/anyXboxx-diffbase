@@ -317,13 +317,14 @@ pub fn host_tlas_gpu_va(title_tlas_va: u64) -> Option<u64> {
 }
 
 /// Returns the GPU virtual address of the primary (largest) live host hardware
-/// TLAS, for binding to `victory_shader::emit::SLOT_TLAS`.
+/// TLAS (or a valid 0-instance fallback TLAS), for binding to `victory_shader::emit::SLOT_TLAS`.
 #[cfg(windows)]
 pub fn primary_tlas_gpu_va() -> Option<u64> {
     if !enabled() {
         return None;
     }
-    let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    s.ensure_scene();
     s.scene.as_ref()?.primary_tlas_gpu_va()
 }
 
@@ -397,9 +398,20 @@ impl State {
         };
         self.scene_tried = true;
         match crate::dxr_scene::DxrScene::new(&h.device) {
-            Some(scene) => {
+            Some(mut scene) => {
                 tracing::info!("host DXR Tier 1.1 RT-core scene manager initialized");
-                self.recorder = DxrRecorder::new(&h.device);
+                let mut rec = DxrRecorder::new(&h.device);
+                if let Some(r) = rec.as_mut() {
+                    if let Some(list) = r.list(&h.device) {
+                        if let Ok(Some(keep)) = scene.ensure_empty_tlas(list) {
+                            for buf in keep.buffers {
+                                crate::host::retire_resource(buf);
+                            }
+                            r.flush(h);
+                        }
+                    }
+                }
+                self.recorder = rec;
                 self.scene = Some(scene);
             }
             None => {

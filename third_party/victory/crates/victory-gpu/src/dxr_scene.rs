@@ -42,6 +42,8 @@ pub struct DxrScene {
     pub dxr: DxrContext,
     blases: HashMap<u64, Arc<CachedBlas>>,
     tlases: HashMap<u64, HostTlas>,
+    /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
+    empty_tlas: Option<HostTlas>,
 }
 
 // SAFETY: D3D12 devices and resources are free-threaded; `DxrScene` is
@@ -59,7 +61,26 @@ impl DxrScene {
             dxr: DxrContext::new(device)?,
             blases: HashMap::new(),
             tlases: HashMap::new(),
+            empty_tlas: None,
         })
+    }
+
+    /// Ensures a valid 0-instance fallback TLAS has been built on `list` so
+    /// shaders binding `SLOT_TLAS` before the first world TLAS never fault on GPU VA 0.
+    pub fn ensure_empty_tlas(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+    ) -> windows::core::Result<Option<BuildKeepAlive>> {
+        if self.empty_tlas.is_some() {
+            return Ok(None);
+        }
+        let (as_buf, scratch, inst_buf) = self.dxr.build_tlas(
+            list,
+            &[],
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        )?;
+        self.empty_tlas = Some(HostTlas { as_buf, instances: 0 });
+        Ok(Some(BuildKeepAlive { buffers: vec![scratch, inst_buf] }))
     }
 
     pub fn blas_count(&self) -> usize {
@@ -81,12 +102,13 @@ impl DxrScene {
     }
 
     /// Returns the GPU VA of the largest live host TLAS (most resolved instances),
-    /// used as the primary hardware TLAS bound to `SLOT_TLAS`.
+    /// falling back to the valid 0-instance empty TLAS so `SLOT_TLAS` is never null.
     pub fn primary_tlas_gpu_va(&self) -> Option<u64> {
         self.tlases
             .values()
             .filter(|t| t.instances > 0)
             .max_by_key(|t| t.instances)
+            .or(self.empty_tlas.as_ref())
             .map(|t| t.as_buf.gpu_va)
     }
 

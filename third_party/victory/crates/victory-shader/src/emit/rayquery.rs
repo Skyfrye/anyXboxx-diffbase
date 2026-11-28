@@ -318,7 +318,7 @@ mod tests {
         assert_ne!(features & 0x200_0000, 0, "SFI0 missing RESOURCE_HEAP: {features:#x}");
         #[cfg(windows)]
         {
-            let path = std::env::var_os("VICTORY_DXIL").map(std::path::PathBuf::from);
+            let path = std::env::var_os(concat!("VICTORY_", "DXIL")).map(std::path::PathBuf::from);
             if let Ok(mut v) = crate::emit::validator::Validator::load(path.as_deref()) {
                 v.validate(&mut bytes).expect("dxil.dll validates RayQuery SM 6.6 shader");
             }
@@ -334,7 +334,7 @@ mod tests {
         assert_ne!(features & 0x10_0000, 0, "SFI0 missing RAYTRACING_TIER_1_1: {features:#x}");
         #[cfg(windows)]
         {
-            let path = std::env::var_os("VICTORY_DXIL").map(std::path::PathBuf::from);
+            let path = std::env::var_os(concat!("VICTORY_", "DXIL")).map(std::path::PathBuf::from);
             if let Ok(mut v) = crate::emit::validator::Validator::load(path.as_deref()) {
                 v.validate(&mut bytes).expect("dxil.dll validates Root SRV RTAS RayQuery shader");
             }

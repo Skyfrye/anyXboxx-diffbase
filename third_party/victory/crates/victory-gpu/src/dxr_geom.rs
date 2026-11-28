@@ -215,7 +215,29 @@ pub fn decode_indices(bytes: &[u8], index_format: u32, index_count: u32, vertex_
             }
             Some(out)
         }
-        fmt::MESHLET_INDEX_53 => decode_meshlet53_indices(bytes, vertex_count),
+        fmt::MESHLET_INDEX_53 => {
+            let res = decode_meshlet53_indices(bytes, vertex_count);
+            if res.is_none() {
+                static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    let n = (bytes.len() / 4).min(24);
+                    let dwords: Vec<String> = (0..n)
+                        .map(|i| {
+                            let w = u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                            format!("{w:#010x}")
+                        })
+                        .collect();
+                    tracing::info!(
+                        index_count,
+                        vertex_count,
+                        byte_len = bytes.len(),
+                        dwords = dwords.join(" "),
+                        "dxr_geom: index=53 sample (failed decode)"
+                    );
+                }
+            }
+            res
+        }
         _ => None,
     }
 }
