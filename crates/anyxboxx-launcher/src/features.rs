@@ -30,6 +30,7 @@ pub const AMBIENT: &str = "VICTORY_AMBIENT";
 /// Copies merged under flights' writes settled (4: where the title's bytes differ), with the RT cores.
 #[cfg(test)]
 pub const MERGE_SETTLE: &str = "VICTORY_MERGE_SETTLE";
+pub const BVH_MISS: &str = "VICTORY_BVH_MISS";
 /// The ambient stand-in's bound on the reflections: natural eyes with ray tracing off.
 pub const AMBIENT_SPECULAR: &str = "VICTORY_AMBIENT_SPECULAR";
 pub const AMBIENT_SPECULAR_VALUE: &str = "1.5";
@@ -39,7 +40,7 @@ pub const FIRST_UPLOAD_FRONT: &str = "VICTORY_FIRST_UPLOAD_FRONT";
 pub const DLSS_MODEL_FILE: &str = "nvngx_dlss.dll";
 
 #[cfg(test)]
-pub const FEATURE_NAMES: [&str; 14] = [
+pub const FEATURE_NAMES: [&str; 15] = [
     crate::pc_icons::FILE_OVERLAY,
     crate::pc_icons::FILE_REPLACE,
     crate::pc_icons::PAD_KEYS,
@@ -51,6 +52,7 @@ pub const FEATURE_NAMES: [&str; 14] = [
     RT_CORES,
     RT_CORES_TRACE,
     AMBIENT,
+    BVH_MISS,
     MERGE_SETTLE,
     AMBIENT_SPECULAR,
     FIRST_UPLOAD_FRONT,
@@ -389,6 +391,7 @@ version = 4
                     on(RT_CORES_TRACE, "1"),
                     on(BVH_BUILDER, "0"),
                     on(AMBIENT, "0.8"),
+                    on(BVH_MISS, "1"),
                     on(MERGE_SETTLE, "4"),
                     on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
                     on(FIRST_UPLOAD_FRONT, "1")
@@ -422,7 +425,7 @@ version = 4
         let features = Features::default();
         assert_eq!(features.lighting_on(&NO_DXR), Lighting::Off);
         let pairs = features.env_pairs(&NO_DXR);
-        for name in [RT_CORES, RT_CORES_TRACE, BVH_BUILDER, AMBIENT, MERGE_SETTLE] {
+        for name in [RT_CORES, RT_CORES_TRACE, BVH_BUILDER, AMBIENT, BVH_MISS, MERGE_SETTLE] {
             assert_eq!(get(&pairs, name), None, "{name}");
         }
         assert_eq!(get(&pairs, AMBIENT_SPECULAR), Some(AMBIENT_SPECULAR_VALUE));
@@ -441,7 +444,7 @@ version = 4
         for (name, value) in anyxboxx::run::RT_CORES {
             assert_eq!(get(&pairs, name), Some(*value), "{name}");
         }
-        assert_eq!(anyxboxx::run::RT_CORES.len(), 5);
+        assert_eq!(anyxboxx::run::RT_CORES.len(), 6);
         let off = Features {
             lighting: Some(Lighting::Off),
             ..Features::default()

@@ -47,6 +47,7 @@ fn the_defaults_draw_two_thirds_of_the_screen_size_with_the_overlay_and_rt_cores
             (crate::features::RT_CORES_TRACE.to_string(), "1".to_string()),
             (crate::features::BVH_BUILDER.to_string(), "0".to_string()),
             (crate::features::AMBIENT.to_string(), "0.8".to_string()),
+            (crate::features::BVH_MISS.to_string(), "1".to_string()),
             (crate::features::MERGE_SETTLE.to_string(), "4".to_string()),
             (crate::features::AMBIENT_SPECULAR.to_string(), "1.5".to_string()),
             (crate::features::FIRST_UPLOAD_FRONT.to_string(), "1".to_string()),

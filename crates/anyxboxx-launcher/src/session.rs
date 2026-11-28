@@ -207,6 +207,7 @@ mod tests {
         ("VICTORY_AMBIENT_SPECULAR", "1.5"),
         ("VICTORY_BACKGROUND_CORES", "1"),
         ("VICTORY_BVH_BUILDER", "0"),
+        ("VICTORY_BVH_MISS", "1"),
         ("VICTORY_CARD_BUFFERS_MB", "1536"),
         ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
         ("VICTORY_CARD_REHASH_RUNS", "1"),
