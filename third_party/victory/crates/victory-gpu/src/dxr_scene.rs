@@ -23,6 +23,18 @@ pub struct CachedBlas {
     pub as_buf: AccelerationStructure,
     pub triangles: u64,
     pub opaque: bool,
+    /// Vertex and index counts of each geometry it was built from: an update
+    /// of the same shape refits it in place (`VICTORY_RT_REFIT`).
+    pub shape: Vec<(u32, u32)>,
+}
+
+/// `VICTORY_RT_REFIT=0`: every update of a BLAS is a full build into a new
+/// structure, as before. On by default: updates the title asks for (about 80
+/// of the 83 BLAS builds a frame in the open world) of the same shape refit
+/// the structure in place.
+fn refit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_REFIT").is_none_or(|v| v != "0"))
 }
 
 /// A built host hardware TLAS and its instance count.
@@ -128,9 +140,13 @@ impl DxrScene {
             .map(|t| t.as_buf.gpu_va)
     }
 
-    /// The upload chunks the open list reads: to keep until it has run.
-    pub fn take_uploads(&mut self) -> Vec<ID3D12Resource> {
-        self.uploads.take()
+    /// The open list will signal `fence` when it has run, and the fence
+    /// stands at `completed`: the upload chunks it reads are sealed with it,
+    /// those of lists that have run come back; the oversized uploads it reads
+    /// are returned, to keep with it.
+    pub fn seal_uploads(&mut self, fence: u64, completed: u64) -> Vec<ID3D12Resource> {
+        self.uploads.reclaim(completed);
+        self.uploads.seal(fence)
     }
 
     /// Records a BLAS copy/compact alias (`CopyRaytracingAccelerationStructure`)
@@ -154,6 +170,7 @@ impl DxrScene {
         list: &ID3D12GraphicsCommandList,
         title_blas_va: u64,
         meshes: &[DecodedMesh],
+        update: bool,
     ) -> windows::core::Result<(BuildKeepAlive, Option<Arc<CachedBlas>>)> {
         let mut keep = Vec::with_capacity(meshes.len() * 2 + 1);
         let mut geoms = Vec::with_capacity(meshes.len());
@@ -200,15 +217,25 @@ impl DxrScene {
             return Ok((BuildKeepAlive { buffers: keep }, None));
         }
 
-        let (as_buf, scratch) = self.dxr.build_blas(
-            list,
-            &geoms,
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-        )?;
+        let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
+        if update && refit() {
+            if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape) {
+                let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
+                keep.push(scratch);
+                return Ok((BuildKeepAlive { buffers: keep }, None));
+            }
+        }
+        let flags = if refit() {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+        } else {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+        };
+        let (as_buf, scratch) = self.dxr.build_blas(list, &geoms, flags)?;
         keep.push(scratch);
         let old = self.blases.insert(
             title_blas_va,
-            Arc::new(CachedBlas { as_buf, triangles: total_tris, opaque: all_opaque }),
+            Arc::new(CachedBlas { as_buf, triangles: total_tris, opaque: all_opaque, shape }),
         );
         Ok((BuildKeepAlive { buffers: keep }, old))
     }
@@ -221,7 +248,7 @@ impl DxrScene {
         title_blas_va: u64,
         mesh: &DecodedMesh,
     ) -> windows::core::Result<BuildKeepAlive> {
-        let (keep, _old) = self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(mesh))?;
+        let (keep, _old) = self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(mesh), false)?;
         Ok(keep)
     }
 
@@ -236,7 +263,7 @@ impl DxrScene {
         let Some(mesh) = dxr_geom::extract_console_bvh_triangles(bvh_bytes) else {
             return Ok(None);
         };
-        self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(&mesh)).map(Some)
+        self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(&mesh), false).map(Some)
     }
 
     /// Translates `rtcores::Instance` descriptors (resolving each title BLAS VA

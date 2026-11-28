@@ -171,6 +171,26 @@ struct Counts {
     dxr_tlas_errors: u64,
 }
 
+/// CPU time in the builder, in nanoseconds since the last summary line:
+/// [whole calls, waiting for the lock, decoding title geometry, recording
+/// host BLAS builds, top levels (all of it), unpacking pre-built structures
+/// for them, submitting our list, bottom levels (all of it), opening our
+/// list for a bottom level, keeping and retiring after one, every build
+/// description (all of it)].
+static TIMES: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+
+/// Frames before a pending unpacked structure that did not unpack is tried
+/// again (`VICTORY_RT_RETRY_FRAMES`, default 30; 0 tries at every top level).
+#[cfg(windows)]
+fn retry_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_RT_RETRY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(30))
+}
+
+fn add_time(slot: usize, since: Instant) {
+    TIMES[slot].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Dedicated non-blocking D3D12 command recorder for host DXR BLAS/TLAS builds.
 /// Works identically under `VICTORY_THIN=1` (where title command lists do not
 /// own a `HostList` during recording) and `VICTORY_THIN=0`, recycling command
@@ -215,6 +235,17 @@ impl DxrRecorder {
             in_flight: std::collections::VecDeque::new(),
             pending: Vec::new(),
         })
+    }
+
+    /// The fence value the open list will signal when flushed.
+    fn next_value(&self) -> u64 {
+        self.next_fence
+    }
+
+    /// The fence value the card has reached.
+    fn completed(&self) -> u64 {
+        // SAFETY: a live fence.
+        unsafe { self.fence.GetCompletedValue() }
     }
 
     /// Keeps `buffers` (a build's upload and scratch) until the open list has run.
@@ -284,6 +315,12 @@ struct State {
     /// Unpacked static BLAS destination addresses queued for console-leaf extraction.
     #[cfg(windows)]
     pending_rehydrates: HashSet<u64>,
+    /// Pending unpacked structures tried and not unpacked yet (their bytes
+    /// may not be there yet): the frame from which to try each again. Every
+    /// top level tried them all again before, up to 64 a top level, five top
+    /// levels a frame, each reading and walking the whole structure.
+    #[cfg(windows)]
+    rehydrate_retry: HashMap<u64, u64>,
     /// Live host DXR Tier 1.1 scene manager (lazily initialized once host GPU is up).
     #[cfg(windows)]
     scene: Option<crate::dxr_scene::DxrScene>,
@@ -310,6 +347,8 @@ fn state() -> &'static Mutex<State> {
             tops: HashSet::new(),
             #[cfg(windows)]
             pending_rehydrates: HashSet::new(),
+            #[cfg(windows)]
+            rehydrate_retry: HashMap::new(),
             #[cfg(windows)]
             scene: None,
             #[cfg(windows)]
@@ -407,9 +446,45 @@ unsafe fn bytes<'a>(at: u64, len: usize) -> Option<&'a [u8]> {
     Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
 }
 
+/// A copy of `len` bytes of title memory at `at`, if all of it is readable.
+/// The copy that takes the fault (`host::read_into`, as the geometry
+/// decoder reads), not [`bytes`]'s `VirtualQuery`: about 1,000 of those a
+/// frame in the open world, each taking the address space's lock against
+/// the write-watch askings, cost tens of milliseconds a frame on the
+/// title's thread (`VICTORY_RT_QUERY_READS=1`: as before).
+fn title_copy(at: u64, len: usize) -> Option<Vec<u8>> {
+    if at < 0x1_0000 || at >= 1 << 47 {
+        return None;
+    }
+    #[cfg(windows)]
+    if !query_reads() {
+        let mut out = vec![0u8; len];
+        return crate::host::read_into(at as *const u8, &mut out).then_some(out);
+    }
+    // SAFETY: `bytes` asks before reading.
+    unsafe { bytes(at, len) }.map(<[u8]>::to_vec)
+}
+
+#[cfg(windows)]
+fn query_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_QUERY_READS").is_some_and(|v| v == "1"))
+}
+
 /// # Safety
 /// As [`bytes`].
 unsafe fn read<T: Copy>(at: u64) -> Option<T> {
+    #[cfg(windows)]
+    if !query_reads() {
+        if at < 0x1_0000 || at >= 1 << 47 {
+            return None;
+        }
+        let mut out = std::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: `out` is `size_of::<T>()` writable bytes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
+        // SAFETY: all bytes written on success; `T` is plain numbers.
+        return crate::host::read_into(at as *const u8, dst).then(|| unsafe { out.assume_init() });
+    }
     // SAFETY: the caller's; plain numbers read unaligned.
     unsafe { bytes(at, size_of::<T>()).map(|b| std::ptr::read_unaligned(b.as_ptr().cast::<T>())) }
 }
@@ -455,7 +530,12 @@ impl State {
 
     #[cfg(windows)]
     unsafe fn try_extract_rehydrated(&mut self, title_blas_va: u64) {
-        let Some(hdr) = (unsafe { bytes(title_blas_va, 64) }) else {
+        // Not again for a while unless this try unpacks it (`VICTORY_RT_RETRY_FRAMES`, 0 every top level as before).
+        let wait = retry_frames();
+        if wait > 0 {
+            self.rehydrate_retry.insert(title_blas_va, crate::frame::current() + wait);
+        }
+        let Some(hdr) = title_copy(title_blas_va, 64) else {
             return;
         };
         let version = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0xffff;
@@ -464,7 +544,7 @@ impl State {
             return;
         }
         let total = (nodes as usize + 1) * 64;
-        let Some(raw) = (unsafe { bytes(title_blas_va, total) }) else {
+        let Some(raw) = title_copy(title_blas_va, total) else {
             return;
         };
         let Some(h) = crate::host::made_host() else {
@@ -476,13 +556,14 @@ impl State {
         let Some(list) = rec.list(&h.device) else {
             return;
         };
-        match scene.build_blas_from_console_bvh(list, title_blas_va, raw) {
+        match scene.build_blas_from_console_bvh(list, title_blas_va, &raw) {
             Ok(Some((keep, old))) => {
                 rec.keep(keep.buffers);
                 if let Some(old) = old {
                     crate::host::retire(old);
                 }
                 self.pending_rehydrates.remove(&title_blas_va);
+                self.rehydrate_retry.remove(&title_blas_va);
                 self.counts.dxr_blas_rehydrated += 1;
             }
             Ok(None) => {}
@@ -501,6 +582,7 @@ impl State {
         let c = &mut self.counts;
         *c.build_flags.entry(build.inputs.kind << 8 | build.inputs.flags).or_default() += 1;
         if build.inputs.kind == TOP_LEVEL {
+            let top_t0 = Instant::now();
             c.top += 1;
             c.instances += u64::from(build.inputs.count);
             c.instances_most = c.instances_most.max(build.inputs.count);
@@ -517,11 +599,11 @@ impl State {
             // instead of one syscall per instance (4,900+ VirtualQuery/frame
             // contended on the kernel VAD lock with GetWriteWatch).
             let contig = if build.inputs.layout == 0 && count > 0 {
-                // SAFETY: validated for `count * 64` bytes by a single VirtualQuery.
-                unsafe { bytes(build.inputs.descs, count * size_of::<Instance>()) }
+                title_copy(build.inputs.descs, count * size_of::<Instance>())
             } else {
                 None
             };
+            let contig = contig.as_deref();
             for n in 0..count {
                 let i = if let Some(buf) = contig {
                     // SAFETY: `buf` is at least `count * 64` bytes.
@@ -566,10 +648,13 @@ impl State {
                     }
                     if inst.structure != 0
                         && self.pending_rehydrates.contains(&inst.structure)
+                        && self.rehydrate_retry.get(&inst.structure).is_none_or(|&from| crate::frame::current() >= from)
                         && self.scene.as_ref().is_some_and(|sc| sc.blas_gpu_va(inst.structure).is_none())
                     {
                         // SAFETY: title memory validated by VirtualQuery inside `bytes`.
+                        let t0 = Instant::now();
                         unsafe { self.try_extract_rehydrated(inst.structure) };
+                        add_time(5, t0);
                         extracted += 1;
                     }
                 }
@@ -593,8 +678,10 @@ impl State {
                     }
                 }
             }
+            add_time(4, top_t0);
             return;
         }
+        let bottom_t0 = Instant::now();
         c.bottom += 1;
         if build.inputs.flags & PERFORM_UPDATE != 0 {
             c.updates += 1;
@@ -604,11 +691,11 @@ impl State {
         let mut decoded_meshes = Vec::new();
         let gcount = build.inputs.count.min(1 << 12) as usize;
         let gcontig = if build.inputs.layout == 0 && gcount > 0 {
-            // SAFETY: single VirtualQuery for the contiguous geometry array.
-            unsafe { bytes(build.inputs.descs, gcount * size_of::<Geometry>()) }
+            title_copy(build.inputs.descs, gcount * size_of::<Geometry>())
         } else {
             None
         };
+        let gcontig = gcontig.as_deref();
         for n in 0..gcount {
             let g = if let Some(buf) = gcontig {
                 // SAFETY: `buf` covers `gcount * 56` bytes.
@@ -649,9 +736,11 @@ impl State {
             #[cfg(windows)]
             if self.scene.is_some() && self.recorder.is_some() && t > 0 {
                 // SAFETY: `decode_geometry_from_title` validates every slice via `VirtualQuery`.
+                let t0 = Instant::now();
                 if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&g) } {
                     decoded_meshes.push(mesh);
                 }
+                add_time(2, t0);
             }
         }
         c.triangles += all;
@@ -664,13 +753,22 @@ impl State {
         #[cfg(windows)]
         if let (Some(h), Some(scene), Some(rec)) = (crate::host::made_host(), self.scene.as_mut(), self.recorder.as_mut()) {
             if !decoded_meshes.is_empty() {
-                if let Some(list) = rec.list(&h.device) {
-                    match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
+                let open_t0 = Instant::now();
+                let opened = rec.list(&h.device);
+                add_time(8, open_t0);
+                if let Some(list) = opened {
+                    let update = build.inputs.flags & PERFORM_UPDATE != 0;
+                    let t0 = Instant::now();
+                    let made = scene.build_blas_from_meshes(list, build.dest, &decoded_meshes, update);
+                    add_time(3, t0);
+                    match made {
                         Ok((keep, old)) => {
+                            let t0 = Instant::now();
                             rec.keep(keep.buffers);
                             if let Some(old) = old {
                                 crate::host::retire(old);
                             }
+                            add_time(9, t0);
                             self.counts.dxr_blas_built += 1;
                         }
                         Err(_) => {
@@ -682,6 +780,10 @@ impl State {
                 self.counts.dxr_blas_decode_failed += 1;
             }
         }
+        // (The meshes go here, inside the count.)
+        #[cfg(windows)]
+        drop(decoded_meshes);
+        add_time(7, bottom_t0);
     }
 
     fn line(&mut self) {
@@ -752,6 +854,21 @@ impl State {
             sorted(&c.masks),
             sorted(&c.instance_flags),
         );
+        let ms = |slot: usize| TIMES[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames;
+        tracing::info!(
+            "the title's structure builder, CPU a frame: {:.2} ms in calls ({:.2} waiting for the lock), {:.2} ms decoding geometry, {:.2} ms recording host BLAS builds, {:.2} ms in top levels ({:.2} of it unpacking pre-built structures), {:.2} ms submitting; {:.2} ms in bottom levels ({:.2} opening our list, {:.2} keeping and retiring), {:.2} ms in all build descriptions",
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3),
+            ms(4),
+            ms(5),
+            ms(6),
+            ms(7),
+            ms(8),
+            ms(9),
+            ms(10),
+        );
         self.since = Instant::now();
         self.frame = crate::frame::current();
     }
@@ -763,7 +880,16 @@ impl State {
 /// # Safety
 /// `descs` is the array the title passed.
 pub unsafe fn built(list: usize, count: u32, descs: u64) {
+    let t0 = Instant::now();
+    // SAFETY: as the caller's.
+    unsafe { built_timed(list, count, descs, t0) };
+    add_time(0, t0);
+}
+
+/// [`built`], `t0` its start.
+unsafe fn built_timed(list: usize, count: u32, descs: u64, t0: Instant) {
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
+    add_time(1, t0);
     s.counts.calls += 1;
     let count = count as usize;
     if s.stride.is_none() && count >= 2 {
@@ -799,17 +925,24 @@ pub unsafe fn built(list: usize, count: u32, descs: u64) {
             continue;
         };
         if plausible(&build) {
+            let t0 = Instant::now();
             // SAFETY: the title's description.
             unsafe { s.build(list, &build) };
+            add_time(10, t0);
         }
     }
     #[cfg(windows)]
     {
-        let uploads = s.scene.as_mut().map(|scene| scene.take_uploads()).unwrap_or_default();
-        if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
-            rec.keep(uploads);
+        let t0 = Instant::now();
+        let st = &mut *s;
+        if let (Some(h), Some(rec)) = (crate::host::made_host(), st.recorder.as_mut()) {
+            if let Some(scene) = st.scene.as_mut() {
+                let own = scene.seal_uploads(rec.next_value(), rec.completed());
+                rec.keep(own);
+            }
             rec.flush(h);
         }
+        add_time(6, t0);
     }
     s.line();
 }
@@ -956,7 +1089,7 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                         (crate::host::made_host(), st.scene.as_mut(), st.recorder.as_mut())
                     {
                         if let Some(list) = rec.list(&h.device) {
-                            match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
+                            match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes, false) {
                                 Ok((keep, old)) => {
                                     rec.keep(keep.buffers);
                                     if let Some(old) = old {
@@ -980,9 +1113,12 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
     }
     #[cfg(windows)]
     {
-        let uploads = s.scene.as_mut().map(|scene| scene.take_uploads()).unwrap_or_default();
-        if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
-            rec.keep(uploads);
+        let st = &mut *s;
+        if let (Some(h), Some(rec)) = (crate::host::made_host(), st.recorder.as_mut()) {
+            if let Some(scene) = st.scene.as_mut() {
+                let own = scene.seal_uploads(rec.next_value(), rec.completed());
+                rec.keep(own);
+            }
             rec.flush(h);
         }
     }

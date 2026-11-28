@@ -323,6 +323,14 @@ mod flip_gpu {
 #[cfg(windows)]
 pub(crate) fn presented(through: u64) {
     flip_gpu::presented(through);
+    // Diagnostic: `VICTORY_PRESENT_SLEEP_MS=n` holds the presenting thread
+    // n ms at every present, to see what a slow frame alone changes (the
+    // blinking was gone at 6 fps with ray tracing on: speed or the traces?).
+    static SLEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *SLEEP.get_or_init(|| std::env::var("VICTORY_PRESENT_SLEEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

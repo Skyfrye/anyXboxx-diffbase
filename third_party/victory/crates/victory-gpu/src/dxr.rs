@@ -14,6 +14,9 @@ pub struct AccelerationStructure {
     pub buffer: ID3D12Resource,
     pub gpu_va: u64,
     pub size: u64,
+    /// The scratch an in-place update of it takes, as its build was told:
+    /// an update of the same shape needs no size query of its own.
+    pub update_scratch: u64,
 }
 
 /// Triangle geometry input for [`DxrContext::build_blas`].
@@ -63,6 +66,21 @@ const _: () = assert!(size_of::<RawInstanceDesc>() == 64);
 pub struct DxrContext {
     pub device5: ID3D12Device5,
     pub tier: D3D12_RAYTRACING_TIER,
+    /// The build scratch chunk being filled: (buffer, GPU address, used).
+    scratch: std::sync::Mutex<Option<(ID3D12Resource, u64, u64)>>,
+}
+
+/// Build scratch comes from chunks of this size (`VICTORY_RT_SCRATCH_POOL=0`:
+/// a buffer of its own per build, as before). About 75 builds a frame in
+/// the open world each made a committed buffer for scratch; a region of a
+/// chunk is never handed out twice, and every build keeps a reference to
+/// its chunk with the list that reads it, so the chunk lives until the
+/// last such list has run.
+const SCRATCH_CHUNK: u64 = 32 << 20;
+
+fn scratch_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
 impl DxrContext {
@@ -83,7 +101,7 @@ impl DxrContext {
         if !ok || opts.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
             return None;
         }
-        Some(Self { device5, tier: opts.RaytracingTier })
+        Some(Self { device5, tier: opts.RaytracingTier, scratch: std::sync::Mutex::new(None) })
     }
 
     /// Allocates a default-heap UAV buffer in `initial_state` (256-byte aligned).
@@ -114,6 +132,29 @@ impl DxrContext {
             self.device5.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial_state, None, &mut res)?;
         }
         Ok(res.expect("CreateCommittedResource returned S_OK with null resource"))
+    }
+
+    /// Build scratch of `size` bytes: the buffer to keep until the list that
+    /// reads it has run, and the scratch's GPU address.
+    fn scratch(&self, size: u64) -> windows::core::Result<(ID3D12Resource, u64)> {
+        let need = size.max(256).next_multiple_of(256);
+        if !scratch_pool() || need > SCRATCH_CHUNK / 2 {
+            let buf = self.create_as_buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+            // SAFETY: a live buffer.
+            let va = unsafe { buf.GetGPUVirtualAddress() };
+            return Ok((buf, va));
+        }
+        let mut chunk = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if chunk.as_ref().is_none_or(|c| c.2 + need > SCRATCH_CHUNK) {
+            let buf = self.create_as_buffer(SCRATCH_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+            // SAFETY: a live buffer.
+            let va = unsafe { buf.GetGPUVirtualAddress() };
+            *chunk = Some((buf, va, 0));
+        }
+        let c = chunk.as_mut().expect("a chunk");
+        let va = c.1 + c.2;
+        c.2 += need;
+        Ok((c.0.clone(), va))
     }
 
     /// Allocates an upload-heap buffer and copies `bytes` into it.
@@ -184,6 +225,89 @@ impl DxrContext {
         }
     }
 
+    /// Records an in-place update (refit) of `target`, a BLAS built with
+    /// `ALLOW_UPDATE` from geometries of the same shape, onto `list`: no new
+    /// structure, the small update scratch. A UAV barrier on everything comes
+    /// first (work before it on the queue may still trace `target`) and one
+    /// on `target` after. Returns the scratch, to keep until `list` has run.
+    pub fn update_blas(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        geometries: &[TriangleGeometry],
+        target: &AccelerationStructure,
+    ) -> windows::core::Result<ID3D12Resource> {
+        let list4: ID3D12GraphicsCommandList4 = list.cast()?;
+        let descs: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> = geometries
+            .iter()
+            .map(|g| D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: g.flags,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: g.transform_gpu_va,
+                        IndexFormat: g.index_format,
+                        VertexFormat: g.vertex_format,
+                        IndexCount: g.index_count,
+                        VertexCount: g.vertex_count,
+                        IndexBuffer: g.index_gpu_va,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: g.vertex_gpu_va,
+                            StrideInBytes: g.vertex_stride,
+                        },
+                    },
+                },
+            })
+            .collect();
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE
+                | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE,
+            NumDescs: descs.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: descs.as_ptr() },
+        };
+        let size = if target.update_scratch > 0 {
+            target.update_scratch
+        } else {
+            let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: `descs` lives through the prebuild query and the build.
+            unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild) };
+            prebuild.UpdateScratchDataSizeInBytes
+        };
+        let (scratch, scratch_va) = self.scratch(size)?;
+        let all = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        let after = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&target.buffer) },
+                }),
+            },
+        };
+        let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: target.gpu_va,
+            Inputs: inputs,
+            SourceAccelerationStructureData: target.gpu_va,
+            ScratchAccelerationStructureData: scratch_va,
+        };
+        // SAFETY: an open list; the target and scratch outlive it (the caller
+        // keeps the scratch, the scene the target).
+        unsafe {
+            list.ResourceBarrier(&[all]);
+            list4.BuildRaytracingAccelerationStructure(&build, None);
+            list.ResourceBarrier(&[after]);
+        }
+        Ok(scratch)
+    }
+
     /// Records a hardware BLAS build onto `list` and appends a UAV barrier.
     /// Caller must keep the returned scratch buffer alive until `list` finishes on the GPU.
     pub fn build_blas(
@@ -235,13 +359,10 @@ impl DxrContext {
             prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
-        let scratch = self.create_as_buffer(
-            prebuild.ScratchDataSizeInBytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )?;
+        let (scratch, scratch_va) = self.scratch(prebuild.ScratchDataSizeInBytes)?;
 
-        // SAFETY: valid buffers and open command list.
-        let (dest_va, scratch_va) = unsafe { (dest.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress()) };
+        // SAFETY: a valid buffer.
+        let dest_va = unsafe { dest.GetGPUVirtualAddress() };
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: dest_va,
             Inputs: inputs,
@@ -268,6 +389,7 @@ impl DxrContext {
                 buffer: dest,
                 gpu_va: dest_va,
                 size: prebuild.ResultDataMaxSizeInBytes,
+                update_scratch: prebuild.UpdateScratchDataSizeInBytes,
             },
             scratch,
         ))
@@ -320,12 +442,9 @@ impl DxrContext {
             prebuild.ResultDataMaxSizeInBytes,
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )?;
-        let scratch = self.create_as_buffer(
-            prebuild.ScratchDataSizeInBytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )?;
-        // SAFETY: valid buffers.
-        let (dest_va, scratch_va) = unsafe { (dest.GetGPUVirtualAddress(), scratch.GetGPUVirtualAddress()) };
+        let (scratch, scratch_va) = self.scratch(prebuild.ScratchDataSizeInBytes)?;
+        // SAFETY: a valid buffer.
+        let dest_va = unsafe { dest.GetGPUVirtualAddress() };
 
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: dest_va,
@@ -353,6 +472,7 @@ impl DxrContext {
                 buffer: dest,
                 gpu_va: dest_va,
                 size: prebuild.ResultDataMaxSizeInBytes,
+                update_scratch: prebuild.UpdateScratchDataSizeInBytes,
             },
             scratch,
             inst_buf,
@@ -378,25 +498,37 @@ impl DxrContext {
     }
 }
 
-/// Geometry uploads for BLAS builds, sub-allocated from large mapped chunks
+/// Geometry uploads for BLAS builds, sub-allocated from mapped chunks
 /// instead of two `CreateCommittedResource` calls per geometry (about 390
-/// geometries a frame in the open world). The chunks a list reads go with
-/// that list ([`UploadArena::take`]) and are freed when it has run.
+/// geometries a frame in the open world). The chunks a list reads are
+/// sealed with that list's fence value ([`UploadArena::seal`]) and come back
+/// for reuse once the fence has passed ([`UploadArena::reclaim`]): made and
+/// freed per list (16 MiB each, about 7 lists a frame), they cost the
+/// title's thread 15-20 ms a frame.
 pub struct UploadArena {
-    /// The chunk being filled: (buffer, CPU address, GPU address, size, used).
-    chunk: Option<(ID3D12Resource, *mut u8, u64, u64, u64)>,
-    /// Chunks (and oversized single uploads) the open list reads.
-    done: Vec<ID3D12Resource>,
+    /// The chunk being filled and how much of it is used.
+    chunk: Option<(UploadChunk, u64)>,
+    /// Filled chunks the open list reads.
+    full: Vec<UploadChunk>,
+    /// Sealed chunks, by the fence value after which they are free.
+    busy: std::collections::VecDeque<(u64, Vec<UploadChunk>)>,
+    /// Chunks free for reuse.
+    free: Vec<UploadChunk>,
+    /// Oversized single uploads the open list reads: they go with it.
+    own: Vec<ID3D12Resource>,
 }
 
-// SAFETY: the mapped address is only written under the scene's lock.
+/// A persistently mapped upload chunk: (buffer, CPU address, GPU address).
+struct UploadChunk(#[allow(dead_code, reason = "held: the mapped memory lives while it does")] ID3D12Resource, *mut u8, u64);
+
+// SAFETY: the mapped addresses are only written under the scene's lock.
 unsafe impl Send for UploadArena {}
 
-const ARENA_CHUNK: u64 = 16 << 20;
+const ARENA_CHUNK: u64 = 4 << 20;
 
 impl Default for UploadArena {
     fn default() -> Self {
-        Self { chunk: None, done: Vec::new() }
+        Self { chunk: None, full: Vec::new(), busy: std::collections::VecDeque::new(), free: Vec::new(), own: Vec::new() }
     }
 }
 
@@ -404,35 +536,55 @@ impl UploadArena {
     /// Copies `bytes` into upload memory the open list may read; its GPU address.
     pub fn put(&mut self, dxr: &DxrContext, bytes: &[u8]) -> windows::core::Result<u64> {
         let need = (bytes.len() as u64).max(1).next_multiple_of(256);
-        if need > ARENA_CHUNK / 4 {
+        if need > ARENA_CHUNK / 2 {
             let buf = dxr.create_upload_buffer(bytes)?;
             // SAFETY: a live buffer.
             let va = unsafe { buf.GetGPUVirtualAddress() };
-            self.done.push(buf);
+            self.own.push(buf);
             return Ok(va);
         }
-        if self.chunk.as_ref().is_none_or(|c| c.4 + need > c.3) {
-            if let Some(full) = self.chunk.take() {
-                self.done.push(full.0);
+        if self.chunk.as_ref().is_none_or(|c| c.1 + need > ARENA_CHUNK) {
+            if let Some((full, _)) = self.chunk.take() {
+                self.full.push(full);
             }
-            let (buf, cpu, gpu) = dxr.mapped_upload(ARENA_CHUNK)?;
-            self.chunk = Some((buf, cpu, gpu, ARENA_CHUNK, 0));
+            let fresh = match self.free.pop() {
+                Some(c) => c,
+                None => {
+                    let (buf, cpu, gpu) = dxr.mapped_upload(ARENA_CHUNK)?;
+                    UploadChunk(buf, cpu, gpu)
+                }
+            };
+            self.chunk = Some((fresh, 0));
         }
-        let c = self.chunk.as_mut().expect("a chunk");
-        // SAFETY: `need` bytes from `used` lie inside the mapped chunk.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.1.add(c.4 as usize), bytes.len()) };
-        let va = c.2 + c.4;
-        c.4 += need;
+        let (c, used) = self.chunk.as_mut().expect("a chunk");
+        // SAFETY: `need` bytes from `used` lie inside the mapped chunk, which
+        // no list in flight reads (it is the open list's or was reclaimed).
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.1.add(*used as usize), bytes.len()) };
+        let va = c.2 + *used;
+        *used += need;
         Ok(va)
     }
 
-    /// Every chunk the open list reads, the one being filled too: they go with
-    /// that list; the next list starts a new chunk.
-    pub fn take(&mut self) -> Vec<ID3D12Resource> {
-        if let Some(c) = self.chunk.take() {
-            self.done.push(c.0);
+    /// The open list is closed and signals `fence` when it has run: every
+    /// chunk it reads waits for that; the oversized uploads it reads go with
+    /// it (returned, to keep with the list).
+    pub fn seal(&mut self, fence: u64) -> Vec<ID3D12Resource> {
+        let mut sealed = std::mem::take(&mut self.full);
+        if let Some((c, _)) = self.chunk.take() {
+            sealed.push(c);
         }
-        std::mem::take(&mut self.done)
+        if !sealed.is_empty() {
+            self.busy.push_back((fence, sealed));
+        }
+        std::mem::take(&mut self.own)
+    }
+
+    /// The fence has reached `completed`: the chunks sealed at or before it are free.
+    pub fn reclaim(&mut self, completed: u64) {
+        while self.busy.front().is_some_and(|b| b.0 <= completed) {
+            let (_, chunks) = self.busy.pop_front().expect("a sealed set");
+            self.free.extend(chunks);
+        }
     }
 }
 
