@@ -879,9 +879,27 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                     .or_default() += 1;
                 #[cfg(windows)]
                 if s.scene.is_some() && s.recorder.is_some() && t > 0 {
-                    // SAFETY: `decode_geometry_from_title` validates every read.
-                    if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&geometry) } {
-                        decoded_meshes.push(mesh);
+                    // SAFETY: `decode_geometry_from_title_result` validates every read.
+                    match unsafe { crate::dxr_geom::decode_geometry_from_title_result(&geometry) } {
+                        Ok(mesh) => decoded_meshes.push(mesh),
+                        Err(why) => {
+                            static REHYD_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if REHYD_ERR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                                tracing::info!(
+                                    why,
+                                    dest = format_args!("{:#x}", build.dest),
+                                    ifmt = geometry.index_format,
+                                    vfmt = geometry.vertex_format,
+                                    vstride = geometry.vertex_stride,
+                                    icount = geometry.index_count,
+                                    vcount = geometry.vertex_count,
+                                    ibuf = format_args!("{:#x}", geometry.index_buffer),
+                                    vbuf = format_args!("{:#x}", geometry.vertex_buffer),
+                                    xform = format_args!("{:#x}", geometry.transform),
+                                    "rtcores: rehydrate decode failed"
+                                );
+                            }
+                        }
                     }
                 }
                 #[cfg(feature = "diagnostics")]

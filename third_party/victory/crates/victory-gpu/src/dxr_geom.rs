@@ -82,7 +82,10 @@ pub fn decode_vertices(
     let min_stride = match vertex_format {
         fmt::R32G32B32_FLOAT => 12,
         fmt::R32G32B32A32_FLOAT => 16,
-        fmt::R16G16B16A16_FLOAT | fmt::R16G16B16A16_SNORM => 8,
+        fmt::R16G16B16A16_FLOAT
+        | fmt::R16G16B16A16_UNORM
+        | fmt::R16G16B16A16_SNORM
+        | fmt::QUANTIZED_16 => 8,
         _ => return None,
     };
     let stride = stride.max(min_stride);
@@ -434,14 +437,14 @@ pub fn extract_console_bvh_triangles(bvh_bytes: &[u8]) -> Option<DecodedMesh> {
     (!indices.is_empty()).then_some(DecodedMesh { vertices, indices, opaque: true })
 }
 
-/// Attempts to decode a `rtcores::Geometry` description from live title memory.
+/// Attempts to decode a `rtcores::Geometry` description from live title memory,
+/// returning `Err(reason)` on failure for diagnostics.
 ///
 /// # Safety
-/// The addresses inside `g` must point to readable title memory (or be invalid,
-/// in which case `read_into` returns false and this returns `None`).
-pub unsafe fn decode_geometry_from_title(g: &rtcores::Geometry) -> Option<DecodedMesh> {
+/// The addresses inside `g` must point to readable title memory.
+pub unsafe fn decode_geometry_from_title_result(g: &rtcores::Geometry) -> Result<DecodedMesh, &'static str> {
     if g.kind != 0 || g.vertex_count == 0 || g.vertex_buffer < 0x1_0000 {
-        return None;
+        return Err("invalid_header");
     }
     let stride = match g.vertex_format {
         fmt::R32G32B32_FLOAT => (g.vertex_stride as usize).max(12),
@@ -450,66 +453,75 @@ pub unsafe fn decode_geometry_from_title(g: &rtcores::Geometry) -> Option<Decode
         | fmt::R16G16B16A16_UNORM
         | fmt::R16G16B16A16_SNORM
         | fmt::QUANTIZED_16 => (g.vertex_stride as usize).max(8),
-        _ => return None,
+        _ => return Err("unsupported_vfmt"),
     };
-    let vlen = (g.vertex_count as usize).checked_mul(stride)?;
+    let vlen = (g.vertex_count as usize).checked_mul(stride).ok_or("vlen_overflow")?;
     if vlen > (128 << 20) {
-        return None;
+        return Err("vlen_huge");
     }
     let mut vbuf = vec![0u8; vlen];
     if !crate::host::read_into(g.vertex_buffer as *const u8, &mut vbuf) {
-        return None;
+        return Err("vbuf_unreadable");
     }
     let transform = if g.transform >= 0x1_0000 {
         let mut tbytes = [0u8; 48];
         if !crate::host::read_into(g.transform as *const u8, &mut tbytes) {
-            return None;
+            return Err("xform_unreadable");
         }
         let mut m = [0.0f32; 12];
         for i in 0..12 {
-            m[i] = f32::from_le_bytes(tbytes[i * 4..i * 4 + 4].try_into().ok()?);
+            m[i] = f32::from_le_bytes(tbytes[i * 4..i * 4 + 4].try_into().map_err(|_| "xform_bytes")?);
         }
         Some(m)
     } else {
         None
     };
-    let vertices = decode_vertices(&vbuf, g.vertex_format, g.vertex_count, stride, transform.as_ref())?;
+    let vertices = decode_vertices(&vbuf, g.vertex_format, g.vertex_count, stride, transform.as_ref())
+        .ok_or("vdecode_failed")?;
 
     let indices = if g.index_format == fmt::UNKNOWN || g.index_buffer < 0x1_0000 {
-        decode_indices(&[], fmt::UNKNOWN, g.vertex_count, g.vertex_count)?
+        decode_indices(&[], fmt::UNKNOWN, g.vertex_count, g.vertex_count).ok_or("nonindexed_failed")?
     } else {
         let ilen = match g.index_format {
-            fmt::R16_UINT => (g.index_count as usize).checked_mul(2)?,
-            fmt::R32_UINT => (g.index_count as usize).checked_mul(4)?,
+            fmt::R16_UINT => (g.index_count as usize).checked_mul(2).ok_or("ilen_overflow")?,
+            fmt::R32_UINT => (g.index_count as usize).checked_mul(4).ok_or("ilen_overflow")?,
             fmt::MESHLET_INDEX_53 => {
-                // Read the 16-byte header first to compute the exact meshlet stream size.
                 let mut hdr = [0u8; 16];
                 if !crate::host::read_into(g.index_buffer as *const u8, &mut hdr) {
-                    return None;
+                    return Err("ihdr_unreadable");
                 }
-                let meshlets = (u32::from_le_bytes(hdr[0..4].try_into().ok()?) & 0x7fff_ffff) as usize;
-                let tris = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
-                let verts = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+                let meshlets = (u32::from_le_bytes(hdr[0..4].try_into().unwrap()) & 0x7fff_ffff) as usize;
+                let tris = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                let verts = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
                 let needed = 16usize
                     .saturating_add(meshlets.saturating_mul(16))
                     .saturating_add(tris.saturating_mul(4))
                     .saturating_add(if meshlets > 1 { verts.saturating_mul(2) } else { 0 });
                 needed.max(64).min(64 << 20)
             }
-            _ => return None,
+            _ => return Err("unsupported_ifmt"),
         };
         let mut ibuf = vec![0u8; ilen];
         if !crate::host::read_into(g.index_buffer as *const u8, &mut ibuf) {
-            return None;
+            return Err("ibuf_unreadable");
         }
-        decode_indices(&ibuf, g.index_format, g.index_count, g.vertex_count)?
+        decode_indices(&ibuf, g.index_format, g.index_count, g.vertex_count).ok_or("idecode_failed")?
     };
 
-    Some(DecodedMesh {
+    Ok(DecodedMesh {
         vertices,
         indices,
         opaque: (g.flags & rtcores::OPAQUE) != 0,
     })
+}
+
+/// Attempts to decode a `rtcores::Geometry` description from live title memory.
+///
+/// # Safety
+/// The addresses inside `g` must point to readable title memory (or be invalid,
+/// in which case `read_into` returns false and this returns `None`).
+pub unsafe fn decode_geometry_from_title(g: &rtcores::Geometry) -> Option<DecodedMesh> {
+    unsafe { decode_geometry_from_title_result(g) }.ok()
 }
 
 #[cfg(test)]
