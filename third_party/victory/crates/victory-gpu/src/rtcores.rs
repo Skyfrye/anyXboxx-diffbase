@@ -804,8 +804,12 @@ pub unsafe fn built(list: usize, count: u32, descs: u64) {
         }
     }
     #[cfg(windows)]
-    if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
-        rec.flush(h);
+    {
+        let uploads = s.scene.as_mut().map(|scene| scene.take_uploads()).unwrap_or_default();
+        if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
+            rec.keep(uploads);
+            rec.flush(h);
+        }
     }
     s.line();
 }
@@ -975,8 +979,12 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
         }
     }
     #[cfg(windows)]
-    if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
-        rec.flush(h);
+    {
+        let uploads = s.scene.as_mut().map(|scene| scene.take_uploads()).unwrap_or_default();
+        if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
+            rec.keep(uploads);
+            rec.flush(h);
+        }
     }
     s.line();
 }

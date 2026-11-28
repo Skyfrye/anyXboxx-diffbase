@@ -117,6 +117,34 @@ impl DxrContext {
     }
 
     /// Allocates an upload-heap buffer and copies `bytes` into it.
+    /// A persistently mapped upload buffer of `size` bytes: (buffer, CPU address, GPU address).
+    fn mapped_upload(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8, u64)> {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: valid device and upload buffer descriptor; upload heaps may
+        // stay mapped for the buffer's life.
+        unsafe {
+            self.device5.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res)?;
+            let buf = res.expect("CreateCommittedResource returned S_OK with null resource");
+            let mut ptr = std::ptr::null_mut();
+            buf.Map(0, None, Some(&mut ptr))?;
+            let gpu = buf.GetGPUVirtualAddress();
+            Ok((buf, ptr.cast::<u8>(), gpu))
+        }
+    }
+
     pub fn create_upload_buffer(&self, bytes: &[u8]) -> windows::core::Result<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -347,6 +375,64 @@ impl DxrContext {
         unsafe {
             self.device5.CreateShaderResourceView(None, Some(&desc), dest);
         }
+    }
+}
+
+/// Geometry uploads for BLAS builds, sub-allocated from large mapped chunks
+/// instead of two `CreateCommittedResource` calls per geometry (about 390
+/// geometries a frame in the open world). The chunks a list reads go with
+/// that list ([`UploadArena::take`]) and are freed when it has run.
+pub struct UploadArena {
+    /// The chunk being filled: (buffer, CPU address, GPU address, size, used).
+    chunk: Option<(ID3D12Resource, *mut u8, u64, u64, u64)>,
+    /// Chunks (and oversized single uploads) the open list reads.
+    done: Vec<ID3D12Resource>,
+}
+
+// SAFETY: the mapped address is only written under the scene's lock.
+unsafe impl Send for UploadArena {}
+
+const ARENA_CHUNK: u64 = 16 << 20;
+
+impl Default for UploadArena {
+    fn default() -> Self {
+        Self { chunk: None, done: Vec::new() }
+    }
+}
+
+impl UploadArena {
+    /// Copies `bytes` into upload memory the open list may read; its GPU address.
+    pub fn put(&mut self, dxr: &DxrContext, bytes: &[u8]) -> windows::core::Result<u64> {
+        let need = (bytes.len() as u64).max(1).next_multiple_of(256);
+        if need > ARENA_CHUNK / 4 {
+            let buf = dxr.create_upload_buffer(bytes)?;
+            // SAFETY: a live buffer.
+            let va = unsafe { buf.GetGPUVirtualAddress() };
+            self.done.push(buf);
+            return Ok(va);
+        }
+        if self.chunk.as_ref().is_none_or(|c| c.4 + need > c.3) {
+            if let Some(full) = self.chunk.take() {
+                self.done.push(full.0);
+            }
+            let (buf, cpu, gpu) = dxr.mapped_upload(ARENA_CHUNK)?;
+            self.chunk = Some((buf, cpu, gpu, ARENA_CHUNK, 0));
+        }
+        let c = self.chunk.as_mut().expect("a chunk");
+        // SAFETY: `need` bytes from `used` lie inside the mapped chunk.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), c.1.add(c.4 as usize), bytes.len()) };
+        let va = c.2 + c.4;
+        c.4 += need;
+        Ok(va)
+    }
+
+    /// Every chunk the open list reads, the one being filled too: they go with
+    /// that list; the next list starts a new chunk.
+    pub fn take(&mut self) -> Vec<ID3D12Resource> {
+        if let Some(c) = self.chunk.take() {
+            self.done.push(c.0);
+        }
+        std::mem::take(&mut self.done)
     }
 }
 

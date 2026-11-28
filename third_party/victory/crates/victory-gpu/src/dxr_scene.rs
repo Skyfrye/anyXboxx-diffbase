@@ -56,6 +56,8 @@ pub struct DxrScene {
     tlases: HashMap<u64, HostTlas>,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
+    /// Geometry uploads of the builds recorded into the open list.
+    uploads: crate::dxr::UploadArena,
 }
 
 // SAFETY: D3D12 devices and resources are free-threaded; `DxrScene` is
@@ -74,6 +76,7 @@ impl DxrScene {
             blases: HashMap::new(),
             tlases: HashMap::new(),
             empty_tlas: None,
+            uploads: crate::dxr::UploadArena::default(),
         })
     }
 
@@ -125,6 +128,11 @@ impl DxrScene {
             .map(|t| t.as_buf.gpu_va)
     }
 
+    /// The upload chunks the open list reads: to keep until it has run.
+    pub fn take_uploads(&mut self) -> Vec<ID3D12Resource> {
+        self.uploads.take()
+    }
+
     /// Records a BLAS copy/compact alias (`CopyRaytracingAccelerationStructure`)
     /// so TLAS instances referencing `dest_va` resolve to the host BLAS built at `src_va`.
     /// Returns any previously cached BLAS displaced at `dest_va` so callers can retire it safely.
@@ -166,11 +174,8 @@ impl DxrScene {
             let ibytes = unsafe {
                 std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), mesh.indices.len() * size_of::<u32>())
             };
-            let vbuf = self.dxr.create_upload_buffer(vbytes)?;
-            let ibuf = self.dxr.create_upload_buffer(ibytes)?;
-            let (vva, iva) = unsafe { (vbuf.GetGPUVirtualAddress(), ibuf.GetGPUVirtualAddress()) };
-            keep.push(vbuf);
-            keep.push(ibuf);
+            let vva = self.uploads.put(&self.dxr, vbytes)?;
+            let iva = self.uploads.put(&self.dxr, ibytes)?;
 
             total_tris += (mesh.indices.len() / 3) as u64;
             all_opaque &= mesh.opaque;
