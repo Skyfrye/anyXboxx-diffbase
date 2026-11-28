@@ -379,7 +379,7 @@ version = 4
                     on(RT_CORES, "1"),
                     on(RT_CORES_TRACE, "1"),
                     on(BVH_BUILDER, "0"),
-                    on(AMBIENT, "0"),
+                    on(AMBIENT, "0.8"),
                     on(MERGE_SETTLE, "4"),
                     on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
                     on(FIRST_UPLOAD_FRONT, "1")

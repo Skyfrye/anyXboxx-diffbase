@@ -44,15 +44,15 @@ pub const DEFAULT_TEXTURE_ROOM_PERCENT: u32 = 90;
 pub const LOW_VRAM: &[(&str, &str)] = &[
     ("VICTORY_CARD_BUFFERS_MB", "512"),
     ("VICTORY_CARD_WINDOWS_MB", "0"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
 ];
 
 /// The "12 GB card" preset: buffer copies on the card capped at 1024 MB, draw-data windows at
 /// 512 MB, textures at VIctory's default room. Not measured on a 12 GB card yet.
 pub const MID_VRAM: &[(&str, &str)] = &[
-    ("VICTORY_CARD_BUFFERS_MB", "1024"),
-    ("VICTORY_CARD_WINDOWS_MB", "512"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+    ("VICTORY_CARD_BUFFERS_MB", "768"),
+    ("VICTORY_CARD_WINDOWS_MB", "384"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -96,25 +96,30 @@ impl Hardware {
 }
 
 /// The card reservations for `gb` of card memory: the set's 1536 MB of buffer copies and 1024 MB
-/// of draw-data windows at 16 GB and above, 512 and 384 at 8 GB and below, in a line between
-/// (12 GB: 1024 and 704), in steps of 64 MB.
+/// of draw-data windows at 16 GB and above, 768 and 384 at 12 GB, 512 and 256 at 8 GB and below,
+/// in lines between, in steps of 64 MB. (A tester's 12 GB card with 1024 and 512 lost the device
+/// after 14 minutes with its memory at 97% of the budget and 6 GB in the PC's, 2026-11-28.)
 pub fn card_reservations(gb: u32) -> (u32, u32) {
     let gb = gb.clamp(FLOOR_VRAM_GB, TUNED_VRAM_GB);
-    let span = TUNED_VRAM_GB - FLOOR_VRAM_GB;
-    let line = |low: u32, high: u32| {
-        let mb = low + (high - low) * (gb - FLOOR_VRAM_GB) / span;
+    let mid = RT_DEFAULT_VRAM_GB;
+    let line = |at8: u32, at12: u32, at16: u32| {
+        let mb = if gb <= mid {
+            at8 + (at12 - at8) * (gb - FLOOR_VRAM_GB) / (mid - FLOOR_VRAM_GB)
+        } else {
+            at12 + (at16 - at12) * (gb - mid) / (TUNED_VRAM_GB - mid)
+        };
         mb / 64 * 64
     };
-    (line(512, 1536), line(384, 1024))
+    (line(512, 768, 1536), line(256, 384, 1024))
 }
 
-/// The room left for textures: 96% of the card's budget at 16 GB and above, 85% at 12 GB and
-/// below (the card stays within its budget), 90% between.
+/// The room left for textures: 96% of the card's budget at 16 GB and above, 80% at 12 GB and
+/// below (the card stays within its budget with room for the RT structures), 88% between.
 pub fn texture_room(gb: u32) -> u32 {
     match gb {
         g if g >= TUNED_VRAM_GB => 96,
-        g if g <= RT_DEFAULT_VRAM_GB => 85,
-        _ => 90,
+        g if g <= RT_DEFAULT_VRAM_GB => 80,
+        _ => 88,
     }
 }
 
@@ -214,10 +219,11 @@ mod tests {
     fn the_card_reservations_follow_the_cards_memory() {
         assert_eq!(card_reservations(16), (1536, 1024));
         assert_eq!(card_reservations(24), (1536, 1024));
-        assert_eq!(card_reservations(12), (1024, 704));
-        assert_eq!(card_reservations(10), (768, 512));
-        assert_eq!(card_reservations(8), (512, 384));
-        assert_eq!(card_reservations(6), (512, 384));
+        assert_eq!(card_reservations(12), (768, 384));
+        assert_eq!(card_reservations(14), (1152, 704));
+        assert_eq!(card_reservations(10), (640, 320));
+        assert_eq!(card_reservations(8), (512, 256));
+        assert_eq!(card_reservations(6), (512, 256));
         for gb in 6..=24 {
             let (b, w) = card_reservations(gb);
             let (b2, w2) = card_reservations(gb + 1);
@@ -226,9 +232,9 @@ mod tests {
         }
         assert_eq!(texture_room(16), 96);
         assert_eq!(texture_room(24), 96);
-        assert_eq!(texture_room(12), 85);
-        assert_eq!(texture_room(8), 85);
-        assert_eq!(texture_room(14), 90);
+        assert_eq!(texture_room(12), 80);
+        assert_eq!(texture_room(8), 80);
+        assert_eq!(texture_room(14), 88);
     }
 
     #[test]
@@ -256,9 +262,9 @@ mod tests {
             threads: Some(12),
         };
         let pairs = scaled(&diffbase(), &rtx_4070);
-        assert_eq!(get(&pairs, CARD_BUFFERS_MB), Some(1024));
-        assert_eq!(get(&pairs, CARD_WINDOWS_MB), Some(704));
-        assert_eq!(get(&pairs, TEXTURE_ROOM_PERCENT), Some(85));
+        assert_eq!(get(&pairs, CARD_BUFFERS_MB), Some(768));
+        assert_eq!(get(&pairs, CARD_WINDOWS_MB), Some(384));
+        assert_eq!(get(&pairs, TEXTURE_ROOM_PERCENT), Some(80));
         assert_eq!(get(&pairs, THIN_THREADS), Some(8));
         assert_eq!(get(&pairs, UNDER_THREADS), Some(6));
         assert_eq!(get(&pairs, LAND_THREADS), Some(4));

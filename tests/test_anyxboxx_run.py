@@ -86,7 +86,7 @@ def test_the_diffbase_table_is_the_tuned_set_without_card_awake_then_its_additio
 def test_the_rt_cores_set_is_the_test_builds_ray_tracing():
     # The launcher's default lighting on DXR 1.1 cards, applied over DIFFBASE (2026-11-28 test build).
     assert dict(rust_table("RT_CORES")) == {"VICTORY_RT_CORES": "1", "VICTORY_RT_CORES_TRACE": "1",
-                                            "VICTORY_BVH_BUILDER": "0", "VICTORY_AMBIENT": "0",
+                                            "VICTORY_BVH_BUILDER": "0", "VICTORY_AMBIENT": "0.8",
                                             "VICTORY_MERGE_SETTLE": "4"}
 
 

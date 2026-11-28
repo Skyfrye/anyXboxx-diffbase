@@ -197,7 +197,7 @@ mod tests {
     /// native), and two switches of the harness that VIctory does not read (`VICTORY_DISCORD`,
     /// `VICTORY_TITLE_PRIORITIES`).
     const TEST_BUILD: &[(&str, &str)] = &[
-        ("VICTORY_AMBIENT", "0"),
+        ("VICTORY_AMBIENT", "0.8"),
         ("VICTORY_AMBIENT_SPECULAR", "1.5"),
         ("VICTORY_BACKGROUND_CORES", "1"),
         ("VICTORY_BVH_BUILDER", "0"),
@@ -434,8 +434,8 @@ mod tests {
         let env = sorted_env(&plan);
         for (name, wanted) in [
             ("VICTORY_CARD_BUFFERS_MB", "512"),
-            ("VICTORY_CARD_WINDOWS_MB", "384"),
-            ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
+            ("VICTORY_CARD_WINDOWS_MB", "256"),
+            ("VICTORY_TEXTURE_ROOM_PERCENT", "80"),
             ("VICTORY_THIN_THREADS", "8"),
             ("VICTORY_UNDER_THREADS", "6"),
             ("VICTORY_LAND_THREADS", "4"),

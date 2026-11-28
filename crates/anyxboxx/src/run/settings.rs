@@ -174,7 +174,8 @@ pub const DIFFBASE: &[(&str, &str)] = &[
 /// `anyxboxx run`). The title's structure builder calls are followed and built on the host
 /// (`VICTORY_RT_CORES`), its ray traces lowered to ray queries against them
 /// (`VICTORY_RT_CORES_TRACE`), the title's own compute builder left off (`VICTORY_BVH_BUILDER`),
-/// and the ambient stand-in off (`VICTORY_AMBIENT`: the rays answer now), and copies merged under
+/// the ambient stand-in kept (`VICTORY_AMBIENT=0.8`: the reflection and GI rays still find nothing
+/// with the builder off, and interiors went black with glowing eyes), and copies merged under
 /// flights' writes settled where the title's bytes differ (`VICTORY_MERGE_SETTLE=4`: plants and
 /// blocks blinked in 11% of the frames with RT on, 3% with it). Applied over [`DIFFBASE`], which
 /// stays the set without ray tracing. Measured 2026-11-28 on an RTX 5080, Ryzen 7 9800X3D,
@@ -184,7 +185,7 @@ pub const RT_CORES: &[(&str, &str)] = &[
     ("VICTORY_RT_CORES", "1"),
     ("VICTORY_RT_CORES_TRACE", "1"),
     ("VICTORY_BVH_BUILDER", "0"),
-    ("VICTORY_AMBIENT", "0"),
+    ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_MERGE_SETTLE", "4"),
 ];
 
