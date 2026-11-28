@@ -38,6 +38,9 @@ pub(crate) struct Pending {
     was_slow: AtomicBool,
     /// Taken by a worker while a draw had asked for it (a draw waits for it).
     was_asked: AtomicBool,
+    /// A first use waited its whole budget and the pipeline was still not made: later frames do
+    /// not wait for it again (`VICTORY_WAIT_ONCE`, on by default; not for passes over the screen).
+    missed_wait: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
@@ -249,6 +252,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             was_asked: AtomicBool::new(false),
+            missed_wait: AtomicBool::new(false),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
@@ -396,8 +400,18 @@ fn shared_budget() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
+/// A pipeline that missed one wait is not waited for again (`VICTORY_WAIT_ONCE=0`: every frame
+/// waits, as before). A slow pipeline then costs one frame's budget, not every frame's until done.
+fn wait_once() -> bool {
+    static ONCE: OnceLock<bool> = OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var("VICTORY_WAIT_ONCE").map_or(true, |v| v.trim() != "0"))
+}
+
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
+    if !screen && wait_once() && p.missed_wait.load(Ordering::Relaxed) {
+        return;
+    }
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
         return;
@@ -433,6 +447,11 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    // Only after a real chance (half a frame's budget or more): one that got the end of a budget
+    // others spent waits again next frame.
+    if !screen && p.made.get().is_none() && left >= budget / 2 {
+        p.missed_wait.store(true, Ordering::Relaxed);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {

@@ -105,12 +105,17 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // The NaN scrub left image stores alone from 2026-11-28 (it broke packed data): not the
+        // translations made with it before.
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"scrub colours only;");
+        }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
         for name in [
-            // Colours and image stores with NaN made 0.
+            // Colours with NaN made 0 (image stores no longer: see below).
             "VICTORY_NAN_SCRUB",
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",

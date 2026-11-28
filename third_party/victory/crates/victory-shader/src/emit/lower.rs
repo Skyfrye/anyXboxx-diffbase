@@ -12440,10 +12440,8 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
-            // `VICTORY_NAN_SCRUB=1` ([`Self::scrub_nan`]).
-            for v in &mut vals {
-                *v = self.scrub_nan(*v);
-            }
+            // Not scrubbed (`VICTORY_NAN_SCRUB`): image stores carry packed and integer data through
+            // float registers too, and zeroing their "NaN" bit patterns broke geometry (2026-11-28).
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
