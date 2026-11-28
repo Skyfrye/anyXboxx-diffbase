@@ -6291,7 +6291,12 @@ impl Host {
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            let asking = std::time::Instant::now();
+            let kept = keeps_asking(&ranges);
+            if !kept {
+                crate::watch::ask_once(&ranges);
+            }
+            note_asking(asking.elapsed(), kept);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -6335,7 +6340,11 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
-        crate::watch::ask_once_end();
+        // With `VICTORY_WATCH_PER_RELEASE` the asking stands for the parts
+        // that follow until the title's next release point ([`keeps_asking`]).
+        if !watch_per_release() {
+            crate::watch::ask_once_end();
+        }
         // Every check of the submission's textures has run: what a list
         // samples that changed, with no upload ahead of it in the
         // submission, is uploaded by its prelude (`crate::texture::late_uploads`).
@@ -8470,6 +8479,97 @@ impl std::hash::Hasher for AddressHash {
 /// They only grow: the frame-rate line takes what they grew by
 /// ([`split_grown`]), and the book of frames reads them at every present
 /// ([`book_counters`]).
+/// The title's release points so far: its `ExecuteCommandLists` calls and
+/// CPU fence signals. What the title wrote before one, the work submitted
+/// before it sees (the console's contract); a part prepared with no release
+/// since the last part's asking has no new title bytes to find there.
+pub(crate) static RELEASES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostic for change 4.2 of the memory-sync design: the submitting
+/// thread's write-watch askings, split by whether a release point came since
+/// the asking before (count, ns): [0] after a release, [1] none since.
+static ASKINGS: [[std::sync::atomic::AtomicU64; 2]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// `VICTORY_WATCH_PER_RELEASE=1` (off by default; `crate::ab`-able in
+/// diagnostics builds): the write watch is asked once per release point of
+/// the title (an `ExecuteCommandLists` or a CPU fence signal), not once per
+/// part of a submission. By the console's contract the title's bytes that a
+/// part reads are final at the release that submitted it, so a part prepared
+/// with no release since the last asking, whose ranges that asking covered,
+/// has nothing new to find. Our own writes of title memory in between (copies,
+/// landings) are noted in the standing asking ([`crate::watch::wrote`]).
+/// (Design: "memory sync from the console's contract", change 4.2.)
+pub(crate) fn watch_per_release() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WATCH_PER_RELEASE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATCH_PER_RELEASE").is_some_and(|v| v == "1"))
+}
+
+/// The release point and the ranges (sorted, joined) of the asking that
+/// stands ([`watch_per_release`]).
+static ASKED: Mutex<(u64, Vec<(usize, usize)>)> = Mutex::new((u64::MAX, Vec::new()));
+
+/// With [`watch_per_release`]: whether the asking that stands serves a part
+/// refreshing `ranges` (same release point, every range inside it); if not,
+/// the caller asks, and this remembers what for.
+fn keeps_asking(ranges: &[(usize, usize)]) -> bool {
+    let on = watch_per_release();
+    let now = RELEASES.load(Ordering::Relaxed);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    if on && asked.0 == now && crate::watch::asking_stands() {
+        let covered = ranges.iter().all(|&(from, to)| {
+            from >= to || {
+                let i = asked.1.partition_point(|&(a, _)| a <= from);
+                i > 0 && asked.1[i - 1].1 >= to
+            }
+        });
+        if covered {
+            return true;
+        }
+    }
+    let mut joined = ranges.to_vec();
+    joined.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(joined.len());
+    for (a, b) in joined {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    *asked = (now, merged);
+    false
+}
+
+fn note_asking(took: std::time::Duration, kept: bool) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static FRAME0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if kept {
+        KEPT.fetch_add(1, Ordering::Relaxed);
+    }
+    let now = RELEASES.load(Ordering::Relaxed);
+    let kind = usize::from(LAST.swap(now, Ordering::Relaxed) == now);
+    ASKINGS[kind][0].fetch_add(1, Ordering::Relaxed);
+    ASKINGS[kind][1].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    let n = ASKINGS[0][0].load(Ordering::Relaxed) + ASKINGS[1][0].load(Ordering::Relaxed);
+    if n % 4096 == 0 {
+        let frame = crate::frame::current();
+        let frames = frame.saturating_sub(FRAME0.swap(frame, Ordering::Relaxed)).max(1) as f64;
+        let [a, b] = [0, 1].map(|k| (ASKINGS[k][0].swap(0, Ordering::Relaxed), ASKINGS[k][1].swap(0, Ordering::Relaxed)));
+        tracing::info!(
+            "write-watch askings per frame (last {frames} frames): after a release point {:.1} ({:.2} ms), with no release since the asking before {:.1} ({:.2} ms); of all, {:.1} served by the asking that stood (VICTORY_WATCH_PER_RELEASE)",
+            a.0 as f64 / frames,
+            a.1 as f64 / frames / 1e6,
+            b.0 as f64 / frames,
+            b.1 as f64 / frames / 1e6,
+            KEPT.swap(0, Ordering::Relaxed) as f64 / frames
+        );
+    }
+}
+
 static SPLIT: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// What [`SPLIT`] grew by since the last frame-rate line.

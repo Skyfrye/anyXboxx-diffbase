@@ -576,6 +576,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    crate::host::RELEASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
@@ -1200,13 +1201,14 @@ const PAGE: u64 = 64 << 10;
 /// one constant page or of unmapped pages). Done at once: every earlier
 /// submission has run.
 extern "system" fn copy_page_mappings(
-    _: This,
+    this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
+    note_mapping_flags(flags);
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
@@ -1218,16 +1220,10 @@ extern "system" fn copy_page_mappings(
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // What to map (at, from, bytes; from 0: unmapped), read now: the title
+    // may reuse its batches once the call returns.
+    let mut ops: Vec<(u64, u64, u64)> = Vec::new();
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
-    let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
-        }
-        None => map(to, from, len),
-    };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
             continue;
@@ -1240,24 +1236,67 @@ extern "system" fn copy_page_mappings(
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
             kinds(r.kind, r.count);
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
+            match r.kind {
+                0 if inside(r.count) => ops.push((at, source, len)),
+                1 if inside(1) => ops.extend((0..u64::from(r.count)).map(|k| (at + k * PAGE, source, PAGE))),
+                2 => ops.push((at, 0, len)),
+                3 => {}
+                _ => ok = false,
+            }
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
-    }
-    if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+    let many = crate::resource::many_page_mapper();
+    let apply = move || {
+        let done = match many {
+            Some(many) => many(&ops),
+            None => ops.iter().all(|&(at, from, len)| map(at, from, len)),
+        };
+        if !(ok && done) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        }
+    };
+    // Without `NO_HAZARD` the console maps the pages in the queue's order,
+    // once the work submitted before has run; ours mapped them at once,
+    // under submissions still waiting in our line ([`remap_in_line`]).
+    if flags & 1 == 0 && remap_in_line() && behind::on() {
+        behind::remap(this, Box::new(apply));
+    } else {
+        apply();
     }
     S_OK
+}
+
+/// `VICTORY_REMAP_IN_LINE=1` (off by default): the title's page-mapping
+/// copies without `NO_HAZARD` (all of the title's, 4,096 of 4,096 in run
+/// gpt1) wait in our submission line behind what their queue submitted
+/// before (`crate::queue::behind`), as on the console, instead of mapping at
+/// once while those submissions still wait to be prepared. Suspected cause
+/// of textures that change for a frame.
+fn remap_in_line() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_IN_LINE").is_some_and(|v| v == "1"))
+}
+
+/// The title's page-mapping calls by their flags (bit 0 `NO_HAZARD`: the
+/// title says no work in flight uses the pages, so the console maps them at
+/// once; without it the console first lets earlier work on the queue finish,
+/// where ours maps at once either way), logged at each power of two.
+fn note_mapping_flags(flags: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let n = BY[(flags as usize).min(3)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        let all: Vec<u64> = BY.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            none = all[0],
+            no_hazard = all[1],
+            two_mb_pages = all[2],
+            other = all[3],
+            "the title's page-mapping calls by flags (bit 0 NO_HAZARD, bit 1 2 MB pages)"
+        );
+    }
 }
 
 /// Pages of the title's page-mapping copies by kind of range (0 copied, 1 one

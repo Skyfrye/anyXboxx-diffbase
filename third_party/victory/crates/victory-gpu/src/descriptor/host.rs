@@ -455,17 +455,34 @@ enum Neutral {
     Volume = 3,
 }
 
-/// The stand-in texture of `kind`: 1x1 (and one deep), each slice
-/// [`NEUTRAL_TEXEL`], made and filled once.
+/// The stand-in texture of `kind`, every texel [`NEUTRAL_TEXEL`], made and
+/// filled once: as wide as [`neutral_size`] says.
 fn neutral(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
 }
 
+/// Width, height and depth of the stand-in of `kind`. A title reads some
+/// textures by texel position (a palette or a lookup table by an index from
+/// its own data): past a 1x1 stand-in's one texel such a read returns 0, and
+/// a road reflector whose tint palette was not uploaded yet came out black
+/// (its colour times 0; replay of run st3, 2026-11-28). So they are as wide
+/// as such tables usually are: 256 texels on a line, 64x64 flat, 16 deep.
+/// `VICTORY_WIDE_STANDINS=1` (off by default until checked in the game's
+/// picture): wider; else 1x1, as before.
+fn neutral_size(kind: Neutral) -> (u32, u32, u32) {
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*WIDE.get_or_init(|| std::env::var_os("VICTORY_WIDE_STANDINS").is_some_and(|v| v == "1")) {
+        return (1, 1, 1);
+    }
+    match kind {
+        Neutral::Line => (256, 1, 1),
+        Neutral::Flat | Neutral::Cube => (64, 64, 1),
+        Neutral::Volume => (16, 16, 16),
+    }
+}
+
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
-    // A slice's texel starts on the placement alignment, its row on the
-    // pitch alignment.
-    const SLICE: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
     let host = host()?;
     let device = &host.device;
     let (dimension, slices) = match kind {
@@ -474,12 +491,22 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
         Neutral::Cube => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 6),
         Neutral::Volume => (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 1),
     };
-    let (from, data) = host.upload_buffer(SLICE * u64::from(slices))?;
+    let (width, height, depth) = neutral_size(kind);
+    // Rows start on the pitch alignment, slices on the placement alignment.
+    let align = |n: u64, to: u64| n.div_ceil(to) * to;
+    let pitch = align(u64::from(width) * 4, u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+    let slice_bytes = align(pitch * u64::from(height) * u64::from(depth), u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+    let (from, data) = host.upload_buffer(slice_bytes * u64::from(slices))?;
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        for slice in 0..usize::from(slices) {
-            std::ptr::copy_nonoverlapping(NEUTRAL_TEXEL.as_ptr(), data.add(slice * SLICE as usize), NEUTRAL_TEXEL.len());
+        for slice in 0..u64::from(slices) {
+            for row in 0..u64::from(height) * u64::from(depth) {
+                let at = data.add((slice * slice_bytes + row * pitch) as usize);
+                for texel in 0..width as usize {
+                    std::ptr::copy_nonoverlapping(NEUTRAL_TEXEL.as_ptr(), at.add(texel * 4), NEUTRAL_TEXEL.len());
+                }
+            }
         }
         let mut made: Option<ID3D12Resource> = None;
         device
@@ -488,9 +515,9 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: dimension,
-                    Width: 1,
-                    Height: 1,
-                    DepthOrArraySize: slices,
+                    Width: u64::from(width),
+                    Height: height,
+                    DepthOrArraySize: if kind == Neutral::Volume { depth as u16 } else { slices },
                     MipLevels: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -515,13 +542,13 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: slice },
             };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: u64::from(slice) * SLICE,
+                Offset: u64::from(slice) * slice_bytes,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                    Width: 1,
-                    Height: 1,
-                    Depth: 1,
-                    RowPitch: D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                    Width: width,
+                    Height: height,
+                    Depth: depth,
+                    RowPitch: pitch as u32,
                 },
             };
             let source = D3D12_TEXTURE_COPY_LOCATION {
@@ -1486,8 +1513,25 @@ impl Queued {
 /// others: the frame each was written in, the slot and its write's number.
 type Due = [Vec<(u64, u32, u64)>; 2];
 
+/// `VICTORY_TRACE_SLOT=<title slot>` (diagnostic, off by default): every
+/// change of that slot in the queue of textures picked by index is logged
+/// (queued with its state, taken out), and whether `mirror` was asked for it
+/// and what it made. For a texture that stays a stand-in (a road
+/// reflector's tint palette at slot 57159 in run st3, 2026-11-28).
+pub(crate) fn traced_slot() -> Option<u32> {
+    static SLOT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SLOT.get_or_init(|| std::env::var("VICTORY_TRACE_SLOT").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+fn trace_slot(index: u32, what: std::fmt::Arguments) {
+    if traced_slot() == Some(index) {
+        tracing::info!(slot = index, frame = crate::frame::current(), "traced slot: {what}");
+    }
+}
+
 impl TextureQueue {
     fn insert(&mut self, index: u32, waiting: Waiting) {
+        trace_slot(index, format_args!("queued {waiting:?}"));
         if self.slots.insert(index, waiting).is_none() {
             self.queued.set(index, true);
         }
@@ -1496,6 +1540,7 @@ impl TextureQueue {
     fn take_out(&mut self, index: u32) -> bool {
         let was = self.slots.remove(&index).is_some();
         if was {
+            trace_slot(index, format_args!("taken out of the queue"));
             self.queued.set(index, false);
         }
         was
@@ -4434,6 +4479,11 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        if traced_slot() == Some(index) {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            trace_slot(index, format_args!("mirror asked (for a draw {for_draw}), record words {words:x?}"));
+        }
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -6576,7 +6626,10 @@ mod tests {
                         },
                     },
                 };
-                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                // The first texel of the slice (stand-ins are wider than one:
+                // `neutral_size`).
+                let first = D3D12_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&first));
             }
             list.Close().unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();

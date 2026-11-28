@@ -1216,6 +1216,11 @@ pub(crate) fn alone_line(frames: f64) {
 
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
+/// Whether a submission's one asking stands ([`ask_once`], until [`ask_once_end`]).
+pub(crate) fn asking_stands() -> bool {
+    journal().kept
+}
+
 pub(crate) fn ask_once_end() {
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
