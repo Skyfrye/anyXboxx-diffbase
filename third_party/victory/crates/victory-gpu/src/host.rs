@@ -3464,19 +3464,19 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
 ///
-/// With small title buffers on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`)
-/// both ways show a fault (2026-11-28), so something that crosses parts is
-/// wrong whichever way they are grouped:
-/// - joined by 8, plants and trees blink out for a frame at a time: one run
-///   switching this every 15 s with `VICTORY_AB` at the docks, 31% of frames
-///   with blips joined, 3% not joined; walking the open world 24% against 14%;
-/// - not joined, the sky, clouds and shading are banded (posterized) in every
-///   outdoor frame (the same build and route, frame for frame), and the first
-///   scene loses about 2 fps (24.5 against 26-27).
+/// Not with small title buffers on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`):
+/// joined by 8, plants and trees blink out for a frame at a time (2026-11-28,
+/// the docks: one run switching this every 15 s with `VICTORY_AB`, 31% of
+/// frames with blips joined, 3% not joined; one run joined until 80 s and not
+/// after, 45% before and 7% after; walking the open world 24% against 14%).
+/// Not joined, the first scene loses about 2 fps (24.5 against 26-27). Why
+/// joining breaks those copies is not known. Settling the copies under 4 MiB
+/// instead of merging the title's bytes under flights' writes
+/// (`crate::shadow`'s `VICTORY_MERGE_SETTLE=2`) also stops the blinking, at
+/// 16 fps.
 ///
-/// Settling the copies under 4 MiB instead of merging the title's bytes under
-/// flights' writes (`crate::shadow`'s `VICTORY_MERGE_SETTLE=2`) also stops the
-/// blinking, at 16 fps.
+/// (A posterized picture seen in an unjoined run is not this switch's: about
+/// half of all runs are banded from their first world frame, joined or not.)
 pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
