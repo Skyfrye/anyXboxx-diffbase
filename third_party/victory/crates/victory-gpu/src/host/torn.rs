@@ -142,6 +142,12 @@ impl Check {
         self.found[i].store(if self::hash(bytes) == hash { 1 } else { 2 }, Ordering::Relaxed);
     }
 
+    /// Whether the piece that part `i` of what is landed is of was looked at
+    /// and is not what the flight ended with ([`hold`]).
+    pub(super) fn torn(&self, i: usize) -> bool {
+        self.found[self.within[i]].load(Ordering::Relaxed) == 2
+    }
+
     /// All is landed: what was found is kept for later flights.
     pub(super) fn done(&self, suspects: &mut Suspects) {
         for ((piece, _), found) in self.of.iter().zip(&self.found) {
@@ -153,6 +159,24 @@ impl Check {
         }
     }
 }
+
+/// Whether a piece found torn ([`Check::torn`]) is not landed at all
+/// (`VICTORY_TORN_HOLD=1`, or in `VICTORY_AB`; off by default): title memory
+/// and the CPU's side keep what they had, older but whole, and a later
+/// flight's fetch of it lands it ([`Suspects`]). Landed, a counter cleared
+/// and not counted up again or a list half filled is what the title reads
+/// as the flight's result until then.
+pub(super) fn hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TORN_HOLD") {
+        return on;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TORN_HOLD").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line, parts of pieces not landed ([`hold`]).
+pub(super) static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Of a result of the compare: whether the piece differs.
 pub(super) fn flagged(result: u32) -> bool {

@@ -26,6 +26,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event (and the kinds after it, which share its tick).
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -201,6 +203,11 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    // The flip waits for the card too (`VICTORY_FLIP_GPU`, [`flip_gpu`]).
+    #[cfg(windows)]
+    if hr == S_OK && kind >= FLIP {
+        flip_gpu::wait();
+    }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -223,6 +230,99 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// The flip as the card has it (`VICTORY_FLIP_GPU=<n>`; 0 or unset: off,
+/// the flip is the clock's tick alone, as before).
+///
+/// The title waits for the flip before each present, and reuses what a
+/// frame wrote (descriptor slots it picks by index, constants) once that
+/// frame has flipped. Our flip was the clock's tick: it came every 33 ms
+/// whatever the card had run, and the card runs our frames in 40 to 55 ms,
+/// behind the title. In the open world the title then wrote 400 to 800
+/// table slots a frame that draws recorded before still had to read
+/// (`RECYCLED`, "table slots remade before their draw ran"), and plants
+/// blinked out for a frame (run pw1, the pop watch; the user's screenshots,
+/// 2026-11-28).
+///
+/// With it, a flip wait ends when the card has also run every submission
+/// the title had made by the present `n` presents back (1: the frame before
+/// this one is on the screen; the title records the next while the card
+/// runs this one). It gives up after [`MOST_MS`], so a frame the card
+/// cannot finish without the title (a wait of a list on a value the title
+/// writes after the present) never stalls for good.
+#[cfg(windows)]
+mod flip_gpu {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The longest a flip waits for the card.
+    const MOST_MS: u64 = 250;
+    /// The presents remembered.
+    const RING: usize = 16;
+
+    pub(super) fn depth() -> u64 {
+        static DEPTH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *DEPTH.get_or_init(|| {
+            let n = std::env::var("VICTORY_FLIP_GPU").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            if n > 0 {
+                tracing::info!(presents = n, "the flip waits for the card too (VICTORY_FLIP_GPU)");
+            }
+            n.min(RING as u64 - 1)
+        })
+    }
+
+    /// Presents so far, and the submission each closed.
+    static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    static CLOSED: [AtomicU64; RING] = [const { AtomicU64::new(0) }; RING];
+    /// Waits that found the card behind, their microseconds, those given up.
+    static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    pub(super) fn presented(through: u64) {
+        let n = PRESENTS.load(Relaxed);
+        CLOSED[(n % RING as u64) as usize].store(through, Relaxed);
+        PRESENTS.store(n + 1, Relaxed);
+        if (n + 1).is_multiple_of(256) && depth() > 0 {
+            let [waits, us, gave_up] = [0, 1, 2].map(|i| WAITS[i].swap(0, Relaxed));
+            tracing::info!(
+                "flips that waited for the card (VICTORY_FLIP_GPU={}), the last 256 presents: {waits}, {:.1} ms in all, {gave_up} given up after {MOST_MS} ms",
+                depth(),
+                us as f64 / 1000.0
+            );
+        }
+    }
+
+    pub(super) fn wait() {
+        let depth = depth();
+        let n = PRESENTS.load(Relaxed);
+        if depth == 0 || n < depth {
+            return;
+        }
+        let target = CLOSED[((n - depth) % RING as u64) as usize].load(Relaxed);
+        if crate::host::submissions().1 >= target {
+            return;
+        }
+        let _waiting = crate::timeline::span("the flip: waiting for the card");
+        let began = std::time::Instant::now();
+        let most = std::time::Duration::from_millis(MOST_MS);
+        let mut gave_up = false;
+        while crate::host::submissions().1 < target {
+            if began.elapsed() >= most {
+                gave_up = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        WAITS[0].fetch_add(1, Relaxed);
+        WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        WAITS[2].fetch_add(u64::from(gave_up), Relaxed);
+    }
+}
+
+/// A present of the title's has been taken: the submissions it closes
+/// (for [`flip_gpu`]).
+#[cfg(windows)]
+pub(crate) fn presented(through: u64) {
+    flip_gpu::presented(through);
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

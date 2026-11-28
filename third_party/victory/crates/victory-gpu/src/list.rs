@@ -380,7 +380,7 @@ fn cut(this: This, wait: ValueWait) {
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+            .continue_on(host);
     }
 }
 
@@ -918,6 +918,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    // Render target, unordered access, depth write, copy destination.
+    const WRITES: u32 = 0x4 | 0x8 | 0x10 | COPY_DEST;
+    if state & WRITES != 0 {
+        crate::texture::ahead::before_write(resource);
+    }
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
@@ -2029,6 +2034,17 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Draws, dispatches and indirect executions the title recorded since the
+/// start (never reset; `crate::popwatch` logs them per frame).
+static TOTALS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`TOTALS`] now (read by the pop watch, a diagnostics build's).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn totals() -> [u64; 3] {
+    std::array::from_fn(|i| TOTALS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2057,6 +2073,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2108,6 +2125,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {
@@ -2410,7 +2428,7 @@ fn value_written(this: This, address: u64, value: u64) {
             list.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
+                .continue_on(host);
         }
     }
     #[cfg(not(windows))]

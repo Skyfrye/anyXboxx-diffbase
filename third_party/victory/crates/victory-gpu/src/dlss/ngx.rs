@@ -79,6 +79,7 @@ mod slot {
     pub(super) const GET_I: usize = 11;
     pub(super) const GET_UI: usize = 12;
     pub(super) const GET_F: usize = 14;
+    pub(super) const GET_ULL: usize = 15;
 }
 
 type SetFn<T> = unsafe extern "system" fn(*mut Param, *const c_char, T);
@@ -151,6 +152,10 @@ impl Params {
     pub(super) fn get_f(&self, name: &CStr) -> Option<f32> {
         self.get(slot::GET_F, name)
             .map(|v| f32::from_bits(v as u32))
+    }
+
+    pub(super) fn get_ull(&self, name: &CStr) -> Option<u64> {
+        self.get(slot::GET_ULL, name)
     }
 
     pub(super) fn get_ptr(&self, name: &CStr) -> Option<*mut c_void> {
@@ -244,6 +249,48 @@ pub(super) fn core_path() -> Result<PathBuf, String> {
             core.display()
         ))
     }
+}
+
+/// The file version of the DLL at `path`, from its version resource (none
+/// if it has none).
+pub(super) fn file_version(path: &Path) -> Option<super::Version> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    /// `VS_FIXEDFILEINFO`'s signature.
+    const SIGNATURE: u32 = 0xfeef_04bd;
+    let name = wide(path);
+    let mut handle = 0;
+    // SAFETY: a NUL-terminated path and an out value.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), &mut handle) };
+    if size == 0 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    // SAFETY: a buffer of `size` bytes.
+    if unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, block.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let root = [u16::from(b'\\'), 0];
+    let (mut info, mut len) = (std::ptr::null_mut::<c_void>(), 0u32);
+    // SAFETY: the block just read; its root holds the fixed information.
+    let found =
+        unsafe { VerQueryValueW(block.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) };
+    if found == 0 || info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    // SAFETY: VerQueryValueW points into `block` at that many bytes.
+    let fixed = unsafe { info.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+    if fixed.dwSignature != SIGNATURE {
+        return None;
+    }
+    let (high, low) = (fixed.dwFileVersionMS, fixed.dwFileVersionLS);
+    Some(super::Version([
+        (high >> 16) as u16,
+        high as u16,
+        (low >> 16) as u16,
+        low as u16,
+    ]))
 }
 
 /// A NUL-terminated wide string.
@@ -422,6 +469,9 @@ pub(super) mod name {
     pub(crate) const MIN_DRIVER_MINOR: &CStr = c"SuperSampling.MinDriverVersionMinor";
     pub(crate) const INIT_RESULT: &CStr = c"SuperSampling.FeatureInitResult";
     pub(crate) const OPTIMAL_SETTINGS: &CStr = c"DLSSOptimalSettingsCallback";
+    /// What DLSS holds on the card, by its stats callback, in `SIZE_IN_BYTES`.
+    pub(crate) const STATS: &CStr = c"DLSSGetStatsCallback";
+    pub(crate) const SIZE_IN_BYTES: &CStr = c"SizeInBytes";
     pub(crate) const CREATION_NODE_MASK: &CStr = c"CreationNodeMask";
     pub(crate) const VISIBILITY_NODE_MASK: &CStr = c"VisibilityNodeMask";
     pub(crate) const WIDTH: &CStr = c"Width";
@@ -452,6 +502,16 @@ pub(super) mod name {
     pub(crate) const INVERT_X: &CStr = c"DLSS.Indicator.Invert.X.Axis";
     pub(crate) const INVERT_Y: &CStr = c"DLSS.Indicator.Invert.Y.Axis";
     pub(crate) const FRAME_MS: &CStr = c"FrameTimeDeltaInMsec";
+    /// The render preset (the model) asked for each quality mode, read when
+    /// the feature is made (`NVSDK_NGX_DLSS_Hint_Render_Preset` values).
+    pub(crate) const PRESET_HINTS: [&CStr; 6] = [
+        c"DLSS.Hint.Render.Preset.DLAA",
+        c"DLSS.Hint.Render.Preset.Quality",
+        c"DLSS.Hint.Render.Preset.Balanced",
+        c"DLSS.Hint.Render.Preset.Performance",
+        c"DLSS.Hint.Render.Preset.UltraPerformance",
+        c"DLSS.Hint.Render.Preset.UltraQuality",
+    ];
     /// Where each input's part used begins (all at the origin here).
     pub(crate) const SUBRECT_BASES: [&CStr; 12] = [
         c"DLSS.Input.Color.Subrect.Base.X",
@@ -482,6 +542,40 @@ mod tests {
     }
 
     #[test]
+    fn file_versions_are_read_from_the_version_resource() {
+        let system = std::env::var_os("SystemRoot").map_or("C:/Windows".into(), PathBuf::from);
+        let kernel = file_version(&system.join("System32").join("kernel32.dll"))
+            .expect("kernel32.dll has a version");
+        assert!(kernel.0[0] >= 6, "{kernel}");
+        let file = std::env::temp_dir().join(format!("victory-ngx-version-{}", std::process::id()));
+        std::fs::write(&file, b"not a dll").unwrap();
+        assert_eq!(file_version(&file), None);
+        assert_eq!(file_version(&file.join("gone.dll")), None);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn the_preset_hints_name_every_mode() {
+        let names: Vec<_> = name::PRESET_HINTS
+            .iter()
+            .map(|n| n.to_str().unwrap())
+            .collect();
+        for mode in [
+            "DLAA",
+            "Quality",
+            "Balanced",
+            "Performance",
+            "UltraPerformance",
+            "UltraQuality",
+        ] {
+            assert!(
+                names.contains(&format!("DLSS.Hint.Render.Preset.{mode}").as_str()),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
     fn the_overload_slots_are_reversed_per_name() {
         // Set: 8 overloads from slot 0, the last declared (void*) first.
         assert_eq!(
@@ -496,8 +590,14 @@ mod tests {
         );
         // Get: the same 8, after them.
         assert_eq!(
-            (slot::GET_PTR, slot::GET_I, slot::GET_UI, slot::GET_F),
-            (8, 11, 12, 14)
+            (
+                slot::GET_PTR,
+                slot::GET_I,
+                slot::GET_UI,
+                slot::GET_F,
+                slot::GET_ULL
+            ),
+            (8, 11, 12, 14, 15)
         );
     }
 }

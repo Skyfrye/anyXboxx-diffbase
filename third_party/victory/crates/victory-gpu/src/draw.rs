@@ -524,6 +524,11 @@ fn batches() -> u8 {
     })
 }
 
+/// Draws and dispatches dropped because a descriptor table they read found
+/// no free dynamic slots (`crate::host::slots_or_wait` gave none), since the
+/// start: logged per frame with the slot waits (`crate::list::thin`).
+pub(crate) static NO_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -1446,6 +1451,27 @@ impl State {
         self.replay(list);
     }
 
+    /// [`State::replay`] onto `list`, a new host list that continues the
+    /// title's list after a cut (`crate::list::cut`, `crate::list::value_written`),
+    /// with the caches of the host list before it emptied first.
+    ///
+    /// A table made in dynamic slots holds constant buffer views of the
+    /// earlier host list's scratch memory, and a clamped indirect window or
+    /// batch is in that list's scratch too. The earlier part runs first and
+    /// its list is reset when it has run, which gives its scratch chunks to
+    /// other lists, maybe before this part runs (it waits for the memory
+    /// value): a draw here that found the table in the cache read another
+    /// list's constants, or stale ones (upstream LooperSalty/AnyXboxX#433,
+    /// Mauro Alvarez, a4f706aa). The dynamic slots themselves stay held in
+    /// `dynamic` until the title's list is reset, as before; only the
+    /// lookups are forgotten, so this part makes its own.
+    pub(crate) fn continue_on(&mut self, list: &HostList) {
+        self.fresh_tables.clear();
+        self.window = None;
+        self.batch = None;
+        self.replay(list);
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -1854,6 +1880,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                NO_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
@@ -3522,8 +3549,11 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.dispatch_dump_when(list, p, None, true, true, &format!("groups {x} {y} {z}"));
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        // An idle program's dispatch runs no groups; all else is as for any.
+        if !crate::pipeline::is_idle(self.pipeline as This) {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
@@ -4901,6 +4931,8 @@ impl State {
                 (bounded, 0)
             }
         };
+        #[cfg(feature = "diagnostics")]
+        let slot_drops = NO_SLOT_DROPS.load(Ordering::Relaxed);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4908,6 +4940,23 @@ impl State {
             _ => false,
         };
         if !ran {
+            // (Which of the ways: the drops of indirect executions came and
+            // went at a standing camera where plants blinked, 2026-11-28.)
+            #[cfg(feature = "diagnostics")]
+            {
+                let host = crate::pipeline::host_pipeline(self.pipeline as This);
+                let reason = if host.is_none() {
+                    "prepare failed: no host pipeline (being made, or refused)".to_owned()
+                } else if NO_SLOT_DROPS.load(Ordering::Relaxed) != slot_drops {
+                    "prepare failed: a descriptor table found no free slots".to_owned()
+                } else if host.is_some_and(|h| h.compute != (kind == DISPATCH) || h.mesh != (kind == MESH)) {
+                    "prepare failed: another kind of pipeline".to_owned()
+                } else {
+                    format!("prepare failed: bound with a pipeline, then a view, root view or index buffer missing (pipeline {:#x})", self.pipeline as usize)
+                };
+                why(&reason);
+            }
+            #[cfg(not(feature = "diagnostics"))]
             why("prepare failed");
             return false;
         }
@@ -4924,18 +4973,23 @@ impl State {
         if kind == DISPATCH {
             self.dispatch_dump_when(list, p, Some((&bounded, at + groups_at)), true, true, "groups indirect");
         }
+        // An idle program's dispatch runs no groups (`crate::pipeline::is_idle`).
+        let idle = kind == DISPATCH && crate::pipeline::is_idle(self.pipeline as This);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        if !idle {
+            // SAFETY: as above.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         #[cfg(feature = "diagnostics")]
         list.pass_indirect();
         if kind == MESH {
@@ -5282,7 +5336,7 @@ fn readable_untimed(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

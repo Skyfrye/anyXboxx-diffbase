@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut`. The lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them (trustno1-coder/VIctory-NVIDIA 1d3b4143, from
+        // fxceless/victory-fork #1320).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1029,6 +1035,8 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
+        // (In the line now: counted in `queued`.)
+        crate::frame::presented(crate::host::submitted_through());
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1073,6 +1081,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::frame::presented(crate::host::submitted_through());
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
@@ -1229,6 +1239,7 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
+            kinds(r.kind, r.count);
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
@@ -1247,6 +1258,20 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Pages of the title's page-mapping copies by kind of range (0 copied, 1 one
+/// page shown many times, 2 unmapped, 3 left), for the log at each power of
+/// two of all.
+fn kinds(kind: u32, pages: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    BY[(kind as usize).min(4)].fetch_add(u64::from(pages), Ordering::Relaxed);
+    let all: u64 = BY.iter().map(|b| b.load(Ordering::Relaxed)).sum();
+    if all >= 64 && (all - u64::from(pages)).max(1).ilog2() != all.ilog2() {
+        let n: Vec<u64> = BY.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+        tracing::info!(copied = n[0], one_page = n[1], unmapped = n[2], left = n[3], other = n[4], "pages of the title's page-mapping copies, by kind of range");
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

@@ -581,6 +581,14 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The number the last submission the title has made so far will have
+/// (those begun, and those in the line not begun yet), for
+/// `crate::frame::presented`: the card has run them all once the finished
+/// count ([`submissions`]) reaches it.
+pub(crate) fn submitted_through() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -3455,6 +3463,20 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 /// in calls of their own, and everything they refresh is brought up to date in
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
+///
+/// Not with small title buffers on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`):
+/// joined by 8, plants and trees blink out for a frame at a time (2026-11-28,
+/// the docks: one run switching this every 15 s with `VICTORY_AB`, 31% of
+/// frames with blips joined, 3% not joined; one run joined until 80 s and not
+/// after, 45% before and 7% after; walking the open world 24% against 14%).
+/// Not joined, the first scene loses about 2 fps (24.5 against 26-27). Why
+/// joining breaks those copies is not known. Settling the copies under 4 MiB
+/// instead of merging the title's bytes under flights' writes
+/// (`crate::shadow`'s `VICTORY_MERGE_SETTLE=2`) also stops the blinking, at
+/// 16 fps.
+///
+/// (A posterized picture seen in an unjoined run is not this switch's: about
+/// half of all runs are banded from their first world frame, joined or not.)
 pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
@@ -4132,20 +4154,27 @@ fn late_line(frames: f64) {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
+                 taking them out of the CPU sides; {:.2} copies whose buffer another copy of the sends named too; {:.0} words \
+                 of title bytes under shaders' writes noted to go in three ways, {:.0} of them sent, {:.0} bytes of them that a shader \
+                 wrote landed (VICTORY_THREE_WAY)",
                 t[0] / (1 << 20) as f64,
                 t[1],
                 t[2],
                 t[3] / 1000.0,
+                t[4],
+                crate::shadow::THREE_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                t[5],
+                crate::shadow::THREE_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames,
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
+                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again; {:.2} parts of pieces not landed (VICTORY_TORN_HOLD)",
                 t[0],
                 t[1],
                 t[2],
+                torn::HELD.swap(0, Ordering::Relaxed) as f64 / frames,
             );
         }
     }
@@ -4363,6 +4392,15 @@ pub(crate) fn walls_trace() -> bool {
 /// After `list` has run: the texels its read-backs copied into host
 /// buffers of ours go to the title's memory (`HostList::defer_read_back`).
 ///
+/// Counts the time from its start to its drop into a landing stat.
+struct Spent(usize, std::time::Instant);
+
+impl Drop for Spent {
+    fn drop(&mut self) {
+        crate::land::spent(self.0, self.1);
+    }
+}
+
 /// A submission that is waited for did this itself. One sent ahead
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
@@ -4370,9 +4408,12 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let textures = std::time::Instant::now();
+    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    for back in texture_backs {
+        crate::texback::land_soon(back);
     }
+    let _buffers = Spent(crate::land::stat::RB_BUFFERS, crate::land::spent(crate::land::stat::RB_TEXTURES, textures));
     for (buffer, at, layout) in &list.deferred().backs {
         let dst = *at + layout.title_start;
         let (row, rows) = (layout.row_bytes, layout.rows * layout.depth);
@@ -4853,7 +4894,7 @@ impl Host {
         let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -5412,13 +5453,19 @@ impl Host {
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                // (Pieces found torn left out, with `torn::hold`.)
+                let held = |i: &usize| check.as_ref().is_some_and(|c| torn::hold() && c.torn(*i));
+                let parts: Vec<usize> = jobs[j].clone().filter(|i| !held(i)).collect();
+                if parts.len() < jobs[j].len() {
+                    torn::HELD.fetch_add((jobs[j].len() - parts.len()) as u64, Ordering::Relaxed);
+                }
+                for run in parts.chunk_by(|&a, &b| std::sync::Arc::ptr_eq(&pieces[a].0, &pieces[b].0)) {
                     let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                        run.iter().map(|&i| (pieces[i].1, pieces[i].2, data + pieces[i].3 as usize)).collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    put.fetch_add(unsafe { pieces[run[0]].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -5431,6 +5478,10 @@ impl Host {
                 if let Some(check) = &check {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
+                    if torn::hold() && check.torn(i) {
+                        torn::HELD.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                 }
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.
@@ -5534,15 +5585,19 @@ impl Host {
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    let mut part = std::time::Instant::now();
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    part = crate::land::spent(crate::land::stat::RB_CARD, part);
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    part = crate::land::spent(crate::land::stat::RB_OWN, part);
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
+                    crate::land::spent(crate::land::stat::RB_TABLES, part);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -9438,6 +9493,39 @@ impl Batch {
     }
 }
 
+/// Copies of at least this many bytes are cut into pieces for the kept
+/// threads of [`crate::shadow::wide_run`] (`VICTORY_WIDE_COPY=1`; off by
+/// default). Pieces are [`WIDE_COPY_PIECE`] bytes each. Ported from
+/// upstream AnyXboxX #500 (LooperSalty, after fever308's idea in
+/// JMAN730/victory b975c652): median 30.8 -> 34.4 fps over three pairs there.
+const WIDE_COPY_MIN: usize = 8 << 20;
+const WIDE_COPY_PIECE: usize = 2 << 20;
+
+fn wide_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_COPY").is_some_and(|v| v == "1"))
+}
+
+/// The `[from, to)` pieces that cover `len` bytes, `piece` bytes each (the
+/// last one may be shorter).
+fn piece_bounds(len: usize, piece: usize) -> Vec<(usize, usize)> {
+    (0..len.div_ceil(piece)).map(|i| (i * piece, ((i + 1) * piece).min(len))).collect()
+}
+
+/// [`copy_mapped`] of a big copy, piece by piece on several threads. Each
+/// piece is shorter than [`WIDE_COPY_MIN`], so it does not come back here.
+fn copy_pieces(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    let (d, s) = (dst as usize, src as usize);
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = piece_bounds(len, WIDE_COPY_PIECE)
+        .into_iter()
+        .map(|(a, b)| {
+            Box::new(move || copy_mapped((d + a) as *mut u8, (s + a) as *const u8, b - a, title_dst))
+                as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    crate::shadow::wide_run(jobs);
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
@@ -9459,6 +9547,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         _ => {}
     }
     if len == 0 {
+        return;
+    }
+    if len >= WIDE_COPY_MIN && wide_copy_on() {
+        copy_pieces(dst, src, len, title_dst);
         return;
     }
     // A title destination that is not all mapped is left alone. Asking
@@ -9899,6 +9991,41 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// The swap chain lets a frame be shown at once ([`tearing`]); kept for
+    /// `ResizeBuffers`, which may not change the chain's flags.
+    tearing: bool,
+    /// Presents ask for that; off for the rest of the run once one such
+    /// present is refused.
+    presents_tearing: bool,
+}
+
+/// Whether the swap chain lets a frame be shown as soon as it is presented,
+/// not at the screen's next refresh (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`;
+/// `VICTORY_TEARING=0`: not). Without it a window in front, which Windows
+/// shows without its compositor ("independent flip"), had each frame wait
+/// for a refresh with two buffers: frame times rounded up to whole refreshes,
+/// about 2 fps fewer (trustno1-coder/VIctory-NVIDIA 8fc22547). On a G-SYNC or
+/// FreeSync screen nothing tears; on others a frame may.
+fn tearing(factory: &IDXGIFactory2) -> bool {
+    if std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "0") {
+        return false;
+    }
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else { return false };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: a BOOL-sized answer for this feature.
+    let asked = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    asked.is_ok() && allowed.as_bool()
+}
+
+/// The swap chain's flags for [`tearing`].
+fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10229,23 +10356,32 @@ impl Meter {
                 tracing::info!("textures shown, since the start (crate::texlate): {}", crate::texlate::line());
                 {
                     // Over the frames since the last such line.
-                    static LAST: std::sync::Mutex<(u64, [u64; 2])> = std::sync::Mutex::new((0, [0; 2]));
+                    static LAST: std::sync::Mutex<(u64, [u64; 3])> = std::sync::Mutex::new((0, [0; 3]));
                     let now = crate::descriptor::host::RECYCLED.each_ref().map(|n| n.load(Ordering::Relaxed));
                     let frame = crate::frame::current();
                     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
                     let frames = frame.saturating_sub(last.0).max(1) as f64;
-                    let [table, other] = [0, 1].map(|i| now[i].saturating_sub(last.1[i]) as f64 / frames);
+                    let [table, other, flying] = [0, 1, 2].map(|i| now[i].saturating_sub(last.1[i]) as f64 / frames);
                     *last = (frame, now);
                     let [over, held] =
                         [0, 1].map(|i| crate::descriptor::host::KEPT_OVERWRITES[i].load(Ordering::Relaxed));
+                    let [racing, waited] =
+                        [0, 1].map(|i| crate::texture::ahead::WRITTEN_WHILE_ON_ITS_WAY[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures a list was about to write on the card while their first upload was on its way on \
+                         the copy queue, since the start: {racing}, {waited} of them waited for it \
+                         (VICTORY_AHEAD_BEFORE_WRITE)"
+                    );
                     tracing::info!(
                         "uploads into a host copy another slot showed for a texture that moved away, since the start: \
                          {over}, {held} of them held back until that slot's own copy came (VICTORY_KEPT_FIRST)"
                     );
                     tracing::info!(
-                        "texture slots made from another record while a draw had read them through a table in this frame                          or the one before (its lists may read the new one), a frame lately: {table:.1} by a draw's table,                          {other:.1} otherwise; since the start: {}, {}",
+                        "texture slots made from another record while a draw had read them through a table in this frame                          or the one before (its lists may read the new one), a frame lately: {table:.1} by a draw's table,                          {other:.1} otherwise; of them {flying:.1} before the card had run the draw's list; since the \
+                         start: {}, {}, {}",
                         now[0],
-                        now[1]
+                        now[1],
+                        now[2]
                     );
                 }
                 if let Some(line) = crate::texstore::line() {
@@ -10508,7 +10644,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -10723,7 +10859,18 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let mut status = p.swap_chain.Present(
+                0,
+                if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) },
+            );
+            if status.is_err() && p.presents_tearing {
+                // Presents that may tear refused (a white window on an RTX
+                // 5070, in the fork this is from): the rest of the run
+                // presents at the next refresh.
+                tracing::warn!(code = %status, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
+                p.presents_tearing = false;
+                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -10755,6 +10902,7 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = tearing(&factory);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10766,6 +10914,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory
@@ -10773,7 +10922,7 @@ impl Host {
                 .cast::<IDXGISwapChain3>()?;
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, tearing, "presenting to a window (tearing: shown at once, VICTORY_TEARING=0: at the next refresh)");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -10786,6 +10935,8 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                tearing,
+                presents_tearing: tearing,
             })
         }
     }
@@ -12402,5 +12553,34 @@ mod let_go_tests {
         super::let_go_beside(Told(tell));
         let by = told.recv_timeout(std::time::Duration::from_secs(10)).expect("dropped");
         assert_ne!(by, std::thread::current().id(), "dropped where it was let go");
+    }
+}
+
+#[cfg(test)]
+mod piece_copy_tests {
+    use super::{copy_pieces, piece_bounds};
+
+    /// The pieces cover the copy exactly once, the last one shorter.
+    #[test]
+    fn pieces_cover_the_copy_once() {
+        assert_eq!(piece_bounds(0, 4), vec![]);
+        assert_eq!(piece_bounds(4, 4), vec![(0, 4)]);
+        assert_eq!(piece_bounds(10, 4), vec![(0, 4), (4, 8), (8, 10)]);
+        let len = 9 << 20;
+        let cut = piece_bounds(len, 2 << 20);
+        assert_eq!(cut.len(), 5);
+        assert_eq!(cut.iter().map(|(a, b)| b - a).sum::<usize>(), len);
+        assert!(cut.windows(2).all(|w| w[0].1 == w[1].0));
+    }
+
+    /// A big copy made on several threads copies every byte, the last
+    /// partial piece included.
+    #[test]
+    fn a_big_copy_in_pieces_copies_every_byte() {
+        let len = (9 << 20) + 4097;
+        let src: Vec<u8> = (0..len).map(|i| (i * 131 + i / 4099) as u8).collect();
+        let mut dst = vec![0u8; len];
+        copy_pieces(dst.as_mut_ptr(), src.as_ptr(), len, false);
+        assert!(dst == src, "the pieces did not copy the same bytes");
     }
 }

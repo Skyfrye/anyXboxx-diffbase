@@ -50,6 +50,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Bound as any other and its writes declared, but its dispatches run no
+    /// groups ([`idle`]).
+    idle: bool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -78,7 +81,84 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
+    // The title's ray-traced sun shadows trace tiles of the picture: the mixed
+    // tiles along shadow edges (`CS_RaytraceShadows_Mixed`), distant shadows
+    // (`CS_RTDistantShadowTrace*`) and far tiles (`CS_RTShadowTrace*`). Without
+    // the builder the rays find nothing and every traced tile comes out lit
+    // (blocks of light along shadow edges, run f2). `VICTORY_RT_SHADOW_TRACE=0`:
+    // left out then, so the shadow maps' mask stands.
+    // In the open world the tiles are traced by `CS_TraceShadowRays_Checkerboard`
+    // (the checkerboard form of the same pass), which the three names above do
+    // not match: with the switch at 0 a shaded railing still had a lit patch
+    // with a stair-step edge of whole tiles, standing still and worse while the
+    // camera turns (run ta1, frame recorded at 72 s; ta0 at 80.5 s); the same
+    // boxes on a shirt in the first scene's diner.
+    // It is left out only with `VICTORY_SHADOW_CHECKERBOARD=0` as well: left
+    // out, the open world stutters while walking. Walks of 2026-11-28 with it
+    // left out: frames of 150 ms or more 116, 82, 92, 65, 29, 40 (runs ig1w,
+    // ig1n, ig2w, bs1, bs3, ml1; the longest 0.6-1.1 s, in the walk's first
+    // 40 s); with it run: 0 and 0 (bs2, ml2), as the line before it (0-18).
+    // The title's own mapping calls (`XMemMapPhysicalPages`) are as many
+    // either way but take longer and hold title memory's mapping lock longer
+    // with it left out; why is not known yet. By default it is idle instead
+    // ([`idle`]).
+    if skip_shadow()
+        && (named(shaders, b"CS_RTShadowTrace")
+            || named(shaders, b"CS_RaytraceShadows_")
+            || checkerboard() == Checkerboard::Out && named(shaders, b"CS_TraceShadowRays")
+            || named(shaders, b"CS_RTDistantShadowTrace"))
+    {
+        return Some("ray-traced sun shadow trace without BVH, left out");
+    }
     None
+}
+
+/// `VICTORY_RT_SHADOW_TRACE=0` without the structure builder: the sun shadow
+/// traces find nothing to hit ([`left_out`]).
+fn skip_shadow() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
+            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
+    })
+}
+
+/// What becomes of `CS_TraceShadowRays_Checkerboard` with [`skip_shadow`]
+/// (`VICTORY_SHADOW_CHECKERBOARD`): `0` left out, `1` run (its rays find
+/// nothing and its tiles come out lit), anything else idle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkerboard {
+    Out,
+    Run,
+    Idle,
+}
+
+fn checkerboard() -> Checkerboard {
+    static MODE: OnceLock<Checkerboard> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_SHADOW_CHECKERBOARD").as_deref() {
+        Ok("0") => Checkerboard::Out,
+        Ok("1") => Checkerboard::Run,
+        _ => Checkerboard::Idle,
+    })
+}
+
+/// A pipeline made, bound and declared as any other, whose dispatches run no
+/// groups: the checkerboard sun shadow trace without the structure builder
+/// (`VICTORY_SHADOW_CHECKERBOARD` unset). Its program writes what its rays
+/// found over the shadow mask the shadow maps made; without a structure they
+/// find nothing, and those tiles came out lit (whole-tile steps along shadow
+/// edges: a shirt in the first scene's diner, a railing on the docks). Not
+/// run, the mask stands as the shadow maps made it. Left out instead (`0`),
+/// the dispatch and all that goes with it was dropped: what it writes was not
+/// declared, nor brought back to title memory, and the open world stuttered
+/// ([`left_out`]).
+fn idle(shaders: &[Arc<Shader>]) -> bool {
+    skip_shadow() && checkerboard() == Checkerboard::Idle && named(shaders, b"CS_TraceShadowRays")
+}
+
+/// Whether `p`'s dispatches run no groups ([`idle`]).
+pub(crate) fn is_idle(p: &Pending) -> bool {
+    p.idle
 }
 
 /// Whether the first scene's known producers ([`scene_input`]) are made at
@@ -144,6 +224,10 @@ impl Pending {
         for s in &shaders {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
+            // Translated in another form than the cache's ([`crate::shader_cache::forced_paired`]).
+            if crate::shader_cache::paired_by_hash(&s.hash) {
+                key.update(b"+paired");
+            }
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let scene_input = scene_inputs() && scene_input(&shaders) || one_shot(&shaders);
@@ -154,10 +238,12 @@ impl Pending {
             graphics.as_ref().is_some_and(|g| g.screen_pass()) || scene_input
         };
         let left_out = left_out(&shaders);
+        let idle = left_out.is_none() && idle(&shaders);
         Pending {
             screen,
             scene_input,
             left_out,
+            idle,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),

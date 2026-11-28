@@ -197,12 +197,86 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
     Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
 }
 
+/// Whether copies back land on a thread of their own ([`land_soon`];
+/// `VICTORY_TEXTURE_BACK_THREAD`, on unless `0`).
+fn own_thread() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_THREAD").is_none_or(|v| v != "0"))
+}
+
+/// A copy back on its way to the thread that lands them. The read-back
+/// buffer is a D3D12 object, which any thread may use.
+struct Sent(Back);
+
+// SAFETY: D3D12 resources are free-threaded; the buffer is only mapped by the
+// thread that lands it, after the list that wrote it has run.
+unsafe impl Send for Sent {}
+
+/// Copies back handed over and not landed yet.
+static QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// At most this many wait for the thread; past it the landing thread lands
+/// one itself (each holds a read-back buffer).
+const QUEUE_MOST: u64 = 64;
+
+/// Once the list has run: `back` landed ([`land`]) on a thread of its own,
+/// in the order given. Landing holds title memory's mapping lock, which the
+/// title's own `XMemMapPhysicalPages` holds for writing while it unmaps and
+/// maps views again; on the landing thread that wait held back everything
+/// the title is told after it. Open-world walk (2026-11-28, runs bs1-bs3):
+/// with the checkerboard shadow trace left out the landing thread waited
+/// 28 ms a frame for that lock in its worst seconds (the copies themselves
+/// about 1 ms), and frames of 150 ms or more went from 0-18 to 29-116. The
+/// title reading the texture in between sees what the frame before left, as
+/// the module's note says it may.
+pub(crate) fn land_soon(back: Back) {
+    static TO: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Sent>>>> = OnceLock::new();
+    let to = own_thread().then(|| {
+        TO.get_or_init(|| {
+            let (to, from) = std::sync::mpsc::channel::<Sent>();
+            std::thread::Builder::new()
+                .name("victory texture backs".into())
+                .spawn(move || {
+                    while let Ok(Sent(back)) = from.recv() {
+                        land(&back);
+                        QUEUED.fetch_sub(1, Ordering::Relaxed);
+                    }
+                })
+                .ok()
+                .map(|_| {
+                    tracing::info!("textures copied back land on a thread of their own (VICTORY_TEXTURE_BACK_THREAD=0: on the landing thread)");
+                    Mutex::new(to)
+                })
+        })
+        .as_ref()
+    });
+    if let Some(to) = to.flatten()
+        && QUEUED.load(Ordering::Relaxed) < QUEUE_MOST
+    {
+        QUEUED.fetch_add(1, Ordering::Relaxed);
+        match to.lock().unwrap_or_else(|e| e.into_inner()).send(Sent(back)) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(Sent(back))) => {
+                QUEUED.fetch_sub(1, Ordering::Relaxed);
+                land(&back);
+                return;
+            }
+        }
+    }
+    land(&back);
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
+    use crate::land::{spent, stat};
+    let t = std::time::Instant::now();
     let _mapping = crate::watch::title_memory_reading();
+    let t = spent(stat::TB_MAPPING, t);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let t = spent(stat::TB_TICKETS, t);
+    crate::land::count(stat::TB_COPIES, 1);
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -217,6 +291,7 @@ pub(crate) fn land(back: &Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    let t = spent(stat::TB_READ, t);
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -241,7 +316,9 @@ pub(crate) fn land(back: &Back) {
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
+    let t = spent(stat::TB_TILE, t);
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    spent(stat::TB_WRITE, t);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");

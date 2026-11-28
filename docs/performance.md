@@ -131,6 +131,8 @@ Each item below is always on, measured by profiling the first cutscene. "ms" is 
 
 **Reads under the card's writes (`eac23533`, `9c1bc45f`).** A submission that reads title memory the card may be writing now waits only for the card's fence behind the last flight that writes there, not for every flight to be landed. While it waits, the thread that lands flights keeps landing the ones ahead.
 
+**Big copies in pieces, bigger pools (`VICTORY_WIDE_COPY=1` with `VICTORY_THIN_THREADS=12`, `VICTORY_UNDER_THREADS=8`, `VICTORY_LAND_THREADS=6`).** A title copy of 8 MiB or more (the per-frame copies are 60-80 MB) is cut into 2 MiB pieces that the kept threads copy side by side (port of upstream AnyXboxX #500), and the translation, refresh and landing pools get more threads (upstream #462). Measured on the open-world walk (RTX 5080, 9800X3D, 1440p native): frames of 150 ms or more 3 and 21 against 29 and 23, of 400 ms or more 0 and 2 against 4 and 8; median fps unchanged within noise (18.1 and 21.3 against 17.9 and 19.5). First scene: long frames 16 against 34-59, same fps. Neither part alone helped (one run each). Off by default; set in the play script.
+
 ## CPU: list translation
 
 These changes reduce the cost of each translated call and the locks the 8 translating threads share. All are always on and give the same results.
@@ -172,6 +174,10 @@ These are not speed changes, but they change how textures reach the card, so the
 - **Stand-ins (`c028950b`).** A texture slot waiting for its upload shows an opaque stand-in, not zeros.
 - **`VICTORY_AMBIENT_SPECULAR=1.5` (`830ec9d9`).** With ray tracing off, reflections bounded by the light around them, so eyes are not lit white.
 - **Pipeline libraries (`53389734`).** A host pipeline library that another setup rejects is kept beside the new one, so neither setup starts with every pipeline to make: 0.1-1.5 fps for two minutes otherwise.
+- **Loops' iteration limit (`6b383feb`, `ce677898`, `VICTORY_LOOP_ONE_EXIT`, on).** The translator stops every loop after a number of iterations so that bad data cannot hang the card. A lane stopped at an unconditional back edge used to jump straight to a return, which gave the loop a second way out. The block after the loop then no longer post-dominated it, so the driver's compiler could not bring the lanes back together there, and the wave operations after the loop (ballots, first-lane reads, the exchanges of a wave64 program run as two 32-lane waves) saw only some of the lanes. The open world's water lost whole 8x4-tile groups of its transmitted light (dark blocks on the docks' water): its tile list is appended to with one atomic per console wave, and the two halves wrote over each other. Now both ways out of such a loop go to one new block, which sends a stopped lane on to the return and the others to the exit. A first form that let stopped lanes run on with undefined values lit the opening's hair orange and was replaced. About a fifth of the programs translate differently, so `TRANSLATOR_VERSION` is 4 and the first start after updating translates and builds them again. To do that ahead of play:
+  - `victory translate --warm all --jobs 16` with `VICTORY_HOST_WAVE=32` and `VICTORY_VIEW_LIMIT` set as the run's log says (999999 for a 1,000,000-view heap; about 90 s);
+  - one run with `VICTORY_PIPELINE_BOOK=1` and `VICTORY_PIPELINE_WORKERS=12`;
+  - then `victory warm --used`.
 
 ## Tried and left out
 

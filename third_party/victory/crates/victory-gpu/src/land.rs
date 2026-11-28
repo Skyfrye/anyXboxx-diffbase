@@ -115,7 +115,24 @@ pub(crate) mod stat {
     pub(crate) const HAD_BYTES: usize = 24;
     /// Jobs.
     pub(crate) const JOBS: usize = 25;
-    pub(crate) const COUNT: usize = 26;
+    /// Of READ_BACKS: textures copied back, buffers read back, the card
+    /// plans' results read, our own submissions' lists, descriptor tables
+    /// given back (microseconds).
+    pub(crate) const RB_TEXTURES: usize = 26;
+    pub(crate) const RB_BUFFERS: usize = 27;
+    pub(crate) const RB_CARD: usize = 28;
+    pub(crate) const RB_OWN: usize = 29;
+    pub(crate) const RB_TABLES: usize = 30;
+    /// Of RB_TEXTURES ([`crate::texback::land`]): waiting for title memory's
+    /// mapping lock, for the tickets' lock; reading the title's bytes;
+    /// mapping and tiling; writing them in; copies (a count).
+    pub(crate) const TB_MAPPING: usize = 31;
+    pub(crate) const TB_TICKETS: usize = 32;
+    pub(crate) const TB_READ: usize = 33;
+    pub(crate) const TB_TILE: usize = 34;
+    pub(crate) const TB_WRITE: usize = 35;
+    pub(crate) const TB_COPIES: usize = 36;
+    pub(crate) const COUNT: usize = 37;
 }
 
 static STATS: [AtomicU64; stat::COUNT] = [const { AtomicU64::new(0) }; stat::COUNT];
@@ -171,6 +188,20 @@ pub(crate) fn log(frames: f64) {
         ms(stat::READ_BACKS),
         ms(stat::TOLD),
         ms(stat::REST),
+    );
+    tracing::info!(
+        "of the read-backs and lists per frame: textures copied back {:.2} ms, buffers read back {:.2}, the card plans'          results {:.2}, our own submissions' lists {:.2}, descriptor tables given back {:.2}; of the textures ({:.1} copies):          waiting for the mapping lock {:.2} ms, for the tickets' lock {:.2}, reading the title's bytes {:.2}, mapping and          tiling {:.2}, writing them in {:.2}",
+        ms(stat::RB_TEXTURES),
+        ms(stat::RB_BUFFERS),
+        ms(stat::RB_CARD),
+        ms(stat::RB_OWN),
+        ms(stat::RB_TABLES),
+        s[stat::TB_COPIES],
+        ms(stat::TB_MAPPING),
+        ms(stat::TB_TICKETS),
+        ms(stat::TB_READ),
+        ms(stat::TB_TILE),
+        ms(stat::TB_WRITE),
     );
     tracing::info!(
         "landed per frame: {:.0} pieces, {:.0} with a new byte; of their {:.0} pages of 4 KiB {:.0} with a new byte ({:.1} MB), \
