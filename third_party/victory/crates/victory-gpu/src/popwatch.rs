@@ -13,6 +13,13 @@
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
 //! blips (at most 200 times) are saved there, 640 wide; with
 //! `VICTORY_POP_ALL=1` every frame's is.
+//!
+//! `VICTORY_POP_BURST=<s>[,<s>..]` (seconds inside the watched times, with a
+//! folder): the frames presented from each of those times on, so many as
+//! `VICTORY_POP_BURST_FRAMES` says (8), are saved at full size as
+//! `full-<ms>-f<frame>.png`: frames that follow each other, to see what
+//! changes from one to the next pixel by pixel (shimmer, a picture that
+//! swims), which the small pictures hide.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -299,6 +306,28 @@ fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// The times bursts of full-size frames begin at, in ms, and how many frames
+/// each holds (`VICTORY_POP_BURST`, `VICTORY_POP_BURST_FRAMES`).
+fn bursts() -> (VecDeque<u64>, usize) {
+    let mut at: Vec<u64> = std::env::var("VICTORY_POP_BURST")
+        .map(|v| v.split(',').filter_map(|s| s.trim().parse::<f64>().ok()).map(|s| (s * 1e3) as u64).collect())
+        .unwrap_or_default();
+    at.sort_unstable();
+    let frames = std::env::var("VICTORY_POP_BURST_FRAMES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8);
+    (at.into(), frames)
+}
+
+/// `rows` as 8-bit RGB without padding.
+fn full(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    for y in 0..height {
+        for p in rows[y * pitch..][..width * 4].chunks_exact(4) {
+            out.extend(if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] });
+        }
+    }
+    out
+}
+
 fn save(p: &mut Picture) {
     if p.saved {
         return;
@@ -316,6 +345,10 @@ fn watch(from: &mpsc::Receiver<Job>) {
     let mut seen: [Seen; 4] = Default::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
+    let (mut bursts, burst_frames) = bursts();
+    let mut burst_left = 0;
+    // A burst's frames, written when it is over (a write takes longer than a frame).
+    let mut burst: Vec<(u64, u64, u32, u32, Vec<u8>)> = Vec::new();
     while let Ok(job) = from.recv() {
         while crate::host::submissions().1 < job.flown {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -331,9 +364,24 @@ fn watch(from: &mpsc::Receiver<Job>) {
             }
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
             let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra);
+            if bursts.front().is_some_and(|at| *at <= job.ms) {
+                bursts.pop_front();
+                burst_left = burst_frames;
+            }
+            if burst_left > 0 && folder().is_some() {
+                burst_left -= 1;
+                burst.push((job.ms, job.frame, f.Width, f.Height, full(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra)));
+            }
             job.taken.buffer.Unmap(0, None);
             rgb
         };
+        if burst_left == 0 && !burst.is_empty() {
+            for (ms, frame, width, height, rgb) in burst.drain(..) {
+                if let Some(folder) = folder() {
+                    let _ = std::fs::write(folder.join(format!("full-{ms:07}-f{frame}.png")), crate::capture::png(width, height, &rgb));
+                }
+            }
+        }
         FREE.lock().unwrap_or_else(|e| e.into_inner()).push(job.taken);
         WAITING.fetch_sub(1, Relaxed);
         // Frames that follow each other only.
