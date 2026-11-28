@@ -3464,15 +3464,19 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
 /// front of the first ([`refresh_front`], without which a later part's title
 /// bytes under an earlier part's declared writes would go missing).
 ///
-/// Not with small title buffers on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`):
-/// plants and trees then blinked out for a frame at a time, in about half the
-/// frames at the docks (2026-11-28, one run switching this every 15 s with
-/// `VICTORY_AB`: 31% of frames with blips joined by 8, 3% not joined; walking
-/// the open world 24% against 14%). The first scene loses about 2 fps
-/// unjoined (24.5 against 26-27). Why joining breaks those copies is not
-/// known yet: the copies merged under flights' writes at the docks were merged
-/// with nothing that differs, and settling them (`crate::shadow`'s
-/// `VICTORY_MERGE_SETTLE=2`) helped as much as not joining.
+/// With small title buffers on the card (`VICTORY_CARD_BUFFERS_MIN_KB=64`)
+/// both ways show a fault (2026-11-28), so something that crosses parts is
+/// wrong whichever way they are grouped:
+/// - joined by 8, plants and trees blink out for a frame at a time: one run
+///   switching this every 15 s with `VICTORY_AB` at the docks, 31% of frames
+///   with blips joined, 3% not joined; walking the open world 24% against 14%;
+/// - not joined, the sky, clouds and shading are banded (posterized) in every
+///   outdoor frame (the same build and route, frame for frame), and the first
+///   scene loses about 2 fps (24.5 against 26-27).
+///
+/// Settling the copies under 4 MiB instead of merging the title's bytes under
+/// flights' writes (`crate::shadow`'s `VICTORY_MERGE_SETTLE=2`) also stops the
+/// blinking, at 16 fps.
 pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
