@@ -602,6 +602,9 @@ impl HostPipeline {
                 return None;
             }
         };
+        // A pipeline with static samplers is the driver's to cache, not the
+        // library's (`library::with_static_samplers`).
+        let _beside = super::library::with_static_samplers(!samplers.is_empty());
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -1063,7 +1066,15 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        // The static samplers take their places in the driver's table first,
+        // in the kept order, and the pipelines' names in the library hold
+        // that order's mark (`super::sampler_order`): the bytes given back
+        // are for those names only.
+        let mark = super::sampler_order::place(device, samplers);
+        let root = device.CreateRootSignature(0, bytes)?;
+        let mut named = bytes.to_vec();
+        named.extend(mark.iter().flatten());
+        Ok((root, named))
     }
 }
 

@@ -661,6 +661,51 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+thread_local! {
+    /// The pipelines this thread makes now have static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
+/// kept in the library too, as before, under names that hold the mark of the
+/// kept sampler order (`super::sampler_order`).
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1"))
+}
+
+/// While the guard lives, the pipelines this thread makes have static
+/// samplers (`samplers`): they are made, never loaded from the library or
+/// stored in it.
+///
+/// Why: the driver keeps static samplers in a table of its own and puts
+/// their places in it into the compiled pipeline (`super::sampler_order`). A
+/// pipeline the library hands to another run keeps the places of the run
+/// that compiled it, where this run may have other samplers: the title's
+/// final composite read its colour tables through a point sampler where it
+/// asks for a bilinear one, a banded picture in about half of the runs
+/// (`docs/taa.md`). The driver's own cache on disk knows the places and
+/// answers such pipelines instead, at once where the places are kept.
+/// (After fxceless/victory-fork, `library::with_static_samplers`,
+/// GPL-3.0-or-later, as this.)
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+/// [`with_static_samplers`]'s guard: the setting before it comes back when
+/// it is dropped.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// Pipelines made beside the library for their static samplers.
+pub(crate) static BESIDE: AtomicU64 = AtomicU64::new(0);
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -672,6 +717,13 @@ pub(crate) fn pipeline(
         let _creating = crate::timeline::span("pipeline: create a PSO in the driver");
         create()
     };
+    if STATIC_SAMPLERS.get() {
+        MADE.fetch_add(1, Ordering::Relaxed);
+        if BESIDE.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!("pipelines with static samplers are made beside the pipeline library, by the driver and its own cache (VICTORY_LIBRARY_STATIC_SAMPLERS=1: kept in the library, as before)");
+        }
+        return create();
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);

@@ -488,6 +488,11 @@ fn ngx() -> Result<&'static Ngx, String> {
 
 fn start(setup: &Setup) -> Result<Ngx, String> {
     let device = crate::external::host_device().ok_or("no host GPU")?;
+    // NGX creates root signatures of its own on the device: the pipelines'
+    // static samplers take their places before it does.
+    if let Some(host) = crate::host::host() {
+        crate::pipeline::sampler_order::start(&host.device);
+    }
     let runtime = ngx::Runtime::load(&setup.core)?;
     let models = setup.model.parent().unwrap_or(Path::new("."));
     let data = victory_core::Config::load()

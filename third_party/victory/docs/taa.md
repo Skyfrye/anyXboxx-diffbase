@@ -59,21 +59,20 @@ branches, the flag's lettering reads, the water is clean (run tad1, same
 second). DLSS takes the same colour, depth, velocity and jitter through the
 title's FidelityFX calls, which says those inputs are sound.
 
-### 2. A banded (posterized) picture in some runs: open
+### 2. A banded (posterized) picture in about half of the runs
 
-About half of the runs, from the world's first frame to the end: sky, water
-and skin in flat patches with tinted edges, which crawl as things move
-("boiled meat"). Also with the whole play set (runs ta0, ta4), with
-`VICTORY_JOIN_PARTS` 8 or 1.
+From the world's first frame to the run's end: sky, water and skin in flat
+patches with tinted edges, which crawl as things move ("boiled meat"). Also
+with the whole play set (runs ta0, ta4), with `VICTORY_JOIN_PARTS` 8 or 1.
 
-What is known:
+What was measured:
 - The 8-bit levels of such a picture come in clusters whose spacing is one
   texel of the first 3D table `PS_CompositeNMB` reads (33 texels over about
   21 stops: 0.63 stops, x1.22 in display values), each channel by itself:
   what an unfiltered read of that table gives.
 - In a banded run (ta4, recorded at 72 s) the tables are the same smooth
   ramps as in a smooth run (ta1), the two 4096-texel curves too, and the
-  composite's R10G10B10A2 target is already banded: the fault is inside
+  composite's R10G10B10A2 target is already banded: the fault is in
   `PS_CompositeNMB`'s lookups, not in what is baked or in `PS_CopyDithering`.
 - In a smooth run the translated shader reads the tables with static
   sampler s1, `MIN_MAG_LINEAR_MIP_POINT` in the recorded root signature
@@ -81,12 +80,29 @@ What is known:
 - The same shaders are bound in banded and smooth runs; no log line tells
   the two apart (21 of the lead's runs and 4 of these compared).
 
-Not known: why the lookups come out unfiltered. The banded recording lacks
-the composite's list (179 lists not recorded whole: a second game was
-running beside it), so its root signature and pipeline could not be compared.
-Next step: a banded run recorded with `VICTORY_RECORD_ALWAYS=1`; if its
-replay is smooth, the state is the device's (pipeline or sampler as the
-driver made it), not the frame's data.
+The cause (fxceless/victory-fork's find, commit 9e907466c and its
+`library::with_static_samplers`): the driver keeps static samplers in a table
+of its own, gives each a place when the first root signature holding it is
+created, and puts the places into the compiled pipeline. Our pipeline workers
+reach their root signatures in another order at every start, and the pipeline
+library handed this run the composite an earlier run compiled: its place for
+s1 named whatever sampler this run put there, a point sampler in the banded
+runs.
+
+The remedy (`pipeline/sampler_order.rs`, `library::with_static_samplers`):
+- pipelines with static samplers are made by the driver and its own cache,
+  which knows the places, never loaded from our library
+  (`VICTORY_LIBRARY_STATIC_SAMPLERS=1`: kept there, as before, under names
+  that hold the order's mark);
+- every static sampler met is kept in `static-samplers.txt` beside the
+  library and placed in that order before the first root signature that has
+  one (before NGX starts, too), so the driver's cache answers in every run
+  (`VICTORY_SAMPLER_ORDER=0`: as they come).
+
+The price, once: the driver's cache holds these pipelines under other places,
+so they are compiled again (some 1,500 in the open world, seconds each: the
+first run after the change drew a black world at 3.7 fps for minutes, run
+tao1). `victory warm --used --again` does it outside the game.
 
 ### 3. Blocks of light along shadow edges
 
