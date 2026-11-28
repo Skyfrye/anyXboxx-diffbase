@@ -65,7 +65,7 @@ cargo build --release -p anyxboxx-launcher
 
 1. **Setup** page: every line must be green or explained (Rust, the Direct3D 12 runtime, the VC++ redistributable, the GPU driver).
 2. **Game folder** page: pick the folder that holds `game_scarlett_master.exe`. You can also drop the folder on the window. The launcher only reads it: it never copies or changes the game's files.
-3. **Play** page: the output size defaults to your screen's (the largest of the title's own sizes that fits it), rendered at two thirds of it (3840x2160 from 2560x1440, 1920x1080 from 1280x720) and brought up by DLSS Quality where DLSS is on. Tick "Native render" (or pick DLAA) to render at the full size. Switch the optional features you want on (see below).
+3. **Play** page: the picture goes out at your screen's size (the largest of the title's own sizes that fits it). The Display card's **render preset** picks how much of it is rendered before it is upscaled: with DLSS, DLAA (100%), Quality (67%, the default), Balanced (58%), Performance (50%) or Ultra performance (33%); without DLSS, native or the title's two thirds. The card shows the render size. Switch the optional features you want on (see below).
 4. **Home**: press **PLAY**. The first time, the launcher builds VIctory (several minutes, once), then starts the game.
 
 The first run is slow while the game's shaders are translated, often well under 1 fps for a while. Judge the speed from the second run. You can also translate them before playing: turn on "Translate the shaders before playing" on the Play page, or use the **Shaders** page.

@@ -4,7 +4,7 @@
 use eframe::egui::{self, Ui};
 
 use crate::app::App;
-use crate::features::{self, DlssMode, Lighting};
+use crate::features::{self, Lighting};
 use crate::host::GpuVendor;
 use crate::ui_options::{card_title, hint, pills, toggle_row};
 use crate::{theme, tokens, widgets};
@@ -87,7 +87,7 @@ pub fn card(app: &mut App, ui: &mut Ui) {
             hint(ui, "DLSS needs an NVIDIA RTX card.");
         }
         if features.dlss && nvidia {
-            pills(ui, &mut features.dlss_mode, &DlssMode::ALL, DlssMode::label);
+            hint(ui, "The DLSS preset (how much is rendered before DLSS upscales it) is picked on the Display card.");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut features.dlss_dll)

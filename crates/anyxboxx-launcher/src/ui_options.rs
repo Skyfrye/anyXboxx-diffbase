@@ -5,7 +5,8 @@ use eframe::egui::{self, RichText, Ui};
 
 use crate::app::App;
 use crate::options::{Keyboard, LogLevel, Preset, WindowMode};
-use crate::output::{self, Output};
+use crate::features::DlssMode;
+use crate::output;
 use crate::{theme, tokens, ui_features, widgets};
 
 pub fn cards(app: &mut App, ui: &mut Ui) {
@@ -62,34 +63,49 @@ fn display_card(app: &mut App, ui: &mut Ui) {
     theme::card(ui, |ui| {
         card_title(ui, "Display");
         let screen = app.screen;
+        let nvidia = app.gpu == crate::host::GpuVendor::Nvidia;
         let options = &mut app.settings.options;
-        pills(ui, &mut options.output, &Output::ALL, Output::label);
+        // The picture always goes out at the screen's size (the largest of the title's own sizes
+        // that fits it); what is picked here is how much of it is rendered before it is upscaled.
         let size = options.output.size(screen);
-        let said = match (options.output, size, screen) {
-            (Output::Screen, Some(size), Some(screen)) => format!(
-                "Your screen is {}: the game draws at {}.",
-                output::format_size(screen),
-                output::format_size(size)
-            ),
-            (_, Some(size), _) => format!("The game draws at {}.", output::format_size(size)),
-            (Output::Screen, None, None) => {
-                "The screen size could not be read: the title's own 3840x2160 is used.".to_string()
+        let features = &mut options.features;
+        let dlss = nvidia && features.dlss && crate::features::dlss_model_found(&features.dlss_dll);
+        ui.label(tokens::body("Render preset").strong());
+        let scale = if dlss {
+            pills(ui, &mut features.dlss_mode, &DlssMode::PRESETS, DlssMode::preset_label);
+            features.dlss_mode.scale()
+        } else {
+            pills(ui, &mut options.native_render, &[true, false], |native| {
+                if native { "Native · 100%" } else { "Two thirds · 67%" }
+            });
+            if options.native_render { 1.0 } else { 0.667 }
+        };
+        let said = match size {
+            Some((w, h)) => {
+                let render = (
+                    (f64::from(w) * scale).round() as u32,
+                    (f64::from(h) * scale).round() as u32,
+                );
+                let by = if dlss { "DLSS" } else { "the title's upscaler" };
+                if scale >= 1.0 {
+                    format!("Renders at {}, your screen's size.", output::format_size((w, h)))
+                } else {
+                    format!(
+                        "Renders at {} and {by} brings it to {}, your screen's size.",
+                        output::format_size(render),
+                        output::format_size((w, h))
+                    )
+                }
             }
-            _ => "The title's own 3840x2160, rendered at two thirds and upscaled.".to_string(),
+            None => "The screen size could not be read: the title's own 3840x2160 is used.".to_string(),
         };
         hint(ui, &said);
-        ui.add_space(tokens::S);
-        ui.add_enabled_ui(size.is_some(), |ui| {
-            toggle_row(
+        if !dlss {
+            hint(
                 ui,
-                "Native render: draw at the output size, not at two thirds of it",
-                &mut options.native_render,
+                "With DLSS on (Features, an NVIDIA RTX card and a model found) the presets are DLAA, Quality, Balanced, Performance and Ultra performance.",
             );
-        });
-        hint(
-            ui,
-            "The title only takes the sizes of its own list; with DLSS on, DLSS picks the render size.",
-        );
+        }
         ui.add_space(tokens::S);
         pills(ui, &mut options.window, &WindowMode::ALL, WindowMode::label);
     });

@@ -83,6 +83,11 @@ pub fn load(path: &Path) -> Option<Stored> {
     if stored.options.features.version < 4 {
         stored.options.native_render = false;
     }
+    // Before version 5 an output size could be picked; now the picture goes out at the screen's
+    // size and the render preset picks how much of it is rendered.
+    if stored.options.features.version < 5 {
+        stored.options.output = crate::output::Output::Screen;
+    }
     stored.options.features.migrate();
     Some(stored)
 }

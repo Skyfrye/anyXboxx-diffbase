@@ -114,6 +114,37 @@ impl DlssMode {
         DlssMode::Dlaa,
     ];
 
+    /// The render presets in the Display card's order, the full size first.
+    pub const PRESETS: [DlssMode; 5] = [
+        DlssMode::Dlaa,
+        DlssMode::Quality,
+        DlssMode::Balanced,
+        DlssMode::Performance,
+        DlssMode::UltraPerformance,
+    ];
+
+    /// The share of the output size each side is rendered at, before DLSS brings it up.
+    pub fn scale(self) -> f64 {
+        match self {
+            DlssMode::Dlaa => 1.0,
+            DlssMode::Quality => 0.667,
+            DlssMode::Balanced => 0.58,
+            DlssMode::Performance => 0.5,
+            DlssMode::UltraPerformance => 0.333,
+        }
+    }
+
+    /// The preset as the Display card names it, with its render share.
+    pub fn preset_label(self) -> &'static str {
+        match self {
+            DlssMode::Dlaa => "DLAA · 100%",
+            DlssMode::Quality => "Quality · 67%",
+            DlssMode::Balanced => "Balanced · 58%",
+            DlssMode::Performance => "Performance · 50%",
+            DlssMode::UltraPerformance => "Ultra perf. · 33%",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             DlssMode::Quality => "Quality",
@@ -164,8 +195,9 @@ pub struct Features {
 }
 
 /// [`Features::version`] now (3: [`Features::lighting`], RT cores by default where the hardware
-/// takes them; 4: DLSS Quality and the title's two-thirds render size by default).
-pub const FEATURES_VERSION: u32 = 4;
+/// takes them; 4: DLSS Quality and the title's two-thirds render size by default; 5: the output
+/// is always the screen's size, the render preset picks how much of it is rendered).
+pub const FEATURES_VERSION: u32 = 5;
 
 impl Default for Features {
     fn default() -> Self {
@@ -285,6 +317,13 @@ impl Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_presets_run_from_the_full_size_down() {
+        let scales: Vec<f64> = DlssMode::PRESETS.iter().map(|m| m.scale()).collect();
+        assert_eq!(scales, vec![1.0, 0.667, 0.58, 0.5, 0.333]);
+        assert!(DlssMode::PRESETS.iter().all(|m| DlssMode::ALL.contains(m)));
+    }
 
     #[test]
     fn dlaa_kept_from_before_version_4_moves_to_quality_and_a_picked_mode_stays() {
