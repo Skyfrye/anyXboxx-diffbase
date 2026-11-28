@@ -89,6 +89,7 @@ Le détail par changement est dans `git log -- third_party/victory`. La copie in
 | [JoshuuDev/victory-amd](https://github.com/JoshuuDev/victory-amd) (Joshua Odom) | GPL-3.0 | | Lectures noyau dans la mémoire du titre faites à côté puis recopiées (`10ea38e`) |
 | [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab), branche `klbf-amd` (PastiiJay, KLBF) | GPL-3.0 | | Portages : demi-vagues wave32 sur un hôte à 64 lanes, garde NaN |
 | [rorodev6/victory](https://github.com/rorodev6/victory) (rorodev6) | GPL-3.0 ou ultérieure | | Compteur de fps en haut à gauche (`fps_overlay.rs`, commit `4ddc0c1`), porté avec une taille réglable (`VICTORY_FPS_OVERLAY_SIZE`) |
+| [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (trustno1-coder) | GPL-3.0 | | Portages : emplacements de tables rendus après une soumission scindée (`1d3b4143`, de fxceless/victory-fork #1320) ; image montrée dès sa présentation (`VICTORY_TEARING`, `8fc22547`, partie présentation) ; texture source d'un alias gardée vivante pendant la copie (`74d6f240`, de fxceless/victory-fork #1336, CwWwWwW) ; niveau minimal d'une vue déplacée gardé (`d8b258a4`, de fxceless/victory-fork #1210) ; couleurs et écritures d'image NaN ou infinies mises à 0 (`VICTORY_NAN_SCRUB`, `77e13a97`, partie traducteur) |
 
 Les autres commits de cette base précédente étaient écrits pour AnyXboxX (Proton, réductions de write-watch, gardes, vues, diagnostics) ; leur auteur est celui du commit. Ils ne sont pas dans la base Neptune.
 

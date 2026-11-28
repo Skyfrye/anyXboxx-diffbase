@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut`. The lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them (trustno1-coder/VIctory-NVIDIA 1d3b4143, from
+        // fxceless/victory-fork #1320).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
