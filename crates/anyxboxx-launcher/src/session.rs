@@ -281,15 +281,12 @@ mod tests {
         features.dlss_dll = model.display().to_string();
         let plan =
             make_plan_on(&settings, Path::new("repo"), None, &profile(), RTX_1440).expect("plan");
-        // The test build renders native with DLAA; the launcher's defaults render at 58% with DLSS
-        // Balanced (no render scale set: the DLSS mode sets it), all else the same.
+        // The test build renders native with DLAA; the launcher's defaults render at two thirds
+        // with DLSS Quality (the engine's default mode, so no mode is set), all else the same.
         let mut expected: Vec<(String, String)> = TEST_BUILD
             .iter()
-            .filter(|(k, _)| *k != "VICTORY_RENDER_SCALE")
-            .map(|(k, v)| {
-                let v = if *k == "VICTORY_DLSS_MODE" { "balanced" } else { *v };
-                ((*k).to_string(), v.to_string())
-            })
+            .filter(|(k, _)| !matches!(*k, "VICTORY_RENDER_SCALE" | "VICTORY_DLSS_MODE"))
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         expected.push((
             "VICTORY_GAME_DIR".to_string(),
