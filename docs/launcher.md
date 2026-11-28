@@ -35,7 +35,7 @@ The first run after a new build or a new setting translates hundreds of shaders 
 
 ## Options
 
-- **Display**: the output size (`VICTORY_OUTPUT`). "Screen size", the default, is the largest of the title's own sizes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160) that fits the main screen. "Native render" (`VICTORY_RENDER_SCALE=1.0`, off by default) renders at that size instead of at two thirds of it; with DLSS on, the DLSS mode sets the render size (Quality, the default: two thirds; DLAA: the full size). "Title's own" leaves both unset: the console's 3840x2160, rendered at two thirds. Window mode: windowed or borderless.
+- **Display**: the output size (`VICTORY_OUTPUT`). "Screen size", the default, is the largest of the title's own sizes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160) that fits the main screen. "Native render" (`VICTORY_RENDER_SCALE=1.0`, off by default) renders at that size instead of at two thirds of it; with DLSS on, the DLSS mode sets the render size (Balanced, the default: 58%; Quality: two thirds; DLAA: the full size). "Title's own" leaves both unset: the console's 3840x2160, rendered at two thirds. Window mode: windowed or borderless.
 - **Controls**: keyboard layout (`VICTORY_KEYBOARD`), and the in-game keys: click the picture to take the mouse (camera, triggers), F9 to take it or let it go, F3 for the stats overlay.
 - **Features**:
   - Stats overlay (`VICTORY_PANEL=1`, on): frame rate, frame time, memory and textures on the picture; F3 shows or hides it.

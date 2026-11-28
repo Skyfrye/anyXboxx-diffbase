@@ -35,7 +35,7 @@ Le premier lancement après un nouveau build ou un nouveau réglage traduit des 
 
 ## Options
 
-- **Display** : la taille de sortie (`VICTORY_OUTPUT`). « Screen size », par défaut, est la plus grande des tailles du titre (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160) qui tient dans l'écran principal. « Native render » (`VICTORY_RENDER_SCALE=1.0`, désactivé par défaut) rend à cette taille au lieu des deux tiers ; avec DLSS, le mode DLSS fixe la taille de rendu (Quality, par défaut : deux tiers ; DLAA : la taille entière). « Title's own » laisse les deux non définis : les 3840x2160 de la console, rendus aux deux tiers. Mode de fenêtre : fenêtré ou plein écran sans bordure.
+- **Display** : la taille de sortie (`VICTORY_OUTPUT`). « Screen size », par défaut, est la plus grande des tailles du titre (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160) qui tient dans l'écran principal. « Native render » (`VICTORY_RENDER_SCALE=1.0`, désactivé par défaut) rend à cette taille au lieu des deux tiers ; avec DLSS, le mode DLSS fixe la taille de rendu (Balanced, par défaut : 58 % ; Quality : deux tiers ; DLAA : la taille entière). « Title's own » laisse les deux non définis : les 3840x2160 de la console, rendus aux deux tiers. Mode de fenêtre : fenêtré ou plein écran sans bordure.
 - **Controls** : disposition du clavier (`VICTORY_KEYBOARD`), et les touches en jeu : cliquez sur l'image pour prendre la souris (caméra, gâchettes), F9 pour la prendre ou la lâcher, F3 pour les statistiques.
 - **Features** :
   - Statistiques à l'écran (`VICTORY_PANEL=1`, activé) : fréquence d'images, temps d'image, mémoire et textures sur l'image ; F3 les montre ou les cache.

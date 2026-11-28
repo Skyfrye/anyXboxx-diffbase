@@ -164,8 +164,9 @@ pub struct Features {
 }
 
 /// [`Features::version`] now (3: [`Features::lighting`], RT cores by default where the hardware
-/// takes them; 4: DLSS Quality and the title's two-thirds render size by default).
-pub const FEATURES_VERSION: u32 = 4;
+/// takes them; 4: DLSS Quality and the title's two-thirds render size by default; 5: DLSS
+/// Balanced, 58% of the output).
+pub const FEATURES_VERSION: u32 = 5;
 
 impl Default for Features {
     fn default() -> Self {
@@ -173,10 +174,10 @@ impl Default for Features {
             overlay: true,
             dlss: false,
             dlss_dll: String::new(),
-            // Quality: renders at two thirds of the output (2160p from 1440p, 1080p from 720p) and
-            // DLSS brings it up; the user's choice for testers (2026-11-28). DLSS stays off until a
-            // model file is found or picked.
-            dlss_mode: DlssMode::Quality,
+            // Balanced: renders at 58% of the output and DLSS brings it up; the user's choice for
+            // testers (2026-11-28: RT walk 21.1 fps against 19.1 at Quality, picture checked). DLSS
+            // stays off until a model file is found or picked.
+            dlss_mode: DlssMode::Balanced,
             // Not picked: the RT cores, as measured on this line (2026-11-28), on a card with
             // DXR 1.1 and 12 GB or more; else Off ([`Features::lighting_on`]).
             lighting: None,
@@ -225,6 +226,10 @@ impl Features {
         // Quality, the new default. A mode picked other than DLAA stays.
         if self.version < 4 && self.dlss_mode == DlssMode::Dlaa {
             self.dlss_mode = DlssMode::Quality;
+        }
+        // Version 4 (one release) had Quality as the default: it moves to Balanced, the new one.
+        if self.version < 5 && self.dlss_mode == DlssMode::Quality {
+            self.dlss_mode = DlssMode::Balanced;
         }
         self.version = FEATURES_VERSION;
     }
@@ -287,19 +292,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dlaa_kept_from_before_version_4_moves_to_quality_and_a_picked_mode_stays() {
+    fn old_default_modes_move_to_balanced_and_a_picked_mode_stays() {
         let mut old: Features = toml::from_str("dlss_mode = \"dlaa\"
 version = 3
 ").unwrap();
         old.migrate();
-        assert_eq!(old.dlss_mode, DlssMode::Quality);
+        assert_eq!(old.dlss_mode, DlssMode::Balanced);
+        let mut quality: Features = toml::from_str("dlss_mode = \"quality\"
+version = 4
+").unwrap();
+        quality.migrate();
+        assert_eq!(quality.dlss_mode, DlssMode::Balanced);
         let mut picked: Features = toml::from_str("dlss_mode = \"performance\"
 version = 3
 ").unwrap();
         picked.migrate();
         assert_eq!(picked.dlss_mode, DlssMode::Performance);
         let mut now: Features = toml::from_str("dlss_mode = \"dlaa\"
-version = 4
+version = 5
 ").unwrap();
         now.migrate();
         assert_eq!(now.dlss_mode, DlssMode::Dlaa);
@@ -469,7 +479,7 @@ version = 4
             dlss_mode: DlssMode::Quality,
             ..Features::default()
         };
-        assert_eq!(Features::default().dlss_mode, DlssMode::Quality);
+        assert_eq!(Features::default().dlss_mode, DlssMode::Balanced);
         assert_eq!(get(&quality.env_pairs(&RTX), DLSS_MODE), None);
         assert_eq!(get(&quality.env_pairs(&RTX), DLSS_DLL), None);
     }
