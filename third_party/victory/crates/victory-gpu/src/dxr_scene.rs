@@ -35,6 +35,41 @@ pub struct CachedBlas {
 /// was last built (`VICTORY_RT_BLAS_KEEP_FRAMES`, default 600; 0 keeps every
 /// one, as before). Kept forever, the cache grew without end while walking:
 /// 1,400 structures after 20 s, 3,400 after 80.
+/// The most VRAM the pre-built BLASes the title unpacked may hold
+/// (`VICTORY_RT_STATIC_MB`, default 512; 0: no cap, as before). Kept for good,
+/// they reached 1.34 GB in 14 minutes of driving on a 12 GB card before the
+/// device was removed (tester log, 2026-11-28). Over the cap, those no top
+/// level named for a while go, least recently named first; they are made
+/// again from the title's geometry ([`DxrScene::remake_of`]) when a top level
+/// names them again.
+fn static_cap_bytes() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_RT_STATIC_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512)) << 20
+}
+
+/// A fingerprint of decoded meshes: whether the title's memory still holds
+/// the mesh a pre-built BLAS was made from when it is made again.
+pub fn mesh_fingerprint(meshes: &[DecodedMesh]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: u32| {
+        h ^= u64::from(v);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for m in meshes {
+        eat(m.vertices.len() as u32);
+        eat(m.indices.len() as u32);
+        for v in &m.vertices {
+            eat(v[0].to_bits());
+            eat(v[1].to_bits());
+            eat(v[2].to_bits());
+        }
+        for &i in &m.indices {
+            eat(i);
+        }
+    }
+    h
+}
+
 fn blas_keep_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_RT_BLAS_KEEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
@@ -87,10 +122,17 @@ pub struct BuildKeepAlive {
 pub struct DxrScene {
     pub dxr: DxrContext,
     blases: HashMap<u64, Arc<CachedBlas>>,
-    /// Title addresses of pre-built structures it unpacked: never evicted.
+    /// Title addresses of pre-built structures it unpacked: evicted only over
+    /// [`static_cap_bytes`], and only those that can be made again.
     statics: std::collections::HashSet<u64>,
+    /// How to make a pre-built structure again: the title's geometry
+    /// descriptions it was decoded from, and the decoded meshes' fingerprint.
+    remake: HashMap<u64, (Vec<rtcores::Geometry>, u64)>,
     /// The frame of the last eviction pass, and what it let go so far.
     evicted: (u64, u64),
+    /// Pre-built structures let go over the cap so far, and made again.
+    evicted_static: u64,
+    pub remade: u64,
     tlases: HashMap<u64, HostTlas>,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
@@ -113,7 +155,10 @@ impl DxrScene {
             dxr: DxrContext::new(device)?,
             blases: HashMap::new(),
             statics: std::collections::HashSet::new(),
+            remake: HashMap::new(),
             evicted: (0, 0),
+            evicted_static: 0,
+            remade: 0,
             tlases: HashMap::new(),
             empty_tlas: None,
             uploads: crate::dxr::UploadArena::default(),
@@ -158,9 +203,35 @@ impl DxrScene {
         (all, statics, self.evicted.1)
     }
 
+    /// Pre-built structures let go over the cap so far, and made again.
+    pub fn static_churn(&self) -> (u64, u64) {
+        (self.evicted_static, self.remade)
+    }
+
     /// The structure at `title_blas_va` is a pre-built one the title unpacked.
     pub fn mark_static(&mut self, title_blas_va: u64) {
         self.statics.insert(title_blas_va);
+    }
+
+    /// The pre-built structure at `title_blas_va` was made from `geometries`
+    /// (decoded to meshes of fingerprint `fingerprint`): it may be let go over
+    /// the cap and made again.
+    pub fn remember_static(&mut self, title_blas_va: u64, geometries: Vec<rtcores::Geometry>, fingerprint: u64) {
+        self.remake.insert(title_blas_va, (geometries, fingerprint));
+    }
+
+    /// How to make again the pre-built structure at `title_blas_va`, if it was
+    /// let go (or not made) and can be.
+    pub fn remake_of(&self, title_blas_va: u64) -> Option<&(Vec<rtcores::Geometry>, u64)> {
+        if self.blases.contains_key(&title_blas_va) {
+            return None;
+        }
+        self.remake.get(&title_blas_va)
+    }
+
+    /// The title's memory no longer holds that mesh: not made again.
+    pub fn forget_remake(&mut self, title_blas_va: u64) {
+        self.remake.remove(&title_blas_va);
     }
 
     pub fn tlas_count(&self) -> usize {
@@ -205,6 +276,9 @@ impl DxrScene {
         if let Some(blas) = self.blases.get(&src_va).cloned() {
             if self.statics.contains(&src_va) {
                 self.statics.insert(dest_va);
+            }
+            if let Some(r) = self.remake.get(&src_va).cloned() {
+                self.remake.insert(dest_va, r);
             }
             let old = self.blases.insert(dest_va, blas);
             (true, old)
@@ -386,6 +460,45 @@ impl DxrScene {
                 }
                 stays
             });
+            // Pre-built ones over the cap: those that can be made again and no
+            // top level named for 60 frames, least recently named first.
+            let cap = static_cap_bytes();
+            if cap > 0 {
+                let mut seen = std::collections::HashSet::new();
+                let mut held = 0u64;
+                let mut idle: Vec<(u64, u64, usize)> = Vec::new();
+                for (va, b) in &self.blases {
+                    if !self.statics.contains(va) || !seen.insert(Arc::as_ptr(b) as usize) {
+                        continue;
+                    }
+                    held += b.as_buf.size;
+                    let used = b.used.load(std::sync::atomic::Ordering::Relaxed);
+                    if self.remake.contains_key(va) && used + 60 < frame {
+                        idle.push((used, *va, Arc::as_ptr(b) as usize));
+                    }
+                }
+                if held > cap {
+                    idle.sort_unstable();
+                    let mut going = std::collections::HashSet::new();
+                    for (_, va, ptr) in idle {
+                        if held <= cap {
+                            break;
+                        }
+                        if let Some(b) = self.blases.get(&va) {
+                            held = held.saturating_sub(b.as_buf.size);
+                        }
+                        going.insert(ptr);
+                    }
+                    self.blases.retain(|_, b| {
+                        let stays = !going.contains(&(Arc::as_ptr(b) as usize));
+                        if !stays {
+                            gone.push(b.clone());
+                        }
+                        stays
+                    });
+                    self.evicted_static += going.len() as u64;
+                }
+            }
             self.evicted.1 += gone.len() as u64;
             if !gone.is_empty() {
                 crate::host::retire(gone);
