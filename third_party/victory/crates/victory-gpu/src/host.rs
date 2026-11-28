@@ -1090,6 +1090,14 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(!forced_32 && amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // DXR Tier 1.1 (ray queries in any shader): what the hardware ray
+        // trace lowering needs (`VICTORY_RT_CORES_TRACE`).
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let ray_query = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+            && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        victory_shader::emit::set_host_ray_query(ray_query);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

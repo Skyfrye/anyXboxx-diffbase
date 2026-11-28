@@ -32,10 +32,24 @@ use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
 
+/// The host takes DXR Tier 1.1 ray queries ([`set_host_ray_query`]).
+static HOST_RAY_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the host device takes DXR Tier 1.1 (`TraceRayInline`); set
+/// when the device is made, before any shader is translated.
+pub fn set_host_ray_query(on: bool) {
+    HOST_RAY_QUERY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `image_bvh64_intersect_ray` lowers to host hardware DXR Tier 1.1
-/// `RayQuery` (`TraceRayInline`) against `SLOT_TLAS` (`VICTORY_RT_CORES_TRACE=1`).
-pub(super) fn hardware_rt_trace() -> bool {
-    std::env::var_os("VICTORY_RT_CORES_TRACE").is_some_and(|v| v == "1")
+/// `RayQuery` (`TraceRayInline`) against `SLOT_TLAS`: `VICTORY_RT_CORES_TRACE=1`
+/// with `VICTORY_RT_CORES=1` (which builds and binds the TLAS) on a host that
+/// takes ray queries. Otherwise the slot would be read unbound. (Tests take
+/// the trace switch alone.)
+pub fn hardware_rt_trace() -> bool {
+    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    on("VICTORY_RT_CORES_TRACE")
+        && (cfg!(test) || (on("VICTORY_RT_CORES") && HOST_RAY_QUERY.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 #[cfg(test)]

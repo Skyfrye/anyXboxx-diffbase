@@ -262,7 +262,8 @@ pub fn decode_meshlet53_indices(bytes: &[u8], vertex_count: u32) -> Option<Vec<u
         if prim_count == 0 || vert_count == 0 {
             continue;
         }
-        indices.reserve(prim_count * 3);
+        // (A count from title memory: reserve no more than the stream can hold.)
+        indices.reserve(prim_count.saturating_mul(3).min(1 << 20));
         for p in 0..prim_count {
             let pw = u32_at(prim_offset.checked_add((prim_start + p).checked_mul(4)?)?)?;
             let local = [(pw & 0x7f) as usize, ((pw >> 7) & 0x7f) as usize, ((pw >> 14) & 0x7f) as usize];
@@ -483,8 +484,8 @@ pub unsafe fn decode_geometry_from_title_result(g: &rtcores::Geometry) -> Result
         decode_indices(&[], fmt::UNKNOWN, g.vertex_count, g.vertex_count).ok_or("nonindexed_failed")?
     } else {
         let ilen = match g.index_format {
-            fmt::R16_UINT => (g.index_count as usize).checked_mul(2).ok_or("ilen_overflow")?,
-            fmt::R32_UINT => (g.index_count as usize).checked_mul(4).ok_or("ilen_overflow")?,
+            fmt::R16_UINT => (g.index_count as usize).checked_mul(2).filter(|&n| n <= 128 << 20).ok_or("ilen_huge")?,
+            fmt::R32_UINT => (g.index_count as usize).checked_mul(4).filter(|&n| n <= 128 << 20).ok_or("ilen_huge")?,
             fmt::MESHLET_INDEX_53 => {
                 let mut hdr = [0u8; 16];
                 if !crate::host::read_into(g.index_buffer as *const u8, &mut hdr) {

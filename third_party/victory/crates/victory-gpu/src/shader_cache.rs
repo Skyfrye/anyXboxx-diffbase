@@ -110,6 +110,13 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"scrub colours only;");
         }
+        // The console's BVH node test lowered to a hardware ray query against
+        // the host's TLAS slot (`VICTORY_RT_CORES_TRACE=1`) or emulated: two
+        // translations of one container. Only runs with the switch get keys
+        // of their own, so no other cache is translated again.
+        if victory_shader::emit::hardware_rt_trace() {
+            bytes.extend_from_slice(b"rt cores trace;");
+        }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -132,9 +139,6 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_GROUP_ROWS",
             "VICTORY_LOOP_ONE_EXIT",
-            // The console's BVH node test lowered to a hardware ray query
-            // against the host's TLAS slot, or emulated: two translations.
-            "VICTORY_RT_CORES_TRACE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
