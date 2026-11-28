@@ -29,7 +29,19 @@ pub struct CachedBlas {
 pub struct HostTlas {
     pub as_buf: AccelerationStructure,
     pub instances: u32,
+    /// The BLASes its instances point at: kept alive while the TLAS is, so a
+    /// BLAS rebuilt (and its old buffer retired) under a TLAS not rebuilt yet
+    /// is never read after it is freed.
+    pub blases: Vec<Arc<CachedBlas>>,
+    /// The frame it was built in (`crate::frame::current`).
+    pub frame: u64,
 }
+
+/// A TLAS not built again for this many frames is let go.
+const TLAS_STALE_FRAMES: u64 = 60;
+/// The TLAS bound for the title's traces is the largest of those built in the
+/// last this many frames.
+const TLAS_RECENT_FRAMES: u64 = 4;
 
 /// Buffers that must remain alive until the command list building a BLAS/TLAS
 /// finishes on the GPU.
@@ -79,7 +91,7 @@ impl DxrScene {
             &[],
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
         )?;
-        self.empty_tlas = Some(HostTlas { as_buf, instances: 0 });
+        self.empty_tlas = Some(HostTlas { as_buf, instances: 0, blases: Vec::new(), frame: 0 });
         Ok(Some(BuildKeepAlive { buffers: vec![scratch, inst_buf] }))
     }
 
@@ -104,9 +116,10 @@ impl DxrScene {
     /// Returns the GPU VA of the largest live host TLAS (most resolved instances),
     /// falling back to the valid 0-instance empty TLAS so `SLOT_TLAS` is never null.
     pub fn primary_tlas_gpu_va(&self) -> Option<u64> {
+        let now = crate::frame::current();
         self.tlases
             .values()
-            .filter(|t| t.instances > 0)
+            .filter(|t| t.instances > 0 && t.frame + TLAS_RECENT_FRAMES >= now)
             .max_by_key(|t| t.instances)
             .or(self.empty_tlas.as_ref())
             .map(|t| t.as_buf.gpu_va)
@@ -231,10 +244,16 @@ impl DxrScene {
         instances: &[rtcores::Instance],
     ) -> windows::core::Result<(u32, BuildKeepAlive, Option<HostTlas>)> {
         let mut host_instances = Vec::with_capacity(instances.len());
+        let mut used: Vec<Arc<CachedBlas>> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for inst in instances {
-            let Some(blas_va) = self.blas_gpu_va(inst.structure) else {
+            let Some(blas) = self.blases.get(&inst.structure) else {
                 continue;
             };
+            let blas_va = blas.as_buf.gpu_va;
+            if seen.insert(Arc::as_ptr(blas) as usize) {
+                used.push(blas.clone());
+            }
             host_instances.push(dxr::Instance {
                 transform: [
                     [inst.transform[0], inst.transform[1], inst.transform[2], inst.transform[3]],
@@ -254,7 +273,11 @@ impl DxrScene {
             &host_instances,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
         )?;
-        let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved });
+        let frame = crate::frame::current();
+        let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
+        // TLASes the title stopped building: long past any list that read them
+        // (the bound one is always among the recent).
+        self.tlases.retain(|_, t| t.frame + TLAS_STALE_FRAMES >= frame);
         Ok((resolved, BuildKeepAlive { buffers: vec![scratch, inst_buf] }, old))
     }
 }

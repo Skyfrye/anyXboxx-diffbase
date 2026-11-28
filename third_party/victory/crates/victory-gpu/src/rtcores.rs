@@ -185,12 +185,19 @@ struct DxrRecorder {
         windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
         bool,
     )>,
-    /// In-flight `(fence_value, allocator, list)` waiting for GPU completion.
+    /// In-flight `(fence_value, allocator, list, buffers it reads)` waiting for
+    /// GPU completion: the buffers go when the list is recycled.
     in_flight: std::collections::VecDeque<(
         u64,
         windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
         windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     )>,
+    /// Upload and scratch buffers of the builds recorded into the open list:
+    /// they live until that list's own fence has passed. (Retired against the
+    /// host's submissions instead, they could go before this list ran: it is
+    /// submitted on a fence of its own, after the retirement.)
+    pending: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 }
 
 #[cfg(windows)]
@@ -206,7 +213,13 @@ impl DxrRecorder {
             next_fence: 1,
             active: None,
             in_flight: std::collections::VecDeque::new(),
+            pending: Vec::new(),
         })
+    }
+
+    /// Keeps `buffers` (a build's upload and scratch) until the open list has run.
+    fn keep(&mut self, buffers: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>) {
+        self.pending.extend(buffers);
     }
 
     fn list(
@@ -217,7 +230,8 @@ impl DxrRecorder {
         if self.active.is_none() {
             let completed = unsafe { self.fence.GetCompletedValue() };
             let pair = if self.in_flight.front().is_some_and(|e| e.0 <= completed) {
-                let (_, alloc, list) = self.in_flight.pop_front().unwrap();
+                // (Its buffers go here: the list has run.)
+                let (_, alloc, list, _buffers) = self.in_flight.pop_front().unwrap();
                 unsafe {
                     alloc.Reset().ok()?;
                     list.Reset(&alloc, None).ok()?;
@@ -245,12 +259,14 @@ impl DxrRecorder {
             self.active = Some((alloc, list, false));
             return;
         }
+        let buffers = std::mem::take(&mut self.pending);
         if unsafe { list.Close() }.is_ok() {
             let val = self.next_fence;
             self.next_fence += 1;
             if host.submit_dxr_list(&list, &self.fence, val).is_ok() {
-                self.in_flight.push_back((val, alloc, list));
+                self.in_flight.push_back((val, alloc, list, buffers));
             }
+            // (Not submitted: nothing reads the buffers, which go now.)
         }
     }
 }
@@ -404,9 +420,7 @@ impl State {
                 if let Some(r) = rec.as_mut() {
                     if let Some(list) = r.list(&h.device) {
                         if let Ok(Some(keep)) = scene.ensure_empty_tlas(list) {
-                            for buf in keep.buffers {
-                                crate::host::retire_resource(buf);
-                            }
+                            r.keep(keep.buffers);
                             r.flush(h);
                         }
                     }
@@ -445,9 +459,7 @@ impl State {
         };
         match scene.build_blas_from_console_bvh(list, title_blas_va, raw) {
             Ok(Some((keep, old))) => {
-                for buf in keep.buffers {
-                    crate::host::retire_resource(buf);
-                }
+                rec.keep(keep.buffers);
                 if let Some(old) = old {
                     crate::host::retire(old);
                 }
@@ -546,9 +558,7 @@ impl State {
                     if let Some(list) = rec.list(&h.device) {
                         match scene.build_tlas(list, build.dest, &instances) {
                             Ok((resolved, keep, old)) => {
-                                for buf in keep.buffers {
-                                    crate::host::retire_resource(buf);
-                                }
+                                rec.keep(keep.buffers);
                                 if let Some(old) = old {
                                     crate::host::retire(old);
                                 }
@@ -637,9 +647,7 @@ impl State {
                 if let Some(list) = rec.list(&h.device) {
                     match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
                         Ok((keep, old)) => {
-                            for buf in keep.buffers {
-                                crate::host::retire_resource(buf);
-                            }
+                            rec.keep(keep.buffers);
                             if let Some(old) = old {
                                 crate::host::retire(old);
                             }
@@ -926,9 +934,7 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                         if let Some(list) = rec.list(&h.device) {
                             match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
                                 Ok((keep, old)) => {
-                                    for buf in keep.buffers {
-                                        crate::host::retire_resource(buf);
-                                    }
+                                    rec.keep(keep.buffers);
                                     if let Some(old) = old {
                                         crate::host::retire(old);
                                     }
