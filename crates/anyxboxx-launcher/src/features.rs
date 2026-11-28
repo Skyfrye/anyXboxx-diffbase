@@ -99,7 +99,7 @@ pub struct Features {
 }
 
 /// [`Features::version`] now.
-pub const FEATURES_VERSION: u32 = 1;
+pub const FEATURES_VERSION: u32 = 2;
 
 impl Default for Features {
     fn default() -> Self {

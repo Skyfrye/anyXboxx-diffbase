@@ -142,7 +142,8 @@ impl App {
             .as_deref()
             .and_then(store::load)
             .map(Stored::into_settings)
-            .unwrap_or_default();
+            // The first start translates the shaders before Play (see `store::load`).
+            .unwrap_or_else(|| Settings { warm_before_play: true, ..Settings::default() });
         let settings_copy = settings.clone();
         let host = host::detect_host();
         let adapters = host::enumerate_adapters().ok();

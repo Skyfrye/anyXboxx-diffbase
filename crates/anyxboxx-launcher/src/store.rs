@@ -74,6 +74,11 @@ pub fn current_path() -> Option<PathBuf> {
 pub fn load(path: &Path) -> Option<Stored> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut stored: Stored = toml::from_str(&text).ok()?;
+    // Settings from before version 2 (2026-11-28): the shaders are translated before Play, once
+    // per build and settings; without it the first minutes ran at a few fps with the world half drawn.
+    if stored.options.features.version < 2 {
+        stored.warm_before_play = true;
+    }
     stored.options.features.migrate();
     Some(stored)
 }
