@@ -65,7 +65,7 @@ cargo build --release -p anyxboxx-launcher
 
 1. **Setup** page: every line must be green or explained (Rust, the Direct3D 12 runtime, the VC++ redistributable, the GPU driver).
 2. **Game folder** page: pick the folder that holds `game_scarlett_master.exe`. You can also drop the folder on the window. The launcher only reads it: it never copies or changes the game's files.
-3. **Play** page: the output size defaults to your screen's (the largest of the title's own sizes that fits it), rendered at native size. Switch the optional features you want on (see below).
+3. **Play** page: the output size defaults to your screen's (the largest of the title's own sizes that fits it), rendered at two thirds of it (3840x2160 from 2560x1440, 1920x1080 from 1280x720) and brought up by DLSS Quality where DLSS is on. Tick "Native render" (or pick DLAA) to render at the full size. Switch the optional features you want on (see below).
 4. **Home**: press **PLAY**. The first time, the launcher builds VIctory (several minutes, once), then starts the game.
 
 The first run is slow while the game's shaders are translated, often well under 1 fps for a while. Judge the speed from the second run. You can also translate them before playing: turn on "Translate the shaders before playing" on the Play page, or use the **Shaders** page.
@@ -91,7 +91,7 @@ The launcher checks your machine, verifies your game folder, builds or finds `vi
 |---|---|---|---|
 | Stats overlay | `VICTORY_PANEL=1` | on | Frame rate, frame time, memory and textures on the picture. F3 shows or hides it in game. |
 | Output size | `VICTORY_OUTPUT` | your screen | The size the game draws at, from the title's own list. |
-| Native render | `VICTORY_RENDER_SCALE=1.0` | on | Renders at the output size instead of at two thirds of it. |
+| Native render | `VICTORY_RENDER_SCALE=1.0` | off | Renders at the output size instead of at two thirds of it. With DLSS on, the DLSS mode sets the render size: Quality (the default) two thirds, DLAA the full size. |
 | Lighting | `VICTORY_RT_CORES=1`, `VICTORY_RT_CORES_TRACE=1`, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, `VICTORY_MERGE_SETTLE=4` | RT cores (DXR 1.1 and 12 GB or more) | Ray tracing on the card's own RT hardware, with the blinking fix: walking the open world at 2560x1440 native with DLAA on an RTX 5080, 19.3 fps median before that fix and 15.4 fps with it. The other choices are the title's own builder (`VICTORY_BVH_BUILDER=1`, about 14 fps) and off. Other cards run without ray tracing unless you pick it (a card without DXR 1.1 cannot). |
 | Natural eyes | `VICTORY_AMBIENT_SPECULAR=1.5` | on | Bounds the reflections, so eyes look natural. Not used with the title's builder. |
 | Skin confetti fix | `VICTORY_FIRST_UPLOAD_FRONT=1` | on | Fix for the coloured specks that sometimes appear on skin. |
@@ -154,7 +154,7 @@ Every source and its author is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 **Easiest (no build tools):** download `AnyXboxX-diffbase-2026-11-28.zip` from the [latest release](https://github.com/Skyfrye/anyXboxx-diffbase/releases/latest), extract it anywhere, and run `anyxboxx-launcher.exe`. The zip holds the launcher and the engine (`victory.exe`) built from this commit, so nothing is compiled on your PC.
 
 1. In the launcher, pick your game folder (the one with `game_scarlett_master.exe`) and press Play. On NVIDIA it uses this line's measured set. On a card with DXR 1.1 and 12 GB or more the lighting is ray tracing on the RT cores; the Features card on the Play page switches it to the title's builder or off. For an 8 or 12 GB card, pick the matching card preset on the Play page; those presets are not measured yet.
-2. DLSS (DLAA) turns itself on: on an NVIDIA card, the first start looks for an `nvngx_dlss.dll` that a PC game installed (Steam, Epic, Xbox app, EA, GOG, Ubisoft, Battle.net) and uses the newest. If none is found, the game's own anti-aliasing runs. You can change or turn it off in the launcher's features. `tools\Find-Dlss.ps1` does the same from a terminal.
+2. DLSS (Quality: two thirds of the output size, brought up by DLSS) turns itself on: on an NVIDIA card, the first start looks for an `nvngx_dlss.dll` that a PC game installed (Steam, Epic, Xbox app, EA, GOG, Ubisoft, Battle.net) and uses the newest. If none is found, the game's own anti-aliasing runs. You can change or turn it off in the launcher's features. `tools\Find-Dlss.ps1` does the same from a terminal.
 3. The first start translates the shaders (about 1-2 minutes with 16 threads) before the game starts, and the first sessions build pipelines, so the first minutes of each new place may stutter once.
 4. Play the first cutscene and walk around the open world. Please report, with your GPU, VRAM, RAM and the game's logs (the `logs` folder next to the launcher, else `%LOCALAPPDATA%\AnyXboxX-diffbase\logs`):
    - stalls of half a second or more, and when they come;

@@ -281,8 +281,11 @@ mod tests {
         features.dlss_dll = model.display().to_string();
         let plan =
             make_plan_on(&settings, Path::new("repo"), None, &profile(), RTX_1440).expect("plan");
+        // The test build renders native with DLAA; the launcher's defaults render at two thirds
+        // with DLSS Quality (the engine's default mode, so no mode is set), all else the same.
         let mut expected: Vec<(String, String)> = TEST_BUILD
             .iter()
+            .filter(|(k, _)| !matches!(*k, "VICTORY_RENDER_SCALE" | "VICTORY_DLSS_MODE"))
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         expected.push((
@@ -356,6 +359,11 @@ mod tests {
         assert_eq!(value(&env, "VICTORY_RENDER_SCALE"), None);
         let env = plan_of(&|s: &mut Settings| s.options.output = Output::P2160);
         assert_eq!(value(&env, "VICTORY_OUTPUT").as_deref(), Some("3840x2160"));
+        assert_eq!(value(&env, "VICTORY_RENDER_SCALE"), None);
+        let env = plan_of(&|s: &mut Settings| {
+            s.options.output = Output::P2160;
+            s.options.native_render = true;
+        });
         assert_eq!(value(&env, "VICTORY_RENDER_SCALE").as_deref(), Some("1.0"));
         let env = plan_of(&|s: &mut Settings| s.options.output = Output::TitleDefault);
         assert_eq!(value(&env, "VICTORY_OUTPUT"), None);

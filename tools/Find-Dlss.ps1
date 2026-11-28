@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Finds NVIDIA's DLSS model (nvngx_dlss.dll) that PC games installed on this computer, and can set
-    it in the AnyXboxX-diffbase launcher (DLSS on, DLAA).
+    it in the AnyXboxX-diffbase launcher (DLSS on, Quality).
 
 .DESCRIPTION
     The DLSS model is NVIDIA's file and is not shipped with this project: VIctory uses the copy a
@@ -13,7 +13,7 @@
 
 .PARAMETER Apply
     Writes the file found into the launcher's settings (%LOCALAPPDATA%\AnyXboxX-diffbase\launcher\
-    settings.toml): DLSS on, mode DLAA, that model. Close the launcher first; a backup of the file is
+    settings.toml): DLSS on, mode Quality (two thirds of the output size), that model. Close the launcher first; a backup of the file is
     kept beside it (settings.toml.bak).
 
 .PARAMETER All
@@ -101,7 +101,7 @@ $found = $found | Sort-Object FullName -Unique | ForEach-Object {
 if (-not $found) {
     Write-Host ''
     Write-Host "No $model found. Install or update a game that uses DLSS (most recent PC games do), or name"
-    Write-Host 'its folder with -Root "D:\Some\Folder". DLAA stays off; the title''s own anti-aliasing runs.'
+    Write-Host 'its folder with -Root "D:\Some\Folder". DLSS stays off; the title''s own anti-aliasing runs.'
     exit 1
 }
 
@@ -124,7 +124,7 @@ try {
 
 if (-not $Apply) {
     Write-Host ''
-    Write-Host 'Run again with -Apply to set it in the launcher (DLSS on, DLAA), with the launcher closed.'
+    Write-Host 'Run again with -Apply to set it in the launcher (DLSS on, Quality), with the launcher closed.'
     exit 0
 }
 
@@ -146,7 +146,7 @@ if (Test-Path -LiteralPath $file) {
 $wanted = [ordered]@{
     'dlss'      = 'true'
     'dlss_dll'  = "'" + $best.Path + "'"
-    'dlss_mode' = '"dlaa"'
+    'dlss_mode' = '"quality"'
 }
 $start = [Array]::IndexOf(($lines | ForEach-Object { $_.Trim() }), '[options.features]')
 if ($start -lt 0) {
@@ -171,6 +171,6 @@ if ($start -lt 0) {
 # UTF-8 without a byte-order mark, as the launcher writes it.
 [System.IO.File]::WriteAllLines($file, [string[]]$lines, (New-Object System.Text.UTF8Encoding $false))
 Write-Host ''
-Write-Host "Set in the launcher ($file): DLSS on, DLAA, $($best.Path)"
-Write-Host 'Start the launcher: the DLSS feature shows the model, mode DLAA. Without a usable model the title''s own anti-aliasing runs.'
+Write-Host "Set in the launcher ($file): DLSS on, Quality, $($best.Path)"
+Write-Host 'Start the launcher: the DLSS feature shows the model, mode Quality. Without a usable model the title''s own anti-aliasing runs.'
 exit 0

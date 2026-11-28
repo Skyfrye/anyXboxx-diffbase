@@ -164,8 +164,8 @@ pub struct Features {
 }
 
 /// [`Features::version`] now (3: [`Features::lighting`], RT cores by default where the hardware
-/// takes them).
-pub const FEATURES_VERSION: u32 = 3;
+/// takes them; 4: DLSS Quality and the title's two-thirds render size by default).
+pub const FEATURES_VERSION: u32 = 4;
 
 impl Default for Features {
     fn default() -> Self {
@@ -173,9 +173,10 @@ impl Default for Features {
             overlay: true,
             dlss: false,
             dlss_dll: String::new(),
-            // DLAA (render scale 1): what was measured on this line (2026-11-28); DLSS stays off
-            // until the user picks a model file.
-            dlss_mode: DlssMode::Dlaa,
+            // Quality: renders at two thirds of the output (2160p from 1440p, 1080p from 720p) and
+            // DLSS brings it up; the user's choice for testers (2026-11-28). DLSS stays off until a
+            // model file is found or picked.
+            dlss_mode: DlssMode::Quality,
             // Not picked: the RT cores, as measured on this line (2026-11-28), on a card with
             // DXR 1.1 and 12 GB or more; else Off ([`Features::lighting_on`]).
             lighting: None,
@@ -220,6 +221,11 @@ impl Features {
             self.lighting = Some(Lighting::Builder);
         }
         self.ray_tracing = false;
+        // Before version 4 DLAA (the full output size) was the default: a file that kept it moves to
+        // Quality, the new default. A mode picked other than DLAA stays.
+        if self.version < 4 && self.dlss_mode == DlssMode::Dlaa {
+            self.dlss_mode = DlssMode::Quality;
+        }
         self.version = FEATURES_VERSION;
     }
 
@@ -279,6 +285,25 @@ impl Features {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlaa_kept_from_before_version_4_moves_to_quality_and_a_picked_mode_stays() {
+        let mut old: Features = toml::from_str("dlss_mode = \"dlaa\"
+version = 3
+").unwrap();
+        old.migrate();
+        assert_eq!(old.dlss_mode, DlssMode::Quality);
+        let mut picked: Features = toml::from_str("dlss_mode = \"performance\"
+version = 3
+").unwrap();
+        picked.migrate();
+        assert_eq!(picked.dlss_mode, DlssMode::Performance);
+        let mut now: Features = toml::from_str("dlss_mode = \"dlaa\"
+version = 4
+").unwrap();
+        now.migrate();
+        assert_eq!(now.dlss_mode, DlssMode::Dlaa);
+    }
 
     fn get<'a>(pairs: &'a [Pair], name: &str) -> Option<&'a str> {
         pairs
@@ -444,7 +469,7 @@ mod tests {
             dlss_mode: DlssMode::Quality,
             ..Features::default()
         };
-        assert_eq!(Features::default().dlss_mode, DlssMode::Dlaa);
+        assert_eq!(Features::default().dlss_mode, DlssMode::Quality);
         assert_eq!(get(&quality.env_pairs(&RTX), DLSS_MODE), None);
         assert_eq!(get(&quality.env_pairs(&RTX), DLSS_DLL), None);
     }

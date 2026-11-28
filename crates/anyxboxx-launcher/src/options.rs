@@ -242,7 +242,9 @@ impl Default for LaunchOptions {
         LaunchOptions {
             preset: Preset::Fast,
             output: Output::Screen,
-            native_render: true,
+            // The title's own two thirds (4K output rendered at 1440p, 1080p at 720p), the user's
+            // choice for testers (2026-11-28); "Native" renders at the output size.
+            native_render: false,
             window: WindowMode::Windowed,
             keyboard: Keyboard::Auto,
             log: LogLevel::Default,

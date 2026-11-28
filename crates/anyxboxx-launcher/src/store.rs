@@ -79,6 +79,10 @@ pub fn load(path: &Path) -> Option<Stored> {
     if stored.options.features.version < 2 {
         stored.warm_before_play = true;
     }
+    // Settings from before version 4: native render was the default; now the title's two thirds is.
+    if stored.options.features.version < 4 {
+        stored.options.native_render = false;
+    }
     stored.options.features.migrate();
     Some(stored)
 }
@@ -99,7 +103,7 @@ mod tests {
     use crate::output::Output;
 
     /// What `tools/Find-Dlss.ps1 -Apply` writes to a file that had only a game folder: DLSS on,
-    /// DLAA, its model; the game folder kept.
+    /// Quality, its model; the game folder kept.
     #[test]
     fn the_dlss_finders_settings_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -111,7 +115,7 @@ mod tests {
             r"[options.features]",
             r"dlss = true",
             r"dlss_dll = 'C:\Games\Other Game\nvngx_dlss.dll'",
-            r#"dlss_mode = "dlaa""#,
+            r#"dlss_mode = "quality""#,
         ]
         .join("\r\n");
         std::fs::write(&path, text).unwrap();
@@ -120,7 +124,7 @@ mod tests {
         let features = &stored.options.features;
         assert!(features.dlss);
         assert_eq!(features.dlss_dll, r"C:\Games\Other Game\nvngx_dlss.dll");
-        assert_eq!(features.dlss_mode, crate::features::DlssMode::Dlaa);
+        assert_eq!(features.dlss_mode, crate::features::DlssMode::Quality);
         assert!(features.overlay, "the other features keep their defaults");
     }
 

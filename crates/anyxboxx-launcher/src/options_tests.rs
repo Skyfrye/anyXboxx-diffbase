@@ -36,13 +36,12 @@ fn plain() -> LaunchOptions {
 }
 
 #[test]
-fn the_defaults_draw_native_at_the_screen_size_with_the_overlay_and_rt_cores() {
+fn the_defaults_draw_two_thirds_of_the_screen_size_with_the_overlay_and_rt_cores() {
     let pairs = LaunchOptions::default().env_pairs(SCREEN, &HW);
     assert_eq!(
         pairs,
         vec![
             (output::OUTPUT.to_string(), "2560x1440".to_string()),
-            (output::RENDER_SCALE.to_string(), "1.0".to_string()),
             (crate::features::PANEL.to_string(), "1".to_string()),
             (crate::features::RT_CORES.to_string(), "1".to_string()),
             (crate::features::RT_CORES_TRACE.to_string(), "1".to_string()),
@@ -166,7 +165,7 @@ fn settings_of_an_older_launcher_still_load() {
     let old = "preset = \"fast\"\nresolution = \"p900\"\ncustom_width = 1600\n";
     let options: LaunchOptions = toml::from_str(old).expect("loads");
     assert_eq!(options.output, Output::Screen);
-    assert!(options.native_render);
+    assert!(!options.native_render);
 }
 
 #[test]
