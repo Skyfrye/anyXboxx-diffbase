@@ -116,11 +116,7 @@ fn build() -> [u8; 32] {
         // of their own, so no other cache is translated again.
         if victory_shader::emit::ray_query_switches() {
             bytes.extend_from_slice(b"rt cores trace shadows;");
-            // And with the programs' own instance masks: only then, so the
-            // translations cached without it keep their key.
-            if trace_masks() {
-                bytes.extend_from_slice(b"rt trace masks;");
-            }
+
         }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
@@ -185,6 +181,33 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
+/// [`build`] for `container`: salted for the few programs whose translation
+/// the ray-tracing switches below change, so that every other program keeps
+/// its key (a key change for all of them translated the whole set again).
+fn key(container: &[u8]) -> [u8; 32] {
+    let base = build();
+    let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    let mut salt: Vec<u8> = Vec::new();
+    if victory_shader::emit::ray_query_switches() {
+        let shadow = SHADOW_TRACES.iter().any(|name| named(name));
+        // The shadow traces with their own instance masks (`VICTORY_RT_TRACE_MASKS=1`).
+        if shadow && trace_masks() {
+            salt.extend_from_slice(b"rt trace masks;");
+        }
+        // The reflection and GI traces' closest-hit lowering (`VICTORY_RT_CORES_HIT=1`).
+        if !shadow && crate::rtcores::closest_hit() && CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
+            salt.extend_from_slice(b"rt cores closest hit 2;");
+        }
+    }
+    if salt.is_empty() {
+        return base;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&base);
+    hash.update(&salt);
+    *hash.finalize().as_bytes()
+}
+
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
@@ -227,7 +250,7 @@ fn translate_container(container: &[u8]) -> Result<HostShader, String> {
     let shadow = SHADOW_TRACES.iter().position(|name| named(name));
     let mode = if shadow.is_some() {
         RayQueryMode::ShadowsOnly
-    } else if CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
+    } else if crate::rtcores::closest_hit() && CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
         RayQueryMode::ClosestHit
     } else {
         RayQueryMode::Off
@@ -250,7 +273,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| translate_container(c);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &key(container), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -298,7 +321,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         return done;
     }
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &key(container), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

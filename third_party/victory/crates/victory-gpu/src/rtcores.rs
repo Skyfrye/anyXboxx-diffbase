@@ -29,6 +29,17 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_CORES").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_RT_CORES_HIT=1` (with `VICTORY_RT_CORES=1` and
+/// `VICTORY_RT_CORES_TRACE=1`; off by default): the reflection and GI traces
+/// take the closest-hit hardware lowering (`victory_shader`'s
+/// `RayQueryMode::ClosestHit`): the host writes each top level's header and
+/// instance nodes into the title's TLAS memory and maps the synthetic hit
+/// window. Off, they keep the emulated walk, as before.
+pub fn closest_hit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_RT_CORES_HIT").is_some_and(|v| v == "1"))
+}
+
 /// Seconds between two lines.
 const EVERY: u64 = 5;
 

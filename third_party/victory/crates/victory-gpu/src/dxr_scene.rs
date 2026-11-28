@@ -408,6 +408,8 @@ impl DxrScene {
             let Some(blas) = self.blases.get(&inst.structure) else {
                 if keep_order {
                     host_instances.push(inactive_instance(stand_in));
+                    // Its node too: node `n` must be the host's instance `n`.
+                    resolved_src.push((orig_idx as u32, *inst));
                 }
                 continue;
             };
@@ -434,7 +436,12 @@ impl DxrScene {
         // Populate the console 64B TLAS header + 128B instance nodes at `title_tlas_va`
         // so closest-hit hardware RayQuery shaders (reflections & GI) read real
         // InstanceID, InstanceIndex, HitGroup, WorldToObject, and SYNTH_HIT_BASE_VA.
-        write_console_tlas_metadata(title_tlas_va, &resolved_src);
+        // (Only for the closest-hit lowering: otherwise title memory is left
+        // alone, as before.) Node `n` is the host's instance `n`, which is the
+        // title's instance `n` with `instance_order`.
+        if crate::rtcores::closest_hit() {
+            write_console_tlas_metadata(title_tlas_va, &resolved_src);
+        }
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
@@ -545,18 +552,23 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
         return;
     }
     let needed = 128usize.saturating_add(resolved.len().saturating_mul(128));
-    // Verify the target title TLAS buffer is committed and writable before writing.
+    // The whole range must be committed and writable, and not guarded (it may
+    // span several regions).
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
     };
-    let mut info = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: queries virtual memory state of `title_tlas_va`.
-    let got = unsafe { VirtualQuery(title_tlas_va as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-    let end = info.BaseAddress as u64 + info.RegionSize as u64;
-    let prot = info.Protect & 0xff;
-    let writable = prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE;
-    if got == 0 || info.State != MEM_COMMIT || !writable || title_tlas_va.saturating_add(needed as u64) > end {
-        return;
+    let end = title_tlas_va.saturating_add(needed as u64);
+    let mut at = title_tlas_va;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: asks about an address.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let prot = info.Protect & 0xff;
+        let writable = prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE;
+        if got == 0 || info.State != MEM_COMMIT || !writable || info.Protect & PAGE_GUARD != 0 || info.RegionSize == 0 {
+            return;
+        }
+        at = info.BaseAddress as u64 + info.RegionSize as u64;
     }
 
     let synth_base_shifted = (crate::memory::SYNTH_HIT_BASE_VA >> 8) as u32;

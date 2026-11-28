@@ -93,7 +93,7 @@ const PAGE: u64 = 1 << 16;
 /// Fixed title-space base VA for the 16 MiB synthetic triangle-hit scratch
 /// buffer (`SLOT_RT_HITS`, 256 × 64 KiB pages) used by closest-hit hardware
 /// `RayQuery` lowering for reflections & GI.
-pub(crate) const SYNTH_HIT_BASE_VA: u64 = 0x1F_F000_0000;
+pub(crate) const SYNTH_HIT_BASE_VA: u64 = victory_shader::emit::RT_HITS_BASE;
 const SYNTH_HIT_PAGES: u64 = 256;
 const SYNTH_HIT_BYTES: u64 = SYNTH_HIT_PAGES * PAGE;
 /// An arena's bytes.
@@ -1159,7 +1159,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let rt_hits = if crate::rtcores::enabled() { m.ensure_rt_hits() } else { None };
+    let rt_hits = if crate::rtcores::closest_hit() { m.ensure_rt_hits() } else { None };
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,

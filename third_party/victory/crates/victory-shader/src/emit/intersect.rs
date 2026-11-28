@@ -27,7 +27,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::emit::{SLOT_RT_HITS, SLOT_TLAS};
+use crate::emit::{RT_HITS_BASE, RT_HITS_SLOTS, SLOT_RT_HITS, SLOT_TLAS};
 use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
@@ -215,7 +215,12 @@ impl<'a> Lower<'a> {
         };
         match active_ray_query_mode() {
             RayQueryMode::ShadowsOnly => return self.bvh_hardware_rt(inst, dst, pointer, &ray, guard),
-            RayQueryMode::ClosestHit => return self.bvh_hardware_rt_closest_hit(inst, dst, pointer, &ray, guard),
+            RayQueryMode::ClosestHit => {
+                if let Some(high) = pointer_high {
+                    return self.bvh_hardware_rt_closest_hit(inst, dst, pointer, high, &ray, guard);
+                }
+                // (The 32-bit form keeps the emulated test.)
+            }
             RayQueryMode::Off => {}
         }
         let c = self.cur;
@@ -417,25 +422,42 @@ impl<'a> Lower<'a> {
     }
 
     /// 2-hop closest-hit hardware DXR Tier 1.1 `RayQuery` lowering for
-    /// reflections & GI (`RayQueryMode::ClosestHit`).
+    /// reflections & GI (`RayQueryMode::ClosestHit`, 64-bit form only).
     ///
-    /// - **TLAS box (`is_box && pointer != 0x15`)**: runs ONE hardware
-    ///   `TraceRayInline` against `SLOT_TLAS`. On hit, writes `[t_num, t_den, u_num, v_num]`
-    ///   to `SLOT_RT_HITS[slot*64 + 0]` and `[geom_idx << 8, prim_idx]` to
-    ///   `SLOT_RT_HITS[slot*64 + 48]`, then returns the real `kind == 6` console
-    ///   instance node pointer `((inst_idx * 2 + 2) << 3) | 6` so the shader
-    ///   reads real `InstanceID`, `InstanceIndex`, `HitGroup`, `WorldToObject`,
-    ///   and pushes `blas_root_ptr = 0x15`.
-    /// - **BLAS root box (`is_box && pointer == 0x15`)**: returns the per-thread
-    ///   synthetic triangle node pointer `(slot << 3) | 0` (`kind == 0`).
-    /// - **Triangle node (`kind < 4`)**: loads `[t_num, t_den, u_num, v_num]`
-    ///   from `SLOT_RT_HITS[slot*64 + 0]` (zero second `TraceRayInline`), after
-    ///   which the shader reads `geom_idx` and `prim_idx` from `SYNTH_HIT_BASE_VA + slot*64 + 48/52`.
+    /// The title's walk (the console toolchain's ray-query loop) is kept; the
+    /// node test is answered so that it visits, after one hardware trace, the
+    /// hit's real instance node and then a synthetic triangle node:
+    ///
+    /// - **A box node outside the window** (the TLAS root the title reads from
+    ///   its TLAS header, which the host writes): one `TraceRayInline` against
+    ///   `SLOT_TLAS` with the world ray. On a hit it caches the hit in this
+    ///   lane's slot of the window ([`RT_HITS_BASE`], `SLOT_RT_HITS`) and returns
+    ///   the instance node pointer `(index << 4) + 22` (kind 6, the host's
+    ///   instance node `index` at TLAS byte `128 + 128 * index`), whose BLAS root
+    ///   pointer and base (written by the host) name the window's node 2.
+    /// - **A box node in the window** (that BLAS root): this lane's triangle
+    ///   pointer `slot << 3` (kind 0), relative to the window's base.
+    /// - **A triangle node in the window**: the cached `[t, ±1, u, v]` (signs as
+    ///   the console's denominator: positive for a front face). The walk's
+    ///   rejections then run as on the console. It also writes three vertices
+    ///   about the hit point, in the object space the operands are in, facing
+    ///   the ray and interpolating to the hit point at `(u, v)`: the program
+    ///   reads the committed triangle's vertices after the walk for its
+    ///   geometric normal (the hardware query has no vertices).
+    ///
+    /// Whether a pointer lies in the window is told by its whole 64-bit node
+    /// address (the operand's low dword holds the structure's base too).
+    /// A slot (node) of the window, by lane: dwords 0-8 the vertices, 9-11
+    /// the cached `t`, `u`, `v` (sign-flipped for a back face), 12
+    /// `geometry << 8`, 13 the primitive, 15 the vertex-order byte (`0x09`).
+    /// Slots start at 4 (node 0 reads as the structure's header, all zero;
+    /// node 2 is the BLAS root; pointer 0 would read as "none").
     fn bvh_hardware_rt_closest_hit(
         &mut self,
         inst: &Inst,
         dst: u8,
         pointer: V,
+        pointer_high: V,
         ray: &Ray,
         guard: Option<V>,
     ) -> Result<(), Why> {
@@ -447,176 +469,243 @@ impl<'a> Lower<'a> {
 
         let i32t = self.s.t.i32;
         let void = self.s.t.void;
-        let k0 = self.s.m.i32(0);
-        let k1 = self.s.m.i32(1);
-        let k2 = self.s.m.i32(2);
-        let k3 = self.s.m.i32(3);
-        let k4 = self.s.m.i32(4);
-        let k6 = self.s.m.i32(6);
-        let k7 = self.s.m.i32(7);
-        let k8 = self.s.m.i32(8);
-        let k22 = self.s.m.i32(22);
-        let k48 = self.s.m.i32(48);
-        let k255 = self.s.m.i32(255);
-        let k2048 = self.s.m.i32(2048);
-        let k65536 = self.s.m.i32(65536);
-        let slot_mask = self.s.m.i32(0x3_ffff); // 262,144 slots * 64B = 16 MiB
-        let blas_root = self.s.m.i32(0x15); // (128 >> 3) | 5
-        let sign_bit = self.s.m.i32(0x8000_0000);
-        let f0 = self.s.m.f32(0.0f32.to_bits());
-        let f1_bits = self.s.m.i32(1.0f32.to_bits());
-        let invalid = self.s.m.i32(0xffff_ffff);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k0, k1, k2, k3, k4, k6, k7, k8) = (k(self, 0), k(self, 1), k(self, 2), k(self, 3), k(self, 4), k(self, 6), k(self, 7), k(self, 8));
+        let (k22, k29, k255) = (k(self, 22), k(self, 29), k(self, 255));
+        let sign_bit = k(self, 0x8000_0000);
+        let f1_bits = k(self, 1.0f32.to_bits());
+        let vertex_order = k(self, 0x09);
+        let invalid = k(self, 0xffff_ffff);
         let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
         let undef_i32 = self.s.m.undef(i32t);
-        let align4 = self.s.m.i32(4);
+        let align4 = k(self, 4);
         let mask_xyzw = self.s.m.i8(0xf);
-        let mask_xy = self.s.m.i8(0x3);
+        let mask_xyz = self.s.m.i8(0x7);
+        let mask_x = self.s.m.i8(0x1);
+        let f0 = self.s.m.f32(0.0f32.to_bits());
 
-        // Compute per-thread 64-byte slot in SLOT_RT_HITS (0..262,144).
-        let tid_x = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-        let tid_y = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
-        let tid_z = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k2]);
-        let y_off = self.s.m.bin(head, Bin::Mul, tid_y, k2048);
-        let z_off = self.s.m.bin(head, Bin::Mul, tid_z, k65536);
-        let xy = self.s.m.bin(head, Bin::Add, tid_x, y_off);
+        // This lane's slot, 4..RT_HITS_SLOTS.
+        let tid = [k0, k1, k2].map(|c| self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[c]));
+        let (k2048, k65536) = (k(self, 2048), k(self, 65536));
+        let y_off = self.s.m.bin(head, Bin::Mul, tid[1], k2048);
+        let z_off = self.s.m.bin(head, Bin::Mul, tid[2], k65536);
+        let xy = self.s.m.bin(head, Bin::Add, tid[0], y_off);
         let xyz = self.s.m.bin(head, Bin::Add, xy, z_off);
-        let slot = self.s.m.bin(head, Bin::And, xyz, slot_mask);
+        let spread = k(self, RT_HITS_SLOTS - 4);
+        let slot = self.s.m.bin(head, Bin::URem, xyz, spread);
+        let slot = self.s.m.bin(head, Bin::Add, slot, k4);
         let slot_byte = self.s.m.bin(head, Bin::Shl, slot, k6);
+        let at = |l: &mut Self, b: usize, n: u32| {
+            let n = l.s.m.i32(n);
+            l.s.m.bin(b, Bin::Add, slot_byte, n)
+        };
+
+        // The pointer's node (`pointer >> 3`, 64-bit) and whether it lies in the window.
+        let lo = self.s.m.bin(head, Bin::LShr, pointer, k3);
+        let hi_bits = self.s.m.bin(head, Bin::Shl, pointer_high, k29);
+        let node_lo = self.s.m.bin(head, Bin::Or, lo, hi_bits);
+        let node_hi = self.s.m.bin(head, Bin::LShr, pointer_high, k3);
+        let window_node = k(self, (RT_HITS_BASE >> 6) as u32);
+        let rel = self.s.m.bin(head, Bin::Sub, node_lo, window_node);
+        let slots = k(self, RT_HITS_SLOTS);
+        let below = self.s.m.cmp(head, pred::IULT, rel, slots);
+        let high_zero = self.s.m.cmp(head, pred::EQ, node_hi, k0);
+        let in_window = self.s.m.bin(head, Bin::And, below, high_zero);
 
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_tri = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let is_blas_root = self.s.m.cmp(head, pred::EQ, pointer, blas_root);
 
-        let box_dispatch = self.s.m.new_block();
-        let non_box = self.s.m.new_block();
+        let win_blk = self.s.m.new_block();
+        let win_leaf = self.s.m.new_block();
+        let out_blk = self.s.m.new_block();
         let tlas_blk = self.s.m.new_block();
         let loop_hdr = self.s.m.new_block();
         let after_trace = self.s.m.new_block();
         let store_hit = self.s.m.new_block();
-        let blas_blk = self.s.m.new_block();
+        let root_blk = self.s.m.new_block();
         let tri_blk = self.s.m.new_block();
         let join = self.s.m.new_block();
 
-        self.s.m.terminate(head, Term::CondBr(is_box, box_dispatch, non_box));
-        self.s.m.terminate(box_dispatch, Term::CondBr(is_blas_root, blas_blk, tlas_blk));
-        self.s.m.terminate(non_box, Term::CondBr(is_tri, tri_blk, join));
+        self.s.m.terminate(head, Term::CondBr(in_window, win_blk, out_blk));
+        self.s.m.terminate(win_blk, Term::CondBr(is_box, root_blk, win_leaf));
+        self.s.m.terminate(win_leaf, Term::CondBr(is_tri, tri_blk, join));
+        self.s.m.terminate(out_blk, Term::CondBr(is_box, tlas_blk, join));
 
-        // 1) TLAS root box: execute hardware RayQuery on RT cores.
-        let q = self.s.allocate_ray_query(
-            tlas_blk,
-            ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES,
-        );
+        // 1) The TLAS: one hardware trace with the world ray.
+        let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
         self.s.ray_query_trace_ray_inline(
             tlas_blk,
             q,
             tlas,
             k0,
             k255,
-            RayDesc {
-                origin: ray.origin,
-                t_min: f0,
-                direction: ray.direction,
-                t_max: ray.extent,
-            },
+            RayDesc { origin: ray.origin, t_min: f0, direction: ray.direction, t_max: ray.extent },
         );
         self.s.m.terminate(tlas_blk, Term::Br(loop_hdr));
-
         let cont = self.s.ray_query_proceed(loop_hdr, q);
         self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
-
         let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
         let hit = self.s.m.cmp(after_trace, pred::EQ, status, k1);
         self.s.m.terminate(after_trace, Term::CondBr(hit, store_hit, join));
 
-        // On hit: store real [t_num, t_den, u_num, v_num] and [geom_idx << 8, prim_idx] into SLOT_RT_HITS.
-        let inst_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_INSTANCE_INDEX, q);
-        let geom_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_GEOMETRY_INDEX, q);
-        let prim_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_PRIMITIVE_INDEX, q);
-        let ray_t_f = self.s.ray_query_state_f32(store_hit, rq_op::COMMITTED_RAY_T, q);
-        let bary_u_f = self.s.ray_query_barycentric(store_hit, q, 0);
-        let bary_v_f = self.s.ray_query_barycentric(store_hit, q, 1);
-        let front = self.s.ray_query_state_i1(store_hit, rq_op::COMMITTED_TRIANGLE_FRONT_FACE, q);
+        // On a hit: cache it in the slot, and name the hit's instance node.
+        let b = store_hit;
+        let inst_idx = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_INDEX, q);
+        let geom_idx = self.s.ray_query_state_i32(b, rq_op::COMMITTED_GEOMETRY_INDEX, q);
+        let prim_idx = self.s.ray_query_state_i32(b, rq_op::COMMITTED_PRIMITIVE_INDEX, q);
+        let ray_t_f = self.s.ray_query_state_f32(b, rq_op::COMMITTED_RAY_T, q);
+        let bary_u_f = self.s.ray_query_barycentric(b, q, 0);
+        let bary_v_f = self.s.ray_query_barycentric(b, q, 1);
+        let front = self.s.ray_query_state_i1(b, rq_op::COMMITTED_TRIANGLE_FRONT_FACE, q);
+        let ray_t_bits = self.s.m.cast(b, Cast::Bitcast, ray_t_f, i32t);
+        let bary_u_bits = self.s.m.cast(b, Cast::Bitcast, bary_u_f, i32t);
+        let bary_v_bits = self.s.m.cast(b, Cast::Bitcast, bary_v_f, i32t);
+        let flip = self.s.m.select(b, front, k0, sign_bit);
+        let t_num = self.s.m.bin(b, Bin::Xor, ray_t_bits, flip);
+        let u_num = self.s.m.bin(b, Bin::Xor, bary_u_bits, flip);
+        let v_num = self.s.m.bin(b, Bin::Xor, bary_v_bits, flip);
+        let geom_shifted = self.s.m.bin(b, Bin::Shl, geom_idx, k8);
+        let o36 = at(self, b, 36);
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o36, undef_i32, t_num, u_num, v_num, geom_shifted, mask_xyzw, align4]);
+        let o52 = at(self, b, 52);
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o52, undef_i32, prim_idx, k0, vertex_order, undef_i32, mask_xyz, align4]);
+        let inst_shl = self.s.m.bin(b, Bin::Shl, inst_idx, k4);
+        let inst_ptr = self.s.m.bin(b, Bin::Add, inst_shl, k22);
+        self.s.m.terminate(b, Term::Br(join));
 
-        let ray_t_bits = self.s.m.cast(store_hit, Cast::Bitcast, ray_t_f, i32t);
-        let bary_u_bits = self.s.m.cast(store_hit, Cast::Bitcast, bary_u_f, i32t);
-        let bary_v_bits = self.s.m.cast(store_hit, Cast::Bitcast, bary_v_f, i32t);
-        let flip = self.s.m.select(store_hit, front, k0, sign_bit);
-        let t_num = self.s.m.bin(store_hit, Bin::Xor, ray_t_bits, flip);
-        let t_den = self.s.m.bin(store_hit, Bin::Xor, f1_bits, flip);
-        let u_num = self.s.m.bin(store_hit, Bin::Xor, bary_u_bits, flip);
-        let v_num = self.s.m.bin(store_hit, Bin::Xor, bary_v_bits, flip);
+        // 2) The window's BLAS root: this lane's triangle.
+        let tri_ptr = self.s.m.bin(root_blk, Bin::Shl, slot, k3);
+        self.s.m.terminate(root_blk, Term::Br(join));
 
-        self.s.op(
-            store_hit,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[rt_hits, slot_byte, undef_i32, t_num, t_den, u_num, v_num, mask_xyzw, align4],
-        );
-        let geom_shifted = self.s.m.bin(store_hit, Bin::Shl, geom_idx, k8);
-        let meta_off = self.s.m.bin(store_hit, Bin::Add, slot_byte, k48);
-        self.s.op(
-            store_hit,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[rt_hits, meta_off, undef_i32, geom_shifted, prim_idx, undef_i32, undef_i32, mask_xy, align4],
-        );
-        // inst_ptr = ((inst_idx * 2 + 2) << 3) | 6 = (inst_idx << 4) + 22
-        let inst_shl = self.s.m.bin(store_hit, Bin::Shl, inst_idx, k4);
-        let inst_ptr = self.s.m.bin(store_hit, Bin::Add, inst_shl, k22);
-        self.s.m.terminate(store_hit, Term::Br(join));
-
-        // 2) BLAS root box (pointer == 0x15): return per-thread triangle node ptr `(slot << 3) | 0`.
-        let tri_ptr = self.s.m.bin(blas_blk, Bin::Shl, slot, k3);
-        self.s.m.terminate(blas_blk, Term::Br(join));
-
-        // 3) Triangle node (kind < 4): load cached [t_num, t_den, u_num, v_num] from SLOT_RT_HITS.
+        // 3) The window's triangle: the cached hit, and vertices for the normal.
+        let b = tri_blk;
         let ret_ty = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
-        let loaded = self.s.op(
-            tri_blk,
-            "rawBufferLoad.i32",
-            Attr::ReadOnly,
-            ret_ty,
-            139,
-            &[rt_hits, slot_byte, undef_i32, mask_xyzw, align4],
-        );
-        let tri_out = [
-            self.s.m.extract(tri_blk, loaded, 0),
-            self.s.m.extract(tri_blk, loaded, 1),
-            self.s.m.extract(tri_blk, loaded, 2),
-            self.s.m.extract(tri_blk, loaded, 3),
-        ];
-        self.s.m.terminate(tri_blk, Term::Br(join));
+        let o36 = at(self, b, 36);
+        let loaded = self.s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret_ty, 139, &[rt_hits, o36, undef_i32, mask_xyz, align4]);
+        let t_num_l = self.s.m.extract(b, loaded, 0);
+        let u_num_l = self.s.m.extract(b, loaded, 1);
+        let v_num_l = self.s.m.extract(b, loaded, 2);
+        let flip_l = self.s.m.bin(b, Bin::And, t_num_l, sign_bit);
+        let den = self.s.m.bin(b, Bin::Or, flip_l, f1_bits);
+        let vertices = self.bvh_facing_vertices(b, ray, t_num_l, u_num_l, v_num_l, flip_l);
+        let o0 = slot_byte;
+        let o16 = at(self, b, 16);
+        let o32 = at(self, b, 32);
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o0, undef_i32, vertices[0], vertices[1], vertices[2], vertices[3], mask_xyzw, align4]);
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o16, undef_i32, vertices[4], vertices[5], vertices[6], vertices[7], mask_xyzw, align4]);
+        self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o32, undef_i32, vertices[8], undef_i32, undef_i32, undef_i32, mask_x, align4]);
+        let tri_end = self.cur;
+        self.s.m.terminate(tri_end, Term::Br(join));
 
         self.cur = join;
-        let tlas_hit_out = [inst_ptr, invalid, invalid, invalid];
-        let tlas_miss_out = [invalid, invalid, invalid, invalid];
-        let blas_out = [tri_ptr, invalid, invalid, invalid];
+        let outs: [(usize, [V; 4]); 6] = [
+            (store_hit, [inst_ptr, invalid, invalid, invalid]),
+            (after_trace, [invalid; 4]),
+            (root_blk, [tri_ptr, invalid, invalid, invalid]),
+            (tri_end, [t_num_l, den, u_num_l, v_num_l]),
+            (win_leaf, miss),
+            (out_blk, miss),
+        ];
         let mut results = Vec::with_capacity(4);
-        for k in 0..4 {
+        for n in 0..4 {
             let phi = self.s.m.phi(join, i32t);
-            self.s.m.set_phi(
-                phi,
-                vec![
-                    (tlas_hit_out[k], store_hit),
-                    (tlas_miss_out[k], after_trace),
-                    (blas_out[k], blas_blk),
-                    (tri_out[k], tri_blk),
-                    (miss[k], non_box),
-                ],
-            );
+            self.s.m.set_phi(phi, outs.iter().map(|(blk, v)| (v[n], *blk)).collect());
             results.push((phi, zero));
         }
         let results = self.end_guarded(gate, &results);
-        for (k, &r) in results.iter().enumerate() {
-            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        for (n, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + n as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// Three vertices (nine dwords, vertex after vertex) of a small triangle
+    /// at the hit point `origin + t * direction` of `ray` (in the operands'
+    /// space), whose barycentrics `(u, v)` land on that point and whose
+    /// winding gives the node test's denominator the sign `flip` says
+    /// (`0`: positive, a front face): the program's normal from them then
+    /// faces the ray after its own facing flip. `t`, `u`, `v` are the cached
+    /// bits, sign-flipped by `flip`. Emitted into block `b` (left current).
+    fn bvh_facing_vertices(&mut self, b: usize, ray: &Ray, t: V, u: V, v: V, flip: V) -> [V; 9] {
+        self.cur = b;
+        let f32t = self.s.t.f32;
+        let i32t = self.s.t.i32;
+        let unflip = |l: &mut Self, x: V| {
+            let x = l.s.m.bin(b, Bin::Xor, x, flip);
+            l.s.m.cast(b, Cast::Bitcast, x, f32t)
+        };
+        let (t, u, v) = (unflip(self, t), unflip(self, u), unflip(self, v));
+        let d = ray.direction;
+        let o = ray.origin;
+        let fmul = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Mul, x, y);
+        let fadd = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Add, x, y);
+        let fsub = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Sub, x, y);
+        let fzero = self.s.m.f32(0.0f32.to_bits());
+        let fone = self.s.m.f32(1.0f32.to_bits());
+        let tiny = self.s.m.f32(1e-30f32.to_bits());
+        let milli = self.s.m.f32(1e-3f32.to_bits());
+        // The hit point.
+        let p: [V; 3] = std::array::from_fn(|c| {
+            let td = fmul(self, t, d[c]);
+            fadd(self, o[c], td)
+        });
+        // a: perpendicular to d; b = d x a, so a x b points along d.
+        let ax_ = self.unary(6, d[0]);
+        let az_ = self.unary(6, d[2]);
+        let x_big = self.s.m.cmp(b, pred::OGT, ax_, az_);
+        let ndy = fsub(self, fzero, d[1]);
+        let ndz = fsub(self, fzero, d[2]);
+        let a = [
+            self.s.m.select(b, x_big, ndy, fzero),
+            self.s.m.select(b, x_big, d[0], ndz),
+            self.s.m.select(b, x_big, fzero, d[1]),
+        ];
+        let cross = |l: &mut Self, x: [V; 3], y: [V; 3]| -> [V; 3] {
+            std::array::from_fn(|c| {
+                let (i, j) = ((c + 1) % 3, (c + 2) % 3);
+                let m1 = l.s.m.bin(b, Bin::Mul, x[i], y[j]);
+                let m2 = l.s.m.bin(b, Bin::Mul, x[j], y[i]);
+                l.s.m.bin(b, Bin::Sub, m1, m2)
+            })
+        };
+        let bb = cross(self, d, a);
+        // Each to about the size `1 + |p| / 1000` (|x| as the sum of the
+        // components' magnitudes), so the edges stay well above the point's
+        // rounding.
+        let size = |l: &mut Self, x: [V; 3]| {
+            let m: [V; 3] = std::array::from_fn(|c| l.unary(6, x[c]));
+            let s = l.s.m.bin(b, Bin::Add, m[0], m[1]);
+            l.s.m.bin(b, Bin::Add, s, m[2])
+        };
+        let p_size = size(self, p);
+        let scale = fmul(self, p_size, milli);
+        let scale = fadd(self, scale, fone);
+        let unit = |l: &mut Self, x: [V; 3]| -> [V; 3] {
+            let s = size(l, x);
+            let s = l.s.m.bin(b, Bin::Add, s, tiny);
+            let r = l.s.m.bin(b, Bin::SDiv, scale, s);
+            std::array::from_fn(|c| l.s.m.bin(b, Bin::Mul, x[c], r))
+        };
+        let a = unit(self, a);
+        let bb = unit(self, bb);
+        // With edges (a, b) the node test's denominator is negative (a back
+        // face); a front face takes (b, a).
+        let zero_i = self.s.m.i32(0);
+        let front = self.s.m.cmp(b, pred::EQ, flip, zero_i);
+        let e1: [V; 3] = std::array::from_fn(|c| self.s.m.select(b, front, bb[c], a[c]));
+        let e2: [V; 3] = std::array::from_fn(|c| self.s.m.select(b, front, a[c], bb[c]));
+        let v0: [V; 3] = std::array::from_fn(|c| {
+            let ue = fmul(self, u, e1[c]);
+            let ve = fmul(self, v, e2[c]);
+            let s = fadd(self, ue, ve);
+            fsub(self, p[c], s)
+        });
+        let v1: [V; 3] = std::array::from_fn(|c| fadd(self, v0[c], e1[c]));
+        let v2: [V; 3] = std::array::from_fn(|c| fadd(self, v0[c], e2[c]));
+        let all = [v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2]];
+        all.map(|x| self.s.m.cast(b, Cast::Bitcast, x, i32t))
     }
 
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
