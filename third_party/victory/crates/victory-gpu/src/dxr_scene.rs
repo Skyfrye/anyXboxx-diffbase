@@ -1,0 +1,382 @@
+//! Live host DXR Tier 1.1 BLAS/TLAS scene manager (`title_va -> host AS`).
+//!
+//! Bridges `XboxBvhBuilder.dll` interception (`rtcores.rs`) and geometry
+//! decoding (`dxr_geom.rs`) to real hardware `ID3D12Device5` BLAS/TLAS buffers
+//! (`dxr.rs`), tracking:
+//! - `title_blas_va -> CachedBlas` (including `CopyRaytracingAccelerationStructure`
+//!   compaction/clone destination aliases)
+//! - `title_tlas_va -> HostTlas` (with translated 3x4 transforms, 24-bit
+//!   `InstanceID`, 8-bit `InstanceMask`, and 8-bit `InstanceFlags`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use crate::dxr::{self, AccelerationStructure, DxrContext, TriangleGeometry};
+use crate::dxr_geom::{self, DecodedMesh};
+use crate::rtcores;
+
+/// A cached host hardware BLAS shared across alias/compacted title addresses.
+pub struct CachedBlas {
+    pub as_buf: AccelerationStructure,
+    pub triangles: u64,
+    pub opaque: bool,
+}
+
+/// A built host hardware TLAS and its instance count.
+pub struct HostTlas {
+    pub as_buf: AccelerationStructure,
+    pub instances: u32,
+}
+
+/// Buffers that must remain alive until the command list building a BLAS/TLAS
+/// finishes on the GPU.
+pub struct BuildKeepAlive {
+    pub buffers: Vec<ID3D12Resource>,
+}
+
+/// Manages host hardware BLASes and TLASes keyed by title GPU virtual addresses.
+pub struct DxrScene {
+    pub dxr: DxrContext,
+    blases: HashMap<u64, Arc<CachedBlas>>,
+    tlases: HashMap<u64, HostTlas>,
+}
+
+impl DxrScene {
+    /// Creates a scene manager if `device` supports DXR Tier 1.1.
+    pub fn new(device: &ID3D12Device) -> Option<Self> {
+        Some(Self {
+            dxr: DxrContext::new(device)?,
+            blases: HashMap::new(),
+            tlases: HashMap::new(),
+        })
+    }
+
+    pub fn blas_count(&self) -> usize {
+        self.blases.len()
+    }
+
+    pub fn tlas_count(&self) -> usize {
+        self.tlases.len()
+    }
+
+    /// Resolves a title BLAS address to its host hardware BLAS GPU VA.
+    pub fn blas_gpu_va(&self, title_blas_va: u64) -> Option<u64> {
+        self.blases.get(&title_blas_va).map(|b| b.as_buf.gpu_va)
+    }
+
+    /// Resolves a title TLAS address to its host hardware TLAS GPU VA.
+    pub fn tlas_gpu_va(&self, title_tlas_va: u64) -> Option<u64> {
+        self.tlases.get(&title_tlas_va).map(|t| t.as_buf.gpu_va)
+    }
+
+    /// Records a BLAS copy/compact alias (`CopyRaytracingAccelerationStructure`)
+    /// so TLAS instances referencing `dest_va` resolve to the host BLAS built at `src_va`.
+    pub fn copy_blas(&mut self, dest_va: u64, src_va: u64) -> bool {
+        if let Some(blas) = self.blases.get(&src_va).cloned() {
+            self.blases.insert(dest_va, blas);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Uploads `mesh` and records a hardware BLAS build onto `list`, caching
+    /// the resulting BLAS under `title_blas_va`.
+    pub fn build_blas_from_mesh(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        title_blas_va: u64,
+        mesh: &DecodedMesh,
+    ) -> windows::core::Result<BuildKeepAlive> {
+        // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
+        let vbytes = unsafe {
+            std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), mesh.vertices.len() * size_of::<[f32; 3]>())
+        };
+        let ibytes = unsafe {
+            std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), mesh.indices.len() * size_of::<u32>())
+        };
+        let vbuf = self.dxr.create_upload_buffer(vbytes)?;
+        let ibuf = self.dxr.create_upload_buffer(ibytes)?;
+        let (vva, iva) = unsafe { (vbuf.GetGPUVirtualAddress(), ibuf.GetGPUVirtualAddress()) };
+
+        let geom = TriangleGeometry {
+            vertex_gpu_va: vva,
+            vertex_count: mesh.vertices.len() as u32,
+            vertex_stride: 12,
+            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+            index_gpu_va: iva,
+            index_count: mesh.indices.len() as u32,
+            index_format: DXGI_FORMAT_R32_UINT,
+            transform_gpu_va: 0,
+            flags: if mesh.opaque {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            } else {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+            },
+        };
+        let (as_buf, scratch) = self.dxr.build_blas(
+            list,
+            &[geom],
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        )?;
+        self.blases.insert(
+            title_blas_va,
+            Arc::new(CachedBlas {
+                as_buf,
+                triangles: (mesh.indices.len() / 3) as u64,
+                opaque: mesh.opaque,
+            }),
+        );
+        Ok(BuildKeepAlive { buffers: vec![vbuf, ibuf, scratch] })
+    }
+
+    /// Extracts exact unquantized triangles from an unpacked console BLAS
+    /// (64-byte header + 64-byte triangle leaf nodes) and builds a host hardware BLAS.
+    pub fn build_blas_from_console_bvh(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        title_blas_va: u64,
+        bvh_bytes: &[u8],
+    ) -> windows::core::Result<Option<BuildKeepAlive>> {
+        let Some(mesh) = dxr_geom::extract_console_bvh_triangles(bvh_bytes) else {
+            return Ok(None);
+        };
+        self.build_blas_from_mesh(list, title_blas_va, &mesh).map(Some)
+    }
+
+    /// Translates `rtcores::Instance` descriptors (resolving each title BLAS VA
+    /// via `self.blases`) and records a hardware TLAS build onto `list`, caching
+    /// it under `title_tlas_va`.
+    pub fn build_tlas(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        title_tlas_va: u64,
+        instances: &[rtcores::Instance],
+    ) -> windows::core::Result<(u32, BuildKeepAlive)> {
+        let mut host_instances = Vec::with_capacity(instances.len());
+        for inst in instances {
+            let Some(blas_va) = self.blas_gpu_va(inst.structure) else {
+                continue;
+            };
+            host_instances.push(dxr::Instance {
+                transform: [
+                    [inst.transform[0], inst.transform[1], inst.transform[2], inst.transform[3]],
+                    [inst.transform[4], inst.transform[5], inst.transform[6], inst.transform[7]],
+                    [inst.transform[8], inst.transform[9], inst.transform[10], inst.transform[11]],
+                ],
+                instance_id: inst.id_mask & 0x00ff_ffff,
+                instance_mask: (inst.id_mask >> 24) as u8,
+                hit_group_offset: inst.hit_flags & 0x00ff_ffff,
+                flags: (inst.hit_flags >> 24) as u8,
+                blas_gpu_va: blas_va,
+            });
+        }
+        let resolved = host_instances.len() as u32;
+        let (as_buf, scratch, inst_buf) = self.dxr.build_tlas(
+            list,
+            &host_instances,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        )?;
+        self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved });
+        Ok((resolved, BuildKeepAlive { buffers: vec![scratch, inst_buf] }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// End-to-end Phase 2 test on live RTX 5080 RT cores:
+    /// 1. Builds a synthetic unpacked console version-6 BLAS (64B header + 64B leaf node with 2 triangles).
+    /// 2. Extracts unquantized triangles via `DxrScene::build_blas_from_console_bvh`.
+    /// 3. Compacts/aliases the BLAS address via `DxrScene::copy_blas`.
+    /// 4. Builds a hardware TLAS from `rtcores::Instance` referencing the compacted title VA.
+    /// 5. Traces rays against the TLAS using our `victory-shader` `RayQuery` compute shader on RT cores.
+    #[test]
+    fn console_bvh_extract_copy_and_hardware_trace_on_rt_cores() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+
+        // Synthetic unpacked console BLAS: 2 triangles forming a 2x2 quad at z = 6.0.
+        let mut bvh = vec![0u8; 128];
+        bvh[0..4].copy_from_slice(&((0x8002u32 << 16) | 6).to_le_bytes());
+        bvh[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bvh[12..16].copy_from_slice(&1u32.to_le_bytes());
+        bvh[52..56].copy_from_slice(&64u32.to_le_bytes());
+        let verts: [[f32; 3]; 5] = [
+            [0.0, 0.0, 6.0],
+            [2.0, 0.0, 6.0],
+            [0.0, 2.0, 6.0],
+            [2.0, 2.0, 6.0],
+            [0.0, 0.0, 0.0],
+        ];
+        for (i, v) in verts.iter().enumerate() {
+            let o = 64 + i * 12;
+            bvh[o..o + 4].copy_from_slice(&v[0].to_bits().to_le_bytes());
+            bvh[o + 4..o + 8].copy_from_slice(&v[1].to_bits().to_le_bytes());
+            bvh[o + 8..o + 12].copy_from_slice(&v[2].to_bits().to_le_bytes());
+        }
+        let id_word = 0x09u32 | (0x09u32 << 8);
+        bvh[124..128].copy_from_slice(&id_word.to_le_bytes());
+
+        let raw_blas_va = 0x3_0000_1000u64;
+        let compacted_blas_va = 0x3_0000_9000u64;
+        let tlas_va = 0x3_0001_0000u64;
+
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let _keep_blas = scene
+            .build_blas_from_console_bvh(&list.list, raw_blas_va, &bvh)
+            .expect("console BLAS build")
+            .expect("console BLAS parsed");
+        assert!(scene.copy_blas(compacted_blas_va, raw_blas_va), "compacted alias");
+
+        let instances = [rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: 0x0000_0777 | (0xFF << 24),
+            hit_flags: 0,
+            structure: compacted_blas_va,
+        }];
+        let (resolved, _keep_tlas) = scene.build_tlas(&list.list, tlas_va, &instances).expect("TLAS build");
+        assert_eq!(resolved, 1);
+        let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
+
+        // Trace 2 rays: one hitting triangle 0 (0.5, 0.5), one hitting triangle 1 (1.5, 1.5).
+        let ray_rec = |o: [f32; 3]| -> [u32; 12] {
+            [
+                o[0].to_bits(),
+                o[1].to_bits(),
+                o[2].to_bits(),
+                0.001f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                100.0f32.to_bits(),
+                0,
+                0xFF,
+                0,
+                0,
+            ]
+        };
+        let mut rays = [[0u32; 12]; 32];
+        rays[0] = ray_rec([0.5, 0.5, 0.0]);
+        rays[1] = ray_rec([1.5, 1.5, 0.0]);
+        let rbytes = unsafe { std::slice::from_raw_parts(rays.as_ptr().cast::<u8>(), size_of_val(&rays)) };
+        let rbuf = scene.dxr.create_upload_buffer(rbytes).expect("ray upload");
+        let hit_bytes = 32 * 32u64;
+        let hbuf = scene.dxr.create_as_buffer(hit_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("hit uav");
+        let readback = host.read_back_buffer(hit_bytes).expect("readback");
+
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 4,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        let heap: ID3D12DescriptorHeap = unsafe { scene.dxr.device5.CreateDescriptorHeap(&heap_desc) }.expect("heap");
+        let inc = unsafe { scene.dxr.device5.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let base_cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_cpu.ptr + (i * inc) as usize };
+        scene.dxr.write_tlas_srv(host_tlas_va, slot(0));
+
+        let rays_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (size_of_val(&rays) / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let hits_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: (hit_bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe {
+            scene.dxr.device5.CreateShaderResourceView(&rbuf, Some(&rays_srv), slot(1));
+            scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), slot(2));
+        }
+
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None) }.expect("serialize rs");
+        let blob = blob.expect("rs blob");
+        let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
+        let cs_bytes = victory_shader::emit::rayquery::probe_trace_cs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { scene.dxr.device5.CreateComputePipelineState(&pso_desc) }.expect("pso");
+
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&hbuf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap)]);
+            list.list.SetComputeRootSignature(&rs);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &hbuf, 0, hit_bytes);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        let mut ptr = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut ptr)) }.expect("map");
+        let out = unsafe { std::slice::from_raw_parts(ptr.cast::<[u32; 8]>(), 2) }.to_vec();
+        unsafe { readback.Unmap(0, None) };
+
+        assert_eq!(out[0][0], 1, "ray 0 must hit console triangle 0");
+        assert!((f32::from_bits(out[0][1]) - 6.0).abs() < 1e-4, "ray 0 t=6.0");
+        assert_eq!(out[0][2], 0x777, "ray 0 instance_id");
+        assert_eq!(out[0][3], 0, "ray 0 prim 0");
+
+        assert_eq!(out[1][0], 1, "ray 1 must hit console triangle 1");
+        assert!((f32::from_bits(out[1][1]) - 6.0).abs() < 1e-4, "ray 1 t=6.0");
+        assert_eq!(out[1][2], 0x777, "ray 1 instance_id");
+        assert_eq!(out[1][3], 1, "ray 1 prim 1");
+    }
+}

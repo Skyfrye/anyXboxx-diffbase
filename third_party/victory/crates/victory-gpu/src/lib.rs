@@ -52,6 +52,10 @@ pub mod dxgi;
 #[cfg(windows)]
 pub mod dxr;
 #[cfg(windows)]
+pub mod dxr_geom;
+#[cfg(windows)]
+pub mod dxr_scene;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;
