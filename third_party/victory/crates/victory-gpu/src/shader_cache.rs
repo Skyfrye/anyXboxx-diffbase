@@ -118,6 +118,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"rt cores trace shadows;");
 
         }
+        if victory_shader::emit::bvh_miss() {
+            bytes.extend_from_slice(b"bvh miss;");
+        }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same

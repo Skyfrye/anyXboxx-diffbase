@@ -60,6 +60,23 @@ pub fn set_host_ray_query(on: bool) {
 /// with `VICTORY_RT_CORES=1` (which builds and binds the TLAS) on a host that
 /// takes ray queries. Otherwise the slot would be read unbound. (Tests take
 /// the trace switch alone.)
+/// `VICTORY_BVH_MISS=1`: the emulated node test misses every node without
+/// reading it. While the title's structure builder is off its structures are
+/// never built, and a walk of what lies in their memory brings back false hits
+/// that the screen-probe and reflection programs turn into light: purple
+/// plants, white specks indoors. Never while the title's own builder runs
+/// (`VICTORY_BVH_BUILDER=1`), whose structures are real. Programs lowered to
+/// hardware ray queries ([`hardware_rt_trace`]) are not affected. Ported from
+/// trustno1-coder/VIctory-NVIDIA 0721b910b (from rorodev6's
+/// victory-nvidia-megafork).
+pub fn bvh_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+    })
+}
+
 pub fn ray_query_switches() -> bool {
     #[cfg(test)]
     if FORCE_SWITCHES.get() {
@@ -299,11 +316,14 @@ impl<'a> Lower<'a> {
             .m
             .terminate(leaf_block, Term::CondBr(is_triangle, triangle_block, join));
         self.cur = box_block;
-        let boxes = self.bvh_boxes(at, kind, &ray, sort);
+        // With `VICTORY_BVH_MISS=1` every node is missed without being read:
+        // a box returns no child and a triangle the triangle miss, so a walk
+        // ends at its first node.
+        let boxes = if bvh_miss() { [self.s.m.i32(bvh::NONE); 4] } else { self.bvh_boxes(at, kind, &ray, sort) };
         let box_end = self.cur;
         self.s.m.terminate(box_end, Term::Br(join));
         self.cur = triangle_block;
-        let triangle = self.bvh_triangle(at, kind, &ray);
+        let triangle = if bvh_miss() { bvh::MISS.map(|f| self.s.m.i32(f.to_bits())) } else { self.bvh_triangle(at, kind, &ray) };
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;

@@ -593,6 +593,45 @@ impl State {
         }
     }
 
+    /// Makes again the pre-built structure at `title_blas_va` from the title's
+    /// `geometries`, if they still decode to meshes of `fingerprint`; else it
+    /// is not made again.
+    #[cfg(windows)]
+    unsafe fn remake_static(&mut self, title_blas_va: u64, geometries: &[Geometry], fingerprint: u64) {
+        // (A stand-in's geometry does not decode: a stand-in again, as at the
+        // first build, `dxr_scene::geometry_order`.)
+        let stand_ins = crate::dxr_scene::geometry_order();
+        let meshes: Option<Vec<crate::dxr_geom::DecodedMesh>> = geometries
+            .iter()
+            // SAFETY: `decode_geometry_from_title` validates every read.
+            .map(|g| {
+                let made = if g.kind == 0 { unsafe { crate::dxr_geom::decode_geometry_from_title(g) } } else { None };
+                made.or_else(|| stand_ins.then(crate::dxr_geom::DecodedMesh::inactive))
+            })
+            .collect();
+        let Some(h) = crate::host::made_host() else {
+            return;
+        };
+        let (Some(scene), Some(rec)) = (self.scene.as_mut(), self.recorder.as_mut()) else {
+            return;
+        };
+        let Some(meshes) = meshes.filter(|m| crate::dxr_scene::mesh_fingerprint(m) == fingerprint) else {
+            scene.forget_remake(title_blas_va);
+            return;
+        };
+        let Some(list) = rec.list(&h.device) else {
+            return;
+        };
+        if let Ok((keep, old)) = scene.build_blas_from_meshes(list, title_blas_va, &meshes, false) {
+            rec.keep(keep.buffers);
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+            scene.mark_static(title_blas_va);
+            scene.remade += 1;
+        }
+    }
+
     /// # Safety
     /// `build` is a description the title passed.
     unsafe fn build(&mut self, _list_ptr: usize, build: &Build) {
@@ -693,6 +732,24 @@ impl State {
                         add_time(5, t0);
                         extracted += 1;
                     }
+                }
+                // Pre-built structures let go over the cap that this top level
+                // names again: made again from the title's geometry, if it still
+                // holds the same mesh (up to 32 a top level).
+                let mut remade = 0usize;
+                for inst in &instances {
+                    if remade >= 32 || inst.structure == 0 {
+                        break;
+                    }
+                    let Some((geometries, fingerprint)) =
+                        self.scene.as_ref().and_then(|sc| sc.remake_of(inst.structure)).cloned()
+                    else {
+                        continue;
+                    };
+                    remade += 1;
+                    let t0 = Instant::now();
+                    unsafe { self.remake_static(inst.structure, &geometries, fingerprint) };
+                    add_time(5, t0);
                 }
                 if let (Some(h), Some(scene), Some(rec)) = (crate::host::made_host(), self.scene.as_mut(), self.recorder.as_mut()) {
                     if let Some(list) = rec.list(&h.device) {
@@ -924,8 +981,9 @@ impl State {
         #[cfg(windows)]
         if let Some(scene) = self.scene.as_ref() {
             let (all, statics, evicted) = scene.blas_bytes();
+            let (static_gone, static_remade) = scene.static_churn();
             tracing::info!(
-                "host BLASes: {} cached, {} MB ({} MB of pre-built ones kept for good), {evicted} let go so far",
+                "host BLASes: {} cached, {} MB ({} MB of pre-built ones), {evicted} let go so far ({static_gone} pre-built over the cap, {static_remade} of those made again)",
                 scene.blas_count(),
                 all >> 20,
                 statics >> 20
@@ -1116,6 +1174,12 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             let stand_ins = s.scene.is_some() && s.recorder.is_some() && crate::dxr_scene::geometry_order();
             #[cfg(windows)]
             let mut inactive = 0u64;
+            // The geometry of each mesh, in step with `decoded_meshes` (a
+            // stand-in's: one that does not decode, so a remake stands in too).
+            #[cfg(windows)]
+            let mut decoded_from: Vec<Geometry> = Vec::new();
+            #[cfg(windows)]
+            let unmade = Geometry { kind: 1, ..Default::default() };
             for g in 0..u64::from(build.inputs.count.min(1 << 12)) {
                 let at = if build.inputs.layout == 0 {
                     Some(build.inputs.descs + size_of::<Geometry>() as u64 * g)
@@ -1129,6 +1193,7 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                     #[cfg(windows)]
                     if stand_ins {
                         decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                        decoded_from.push(unmade);
                         inactive += 1;
                     }
                     continue;
@@ -1143,6 +1208,7 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                 #[cfg(windows)]
                 if stand_ins && t == 0 {
                     decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                    decoded_from.push(unmade);
                     inactive += 1;
                 }
                 #[cfg(windows)]
@@ -1152,10 +1218,12 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                         Ok(mesh) => {
                             decoded_meshes.push(mesh);
                             decoded_real += 1;
+                            decoded_from.push(geometry);
                         }
                         Err(why) => {
                             if stand_ins {
                                 decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                                decoded_from.push(unmade);
                                 inactive += 1;
                             }
                             static REHYD_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1208,6 +1276,8 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                                     }
                                     st.counts.dxr_blas_rehydrated += 1;
                                     scene.mark_static(build.dest);
+                                    let fingerprint = crate::dxr_scene::mesh_fingerprint(&decoded_meshes);
+                                    scene.remember_static(build.dest, std::mem::take(&mut decoded_from), fingerprint);
                                     built_static = true;
                                 }
                                 Err(_) => {
