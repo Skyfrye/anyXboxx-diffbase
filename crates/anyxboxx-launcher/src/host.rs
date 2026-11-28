@@ -1,5 +1,6 @@
 //! What the launcher runs on: Windows, or Proton/Wine (detected through Wine's `wine_get_version`
-//! export of ntdll), and the GPU vendor of the main adapter, read from DXGI's PCI vendor id.
+//! export of ntdll), the GPU vendor of the main adapter, read from DXGI's PCI vendor id, and whether
+//! the card has DXR 1.1 for the RT cores.
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Dxgi::{
@@ -123,6 +124,38 @@ pub fn main_adapter(adapters: &[Adapter]) -> Option<&Adapter> {
         .max_by_key(|a| a.dedicated_video_memory)
 }
 
+/// Whether the card VIctory draws on has DXR Tier 1.1 (ray queries in any shader), what the RT
+/// cores need: VIctory's own test (`D3D12_OPTIONS5.RaytracingTier`, `victory-gpu` `host.rs`) on a
+/// device of the default adapter at feature level 12.0, as VIctory makes it. `None` when no such
+/// device could be made to ask. Asked once (a device costs a moment), then remembered.
+pub fn dxr_1_1() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(ask_dxr_1_1)
+}
+
+fn ask_dxr_1_1() -> Option<bool> {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_RAYTRACING_TIER_1_1,
+        D3D12CreateDevice, ID3D12Device,
+    };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: the default adapter, a valid out pointer; the device is released by windows-rs.
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
+    let device = device?;
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a valid device and a structure of the size given, as the feature asks.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            u32::try_from(size_of_val(&options)).ok()?,
+        )
+    }
+    .ok()?;
+    Some(options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
 /// The vendor of the main GPU, or `Unknown` when there is none.
 pub fn vendor_of(adapters: &[Adapter]) -> GpuVendor {
     main_adapter(adapters).map_or(GpuVendor::Unknown, |a| GpuVendor::from_pci_id(a.vendor_id))
@@ -174,6 +207,12 @@ mod tests {
     fn only_software_adapters_means_unknown_vendor() {
         assert_eq!(vendor_of(&[adapter(0x1414, 0, true)]), GpuVendor::Unknown);
         assert_eq!(vendor_of(&[]), GpuVendor::Unknown);
+    }
+
+    /// Asked twice, the same answer (remembered).
+    #[test]
+    fn dxr_is_asked_once() {
+        assert_eq!(dxr_1_1(), dxr_1_1());
     }
 
     #[test]

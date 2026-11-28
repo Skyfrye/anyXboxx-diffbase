@@ -24,6 +24,12 @@
 # helpers above normal on their own core. Measured 2026-11-27 on an RTX 5080, Ryzen 7 9800X3D,
 # 31 GB, first cutscene at 2560x1440 native: 9.9 fps over the scene with TUNED alone, 22.8 with this
 # set (26.7 median second). The output size and the native render scale are the Play page's.
+# This is the set without ray tracing. The launcher's default lighting adds ray tracing on the RT
+# cores (anyxboxx::run::RT_CORES: VICTORY_RT_CORES=1, VICTORY_RT_CORES_TRACE=1,
+# VICTORY_BVH_BUILDER=0, VICTORY_AMBIENT=0, VICTORY_MERGE_SETTLE=4) where the card has DXR 1.1 and
+# 12 GB or more, from its Features card, not from this table. The card reservations, the texture room
+# and the worker counts below are this machine's (16 GB, 16 threads): the launcher scales them from
+# the card's memory and the thread count (crates/anyxboxx-launcher/src/hardware.rs).
 # ---------------------------------------------------------------------------------------------
 [[profile]]
 id = "windows-nvidia"
@@ -31,7 +37,7 @@ name = "Windows + NVIDIA (diffbase set)"
 os = "windows"
 gpu = "nvidia"
 status = "measured"
-note = "Measured on an RTX 5080 (2560x1440 native, 2026-11-28): first cutscene 23-27 fps, open-world walk 20-23 fps with 0-2 frames of 150 ms or more; no banding, no boxed sun-shadow edges. DLSS (DLAA) with your own nvngx_dlss.dll in the features."
+note = "Measured on an RTX 5080 (2560x1440 native, DLSS DLAA, 2026-11-28): with ray tracing on the RT cores (the default lighting on DXR 1.1 cards of 12 GB or more), open-world walk 19.3 fps median, 15.4 fps with the blinking fix (VICTORY_MERGE_SETTLE=4); without ray tracing, first cutscene 23-27 fps, open-world walk 20-23 fps. DLSS uses your own nvngx_dlss.dll (Features)."
 
 [profile.env]
 VICTORY_TEXTURE_NO_WAIT = "1"

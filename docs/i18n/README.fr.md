@@ -9,7 +9,7 @@ Ce dépôt ne contient aucun fichier du jeu, aucun code du jeu, aucune clé et a
 ![La page d'accueil du lanceur](../images/launcher-home.png)
 
 > [!NOTE]
-> **Où nous en sommes (2026-11-27).** La première cinématique tourne à environ 23 fps en 2560x1440 natif sur une RTX 5080, contre environ 10 fps sur la base combinée. Avec le ray tracing, elle tourne à environ 14 fps, contre environ 6. Le monde ouvert n'est pas encore mesuré.
+> **Où nous en sommes (2026-11-27).** La première cinématique tourne à environ 23 fps en 2560x1440 natif sur une RTX 5080, contre environ 10 fps sur la base combinée. Avec le ray tracing, elle tourne à environ 14 fps, contre environ 6. Le monde ouvert n'est pas encore mesuré. **Mise à jour du 2026-11-28** : le ray tracing sur les cœurs RT est maintenant l'éclairage par défaut du lanceur sur les cartes DXR 1.1. En marchant dans le monde ouvert, il tournait à 19,3 fps (médiane) en 2560x1440 natif avec DLAA sur la RTX 5080, et à 15,4 fps avec le correctif du clignotement des plantes et des blocs (`VICTORY_MERGE_SETTLE=4`, dans le jeu RT : images qui clignotent 11 % -> 3 %).
 
 ## Gains mesurés
 
@@ -72,14 +72,25 @@ Le lanceur vérifie votre machine et votre dossier de jeu, compile ou trouve `vi
 | Statistiques à l'écran | `VICTORY_PANEL=1` | activé | Fréquence d'images, temps d'image, mémoire et textures sur l'image. F3 les montre ou les cache en jeu. |
 | Taille de sortie | `VICTORY_OUTPUT` | votre écran | La taille à laquelle le jeu dessine, prise dans la liste du titre. |
 | Rendu natif | `VICTORY_RENDER_SCALE=1.0` | activé | Rend à la taille de sortie au lieu des deux tiers. |
-| Lumière en ray tracing | `VICTORY_BVH_BUILDER=1` | désactivé | La lumière indirecte en ray tracing du titre : intérieurs bien éclairés, à environ 14 fps. |
-| Yeux naturels | `VICTORY_AMBIENT_SPECULAR=1.5` | désactivé | Borne les reflets, pour des yeux naturels sans ray tracing. |
-| Correctif des confettis sur la peau | `VICTORY_FIRST_UPLOAD_FRONT=1` | désactivé | Correctif expérimental des points colorés qui apparaissent parfois sur la peau. |
+| Éclairage | `VICTORY_RT_CORES=1`, `VICTORY_RT_CORES_TRACE=1`, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, `VICTORY_MERGE_SETTLE=4` | cœurs RT (DXR 1.1 et 12 Go ou plus) | Le ray tracing sur le matériel RT de la carte, avec le correctif du clignotement : en marchant dans le monde ouvert en 2560x1440 natif avec DLAA sur une RTX 5080, 19,3 fps (médiane) avant ce correctif et 15,4 fps avec. Les autres choix sont le constructeur du titre (`VICTORY_BVH_BUILDER=1`, environ 14 fps) et aucun. Les autres cartes tournent sans ray tracing, sauf si vous le choisissez (impossible sans DXR 1.1). |
+| Yeux naturels | `VICTORY_AMBIENT_SPECULAR=1.5` | activé | Borne les reflets, pour des yeux naturels. Pas avec le constructeur du titre. |
+| Correctif des confettis sur la peau | `VICTORY_FIRST_UPLOAD_FRONT=1` | activé | Correctif des points colorés qui apparaissent parfois sur la peau. |
 | NVIDIA DLSS | `VICTORY_DLSS=1`, `VICTORY_DLSS_DLL`, `VICTORY_DLSS_MODE` | désactivé | DLSS met à l'échelle à la place du FidelityFX du titre. Demande votre propre `nvngx_dlss.dll`. Expérimental : pas encore mesuré en jeu. |
 
 ![La page Play du lanceur](../images/launcher-play.png)
 
-La page Play propose aussi des préréglages pour cartes de 12 et 8 Go (non mesurés), le mode de fenêtre, la disposition du clavier, NVIDIA Smooth Motion, et un panneau Advanced où toute valeur `VICTORY_*` peut être remplacée.
+La page Play propose aussi des préréglages pour cartes de 12 et 8 Go (non mesurés), le mode de fenêtre, la disposition du clavier, NVIDIA Smooth Motion (cartes NVIDIA seulement), et un panneau Advanced où toute valeur `VICTORY_*` peut être remplacée.
+
+`anyxboxx-launcher.exe --print-env <fichier>` écrit l'environnement que Play donnerait au jeu avec vos réglages enregistrés, sans rien lancer. `--play` lance le jeu dès que la vérification du dossier du jeu passe.
+
+**Adapté à votre PC** : les réglages NVIDIA ont été réglés sur une carte de 16 Go et un processeur de 16 threads logiques. Sur d'autres machines, le lanceur en adapte une partie à ce qu'il détecte, et garde les valeurs d'origine à 16 Go et 16 threads et au-delà :
+
+- réservations sur la carte : `VICTORY_CARD_BUFFERS_MB` et `VICTORY_CARD_WINDOWS_MB`, 1536 et 1024 à 16 Go, en ligne droite jusqu'à 512 et 384 à 8 Go (12 Go : 1024 et 704) ;
+- `VICTORY_TEXTURE_ROOM_PERCENT` : 96 à 16 Go, 90 entre 12 et 16 Go, 85 à 12 Go ou moins ;
+- tâches de fond : `VICTORY_THIN_THREADS`, `VICTORY_UNDER_THREADS`, `VICTORY_LAND_THREADS`, 12, 8 et 6 à 16 threads (12 threads : 8, 6 et 4), jamais plus que les threads moins 2 ;
+- l'éclairage : le ray tracing sur les cœurs RT n'est le choix par défaut qu'avec DXR 1.1 et 12 Go ou plus ; sinon il est désactivé, sauf si vous le choisissez.
+
+Un préréglage de carte (8 Go, 12 Go) et le panneau Advanced passent toujours avant ces valeurs. Le journal du lanceur montre le matériel lu et les valeurs choisies (`== hardware: ...; scaled: ... ==`), tout comme `--print-env`.
 
 **Journaux** : chaque partie écrit `logs\game-<heure>.log` à côté du lanceur. Le journal commence par la commande et chaque réglage de VIctory utilisé. Si ce dossier ne peut pas être écrit, le journal va dans `%LOCALAPPDATA%\AnyXboxX-diffbase\logs`. Les réglages du lanceur sont gardés dans `%LOCALAPPDATA%\AnyXboxX-diffbase\launcher\settings.toml`. Le guide complet est dans [docs/fr/lanceur.md](../fr/lanceur.md).
 
@@ -121,6 +132,9 @@ Chaque source et son auteur sont crédités dans [THIRD_PARTY.md](../../THIRD_PA
 
 - La peau montre parfois des « confettis » colorés. Un correctif existe derrière `VICTORY_FIRST_UPLOAD_FRONT=1` (le « Skin confetti fix » du lanceur).
 - Certains intérieurs montrent des bandes en blocs.
+- Des plantes et des blocs du monde ouvert clignotent parfois (dans environ 3 % des images avec le RT, contre 11 %).
+- Certaines textures sont noires.
+- Les reflets et la GI ne passent pas encore par les cœurs RT : seuls les tracés d'ombre du soleil les utilisent.
 - Le jeu se limite lui-même à 30 fps.
 - Le jeu utilise environ 30 Go de RAM.
 - Le premier lancement est lent pendant la traduction des shaders.

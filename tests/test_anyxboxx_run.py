@@ -83,6 +83,13 @@ def test_the_diffbase_table_is_the_tuned_set_without_card_awake_then_its_additio
         "VICTORY_JOIN_PARTS": "1", "VICTORY_SLOT_WAIT": "1", "VICTORY_RT_SHADOW_TRACE": "0", "VICTORY_MOVIE_PLANES": "1", "VICTORY_TEXTURE_ROOM_PERCENT": "96", "VICTORY_WIDE_COPY": "1", "VICTORY_THIN_THREADS": "12", "VICTORY_UNDER_THREADS": "8", "VICTORY_LAND_THREADS": "6", "VICTORY_RAM_LINE": "0"}
 
 
+def test_the_rt_cores_set_is_the_test_builds_ray_tracing():
+    # The launcher's default lighting on DXR 1.1 cards, applied over DIFFBASE (2026-11-28 test build).
+    assert dict(rust_table("RT_CORES")) == {"VICTORY_RT_CORES": "1", "VICTORY_RT_CORES_TRACE": "1",
+                                            "VICTORY_BVH_BUILDER": "0", "VICTORY_AMBIENT": "0",
+                                            "VICTORY_MERGE_SETTLE": "4"}
+
+
 def test_the_quality_set_names_only_switches_of_this_base():
     assert [k for k, _ in rust_table("QUALITY")] == ["VICTORY_CARD_WINDOWS_MB", "VICTORY_CARD_BUFFERS_MB",
                                                       "VICTORY_TEXTURE_STAGE_MB"]

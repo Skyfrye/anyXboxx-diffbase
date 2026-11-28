@@ -1,6 +1,6 @@
 //! The launch side of the window state: the outcome card of the last job, cancelling a job, the
 //! log as text for "Copy log", the events of the running job, and the command line (`--page`,
-//! `--victory-exe`, `--preview-launch`).
+//! `--victory-exe`, `--play`, `--print-env`, `--preview-launch`).
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -26,12 +26,16 @@ impl Banner {
     }
 }
 
-/// What the command line asks for: the first page, a prebuilt `victory.exe`, and the launch screen
-/// preview.
+/// What the command line asks for: the first page, a prebuilt `victory.exe`, Play at once, the
+/// environment of Play written to a file instead of a window, and the launch screen preview.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Args {
     pub page: Option<Tab>,
     pub victory_exe: Option<PathBuf>,
+    /// `--play`: Play as soon as the game folder check passes (a shortcut that starts the game).
+    pub play: bool,
+    /// `--print-env <file>`: no window; the environment Play would use goes to the file.
+    pub print_env: Option<PathBuf>,
     pub preview_launch: bool,
 }
 
@@ -52,9 +56,9 @@ fn non_empty_path(raw: &str) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
-/// Reads `--page <name>`, `--victory-exe <path>` (or `--victory-exe=<path>`), and
-/// `--preview-launch`; anything else is ignored. The preview is only honoured by debug builds
-/// (see `App::apply_args`).
+/// Reads `--page <name>`, `--victory-exe <path>` (or `--victory-exe=<path>`), `--play`,
+/// `--print-env <file>` and `--preview-launch`; anything else is ignored. The preview is only
+/// honoured by debug builds (see `App::apply_args`).
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
     let mut out = Args::default();
     let mut args = args.into_iter();
@@ -68,6 +72,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Args {
             "--victory-exe" => {
                 out.victory_exe = args.next().as_deref().and_then(non_empty_path);
             }
+            "--play" => out.play = true,
+            "--print-env" => out.print_env = args.next().as_deref().and_then(non_empty_path),
             "--preview-launch" => out.preview_launch = true,
             _ => {}
         }
@@ -90,6 +96,12 @@ impl App {
         }
         if let Some(exe) = args.victory_exe {
             self.victory_exe = Some(exe);
+        }
+        // The folder check of a saved folder is running now (`App::new`); Play follows it.
+        if args.play && matches!(self.verify, crate::app::Verify::Running) {
+            self.launch_when_ready = true;
+            self.tab = Tab::Play;
+            self.shown_tab = Tab::Play;
         }
         self.preview_launch = cfg!(debug_assertions) && args.preview_launch;
     }
@@ -200,6 +212,15 @@ mod tests {
         assert_eq!(args(&["--page", "nowhere"]).page, None);
         assert_eq!(args(&["--page"]).page, None);
         assert_eq!(args(&[]), Args::default());
+    }
+
+    #[test]
+    fn play_and_print_env_are_read() {
+        let a = args(&["--play", "--print-env", "C:\\out\\env.txt"]);
+        assert!(a.play);
+        assert_eq!(a.print_env, Some(PathBuf::from("C:\\out\\env.txt")));
+        assert_eq!(args(&["--print-env"]).print_env, None);
+        assert!(!args(&[]).play);
     }
 
     #[test]

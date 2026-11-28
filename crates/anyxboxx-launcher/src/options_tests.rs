@@ -1,9 +1,12 @@
 //! Tests of `options`.
 
 use super::*;
+use crate::hardware::Hardware;
 use std::path::Path;
 
 const SCREEN: Option<(u32, u32)> = Some((2560, 1440));
+/// The machine the set was tuned on: DXR 1.1 and 16 GB (the RT cores run by default).
+const HW: Hardware = Hardware::TUNED;
 
 fn get<'a>(pairs: &'a [Pair], name: &str) -> Option<&'a str> {
     pairs
@@ -33,14 +36,19 @@ fn plain() -> LaunchOptions {
 }
 
 #[test]
-fn the_defaults_draw_native_at_the_screen_size_with_the_overlay() {
-    let pairs = LaunchOptions::default().env_pairs(SCREEN);
+fn the_defaults_draw_native_at_the_screen_size_with_the_overlay_and_rt_cores() {
+    let pairs = LaunchOptions::default().env_pairs(SCREEN, &HW);
     assert_eq!(
         pairs,
         vec![
             (output::OUTPUT.to_string(), "2560x1440".to_string()),
             (output::RENDER_SCALE.to_string(), "1.0".to_string()),
             (crate::features::PANEL.to_string(), "1".to_string()),
+            (crate::features::RT_CORES.to_string(), "1".to_string()),
+            (crate::features::RT_CORES_TRACE.to_string(), "1".to_string()),
+            (crate::features::BVH_BUILDER.to_string(), "0".to_string()),
+            (crate::features::AMBIENT.to_string(), "0".to_string()),
+            (crate::features::MERGE_SETTLE.to_string(), "4".to_string()),
             (crate::features::AMBIENT_SPECULAR.to_string(), "1.5".to_string()),
             (crate::features::FIRST_UPLOAD_FRONT.to_string(), "1".to_string()),
         ]
@@ -49,17 +57,17 @@ fn the_defaults_draw_native_at_the_screen_size_with_the_overlay() {
 
 #[test]
 fn no_known_screen_and_no_size_means_no_render_scale() {
-    assert!(own(plain().env_pairs(None)).is_empty());
+    assert!(own(plain().env_pairs(None, &HW)).is_empty());
     let title = LaunchOptions {
         output: Output::TitleDefault,
         ..plain()
     };
-    assert!(own(title.env_pairs(SCREEN)).is_empty());
+    assert!(own(title.env_pairs(SCREEN, &HW)).is_empty());
     let upscaled = LaunchOptions {
         native_render: false,
         ..plain()
     };
-    let pairs = upscaled.env_pairs(Some((1920, 1200)));
+    let pairs = upscaled.env_pairs(Some((1920, 1200)), &HW);
     assert_eq!(get(&pairs, output::OUTPUT), Some("1920x1080"));
     assert_eq!(get(&pairs, output::RENDER_SCALE), None);
 }
@@ -74,7 +82,7 @@ fn every_choice_maps_to_its_variable() {
         log: LogLevel::Debug,
         ..plain()
     };
-    let pairs = options.env_pairs(SCREEN);
+    let pairs = options.env_pairs(SCREEN, &HW);
     assert_eq!(get(&pairs, output::OUTPUT), Some("1920x1080"));
     assert_eq!(get(&pairs, WINDOW_MODE), Some("borderless"));
     assert_eq!(get(&pairs, KEYBOARD), Some("azerty"));
@@ -91,7 +99,7 @@ fn auto_a_is_the_cli_s_key_script() {
         ..plain()
     };
     assert_eq!(
-        own(options.env_pairs(SCREEN)),
+        own(options.env_pairs(SCREEN, &HW)),
         vec![(KEYS.to_string(), anyxboxx::run::auto_a_keys())]
     );
     assert!(!LaunchOptions::default().auto_a);
@@ -101,12 +109,12 @@ fn auto_a_is_the_cli_s_key_script() {
 fn the_features_come_last() {
     let options = LaunchOptions {
         features: Features {
-            ray_tracing: true,
+            lighting: Some(crate::features::Lighting::Builder),
             ..Features::default()
         },
         ..LaunchOptions::default()
     };
-    let pairs = options.env_pairs(SCREEN);
+    let pairs = options.env_pairs(SCREEN, &HW);
     let feature = |k: &str| crate::features::FEATURE_NAMES.contains(&k);
     let first = pairs.iter().position(|(k, _)| feature(k)).expect("features");
     assert!(pairs[first..].iter().all(|(k, _)| feature(k)), "{pairs:?}");

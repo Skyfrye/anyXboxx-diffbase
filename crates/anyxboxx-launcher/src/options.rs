@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::env::Pair;
 use crate::features::Features;
+use crate::hardware::Hardware;
 use crate::output::{self, Output};
 
 pub const WINDOW_MODE: &str = "VICTORY_WINDOW_MODE";
@@ -232,7 +233,7 @@ pub struct LaunchOptions {
     /// NVIDIA Smooth Motion (driver frame generation) for victory.exe: written into the driver's
     /// profile before each launch (`smooth_motion`), not into VIctory's environment.
     pub smooth_motion: bool,
-    /// The optional features (overlay, DLSS, ray tracing, natural eyes, confetti fix).
+    /// The optional features (overlay, DLSS, lighting, natural eyes, confetti fix).
     pub features: Features,
 }
 
@@ -261,9 +262,9 @@ impl LaunchOptions {
 
     /// The variables the options set: the preset's, the output size (and the native render scale,
     /// only with an output size: without one the title's 3840x2160 would be rendered whole), then
-    /// one table row per option that left its default, then the features. The user's own overrides
-    /// go after these and win.
-    pub fn env_pairs(&self, screen: Option<(u32, u32)>) -> Vec<Pair> {
+    /// one table row per option that left its default, then the features (on `hw`, for the
+    /// lighting). The user's own overrides go after these and win.
+    pub fn env_pairs(&self, screen: Option<(u32, u32)>, hw: &Hardware) -> Vec<Pair> {
         let mut pairs = self.preset.overrides();
         if let Some(size) = self.size(screen) {
             pairs.push((output::OUTPUT.to_string(), output::format_size(size)));
@@ -298,7 +299,7 @@ impl LaunchOptions {
         if self.auto_a {
             pairs.push((KEYS.to_string(), anyxboxx::run::auto_a_keys()));
         }
-        pairs.extend(self.features.env_pairs());
+        pairs.extend(self.features.env_pairs(hw));
         pairs
     }
 }

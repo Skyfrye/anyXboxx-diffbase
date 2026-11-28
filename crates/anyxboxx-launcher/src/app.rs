@@ -66,6 +66,9 @@ pub struct App {
     pub adapter_name: Option<String>,
     /// The main screen's size in pixels, read at start (`screen`).
     pub screen: Option<(u32, u32)>,
+    /// The card's memory, the threads and DXR 1.1, read at start (`hardware`): the scaled
+    /// switches and the default lighting follow them.
+    pub hardware: crate::hardware::Hardware,
     /// The first start's search for a DLSS model, on a thread of its own (it takes some seconds):
     /// what it found, once it is done ([`App::poll_dlss`]).
     dlss_search: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
@@ -162,6 +165,7 @@ impl App {
             gpu,
             adapter_name,
             screen: crate::screen::primary_size(),
+            hardware: crate::hardware::Hardware::current(),
             dlss_search: None,
             setup: read_setup(adapters.as_deref()),
             adapters,
@@ -375,10 +379,11 @@ impl App {
                 return;
             }
         };
-        if !precompile_only {
+        if !precompile_only && self.gpu == GpuVendor::Nvidia {
             // NVIDIA Smooth Motion lives in the driver's profile, not in VIctory's environment:
             // written now, so the game starts with the switch as the Play page shows it. A failure
-            // is reported and the game starts all the same.
+            // is reported and the game starts all the same. (Other cards have no such driver: the
+            // Play page does not offer it there.)
             let on = self.settings.options.smooth_motion;
             match crate::smooth_motion::sync(on) {
                 Ok(Some(done)) => self.log_line(format!("== {done} ==")),
@@ -389,6 +394,14 @@ impl App {
                 Err(_) => {}
             }
         }
+        // What the hardware gave the switches, for testers' reports (the whole environment is at
+        // the top of the game's log).
+        self.log_line(format!(
+            "== hardware: {}; scaled: {}; lighting: {:?} ==",
+            self.hardware.describe(),
+            self.scaled_line(&profile),
+            self.settings.options.features.lighting_on(&self.hardware)
+        ));
         let steps: Result<Vec<Step>, anyxboxx::run::RunError> = if precompile_only {
             launch::precompile_steps(&plan)
         } else {
@@ -469,6 +482,18 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         self.dlss_search = None;
+        self.take_dlss_found(found);
+        // Play pressed (or `--play`) while the search ran: it waited for DLSS (`app_check`).
+        if std::mem::take(&mut self.launch_when_ready)
+            && matches!(&self.verify, Verify::Done(report) if report.is_ok())
+        {
+            self.start(false);
+        }
+    }
+
+    /// What the first start's DLSS search found: DLSS on in DLAA with that model, unless a model
+    /// was picked meanwhile; the search is not run again.
+    fn take_dlss_found(&mut self, found: Option<PathBuf>) {
         let features = &mut self.settings.options.features;
         if let Some(model) = found
             && features.dlss_dll.trim().is_empty()
@@ -479,6 +504,59 @@ impl App {
             self.notice = Some(format!("DLSS (DLAA) is on, with the model at {}.", model.display()));
         }
         features.dlss_searched = true;
+    }
+
+    /// The values `profile`'s switches take from this PC's hardware, as one line.
+    fn scaled_line(&self, profile: &Profile) -> String {
+        crate::hardware::describe_scaled(&crate::hardware::scaled(&profile.env, &self.hardware))
+    }
+
+    /// `--print-env <file>`: the environment Play would give VIctory with the saved settings on this
+    /// PC (the first start's DLSS search waited for), one `KEY=VALUE` per line after `#` lines
+    /// saying the profile, the screen and the card. Nothing is launched and nothing is saved.
+    pub fn print_env(&mut self, out: &std::path::Path) -> Result<(), String> {
+        if let Some(from) = self.dlss_search.take() {
+            self.take_dlss_found(from.recv().ok().flatten());
+        }
+        let profile = self.profile().clone();
+        let repo = self.repo_or_empty();
+        let plan = session::make_plan(&self.settings, &repo, self.victory_exe.as_deref(), &profile)
+            .map_err(|e| e.to_string())?;
+        let mut lines = vec![
+            format!("# profile: {}", profile.id),
+            format!("# gpu: {}", self.gpu.label()),
+            format!(
+                "# screen: {}",
+                self.screen
+                    .map_or("unknown".to_string(), crate::output::format_size)
+            ),
+            format!("# hardware: {}", self.hardware.describe()),
+            format!("# scaled from the hardware: {}", self.scaled_line(&profile)),
+            format!(
+                "# lighting: {:?}{}",
+                self.settings.options.features.lighting_on(&self.hardware),
+                if self.settings.options.features.lighting.is_none() {
+                    " (the hardware's default)"
+                } else {
+                    " (picked)"
+                }
+            ),
+            format!(
+                "# smooth motion: {}",
+                self.settings.options.smooth_motion && self.gpu == GpuVendor::Nvidia
+            ),
+        ];
+        if self.gpu == GpuVendor::Nvidia {
+            // Read only: what the driver's profile holds now (Play writes the choice above).
+            lines.push(format!(
+                "# smooth motion in the driver now: {:?}",
+                crate::smooth_motion::get()
+            ));
+        }
+        lines.extend(crate::env::describe(&plan.env));
+        let mut text = lines.join("\n");
+        text.push('\n');
+        std::fs::write(out, text).map_err(|e| format!("{}: {e}", out.display()))
     }
 
     /// Writes the settings file when something changed since the last write.

@@ -11,7 +11,7 @@ use std::process::Command;
 use clap::{Args, ValueEnum};
 
 pub use settings::{
-    DIFFBASE, DIFFBASE_DROPS, DIFFBASE_EXTRA, LINUX_AMD, LINUX_AMD_EXTRA, QUALITY, TUNED,
+    DIFFBASE, DIFFBASE_DROPS, DIFFBASE_EXTRA, LINUX_AMD, LINUX_AMD_EXTRA, QUALITY, RT_CORES, TUNED,
     auto_a_keys,
 };
 pub use steps::{

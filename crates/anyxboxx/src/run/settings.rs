@@ -169,6 +169,25 @@ pub const DIFFBASE: &[(&str, &str)] = &[
     ("VICTORY_RAM_LINE", "0"),
 ];
 
+/// Ray tracing on the host card's own ray-tracing hardware (DXR 1.1), the launcher's default
+/// lighting where the card has it (its "RT cores" choice; `--override` each of these for
+/// `anyxboxx run`). The title's structure builder calls are followed and built on the host
+/// (`VICTORY_RT_CORES`), its ray traces lowered to ray queries against them
+/// (`VICTORY_RT_CORES_TRACE`), the title's own compute builder left off (`VICTORY_BVH_BUILDER`),
+/// and the ambient stand-in off (`VICTORY_AMBIENT`: the rays answer now), and copies merged under
+/// flights' writes settled where the title's bytes differ (`VICTORY_MERGE_SETTLE=4`: plants and
+/// blocks blinked in 11% of the frames with RT on, 3% with it). Applied over [`DIFFBASE`], which
+/// stays the set without ray tracing. Measured 2026-11-28 on an RTX 5080, Ryzen 7 9800X3D,
+/// 2560x1440 native with DLSS (DLAA): open-world walk 19.3 fps median without the settle, 15.4 fps
+/// with it.
+pub const RT_CORES: &[(&str, &str)] = &[
+    ("VICTORY_RT_CORES", "1"),
+    ("VICTORY_RT_CORES_TRACE", "1"),
+    ("VICTORY_BVH_BUILDER", "0"),
+    ("VICTORY_AMBIENT", "0"),
+    ("VICTORY_MERGE_SETTLE", "4"),
+];
+
 /// Picture first (`--quality`): applied after the tuned set, before `--override`. Draw-data windows
 /// stay in the PC's memory (read fresh each frame), fewer buffer copies on the card, a smaller
 /// texture staging pool. Not measured on this base.

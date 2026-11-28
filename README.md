@@ -9,7 +9,7 @@ This repository contains no game files, no game code, no keys and no console or 
 ![The launcher's Home page](docs/images/launcher-home.png)
 
 > [!NOTE]
-> **Where we are (2026-11-28).** At native 2560x1440 on an RTX 5080 the first cutscene runs at about 23 fps (median of 5-second windows; 26.5 fps median frame time), and the open world (a save at the docks, walking) at about 19-21 fps. The open world's stall bursts are fixed: frames of half a second to a second, in bursts of 20-40 s, came in about half of the walks. Walks now have 0-2 frames of 150 ms or more. Also fixed today: the banded (posterized) picture in about half of the runs, the boxed sun-shadow edges, plants and trees blinking out for a frame, and the intro video's colour-only frames. DLAA (NVIDIA DLSS at native resolution) replaces the game's own anti-aliasing and its smear on swaying trees if you point the launcher at an `nvngx_dlss.dll` you already have (`tools\Find-Dlss.ps1` finds one). **Testers welcome:** see [Testing this build](#testing-this-build).
+> **Where we are (2026-11-28).** At native 2560x1440 on an RTX 5080 the first cutscene runs at about 23 fps (median of 5-second windows; 26.5 fps median frame time), and the open world (a save at the docks, walking) at about 19-21 fps. The open world's stall bursts are fixed: frames of half a second to a second, in bursts of 20-40 s, came in about half of the walks. Walks now have 0-2 frames of 150 ms or more. Also fixed today: the banded (posterized) picture in about half of the runs, the boxed sun-shadow edges, plants and trees blinking out for a frame, and the intro video's colour-only frames. DLAA (NVIDIA DLSS at native resolution) replaces the game's own anti-aliasing and its smear on swaying trees if you point the launcher at an `nvngx_dlss.dll` you already have (`tools\Find-Dlss.ps1` finds one). **Ray tracing on the RT cores** is now the launcher's default lighting on cards with DXR 1.1: walking the open world it ran at 19.3 fps median at 2560x1440 native with DLAA on the RTX 5080, and at 15.4 fps with the fix for blinking plants and blocks (`VICTORY_MERGE_SETTLE=4`, part of the RT set: blinking frames 11% -> 3%). **Testers welcome:** see [Testing this build](#testing-this-build).
 
 ## Measured gains
 
@@ -92,14 +92,25 @@ The launcher checks your machine, verifies your game folder, builds or finds `vi
 | Stats overlay | `VICTORY_PANEL=1` | on | Frame rate, frame time, memory and textures on the picture. F3 shows or hides it in game. |
 | Output size | `VICTORY_OUTPUT` | your screen | The size the game draws at, from the title's own list. |
 | Native render | `VICTORY_RENDER_SCALE=1.0` | on | Renders at the output size instead of at two thirds of it. |
-| Ray-traced light | `VICTORY_BVH_BUILDER=1` | off | The title's own ray-traced indirect light: interiors are lit correctly, at about 14 fps. |
-| Natural eyes | `VICTORY_AMBIENT_SPECULAR=1.5` | off | Bounds the reflections, so eyes look natural without ray tracing. |
-| Skin confetti fix | `VICTORY_FIRST_UPLOAD_FRONT=1` | off | Experimental fix for the coloured specks that sometimes appear on skin. |
+| Lighting | `VICTORY_RT_CORES=1`, `VICTORY_RT_CORES_TRACE=1`, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`, `VICTORY_MERGE_SETTLE=4` | RT cores (DXR 1.1 and 12 GB or more) | Ray tracing on the card's own RT hardware, with the blinking fix: walking the open world at 2560x1440 native with DLAA on an RTX 5080, 19.3 fps median before that fix and 15.4 fps with it. The other choices are the title's own builder (`VICTORY_BVH_BUILDER=1`, about 14 fps) and off. Other cards run without ray tracing unless you pick it (a card without DXR 1.1 cannot). |
+| Natural eyes | `VICTORY_AMBIENT_SPECULAR=1.5` | on | Bounds the reflections, so eyes look natural. Not used with the title's builder. |
+| Skin confetti fix | `VICTORY_FIRST_UPLOAD_FRONT=1` | on | Fix for the coloured specks that sometimes appear on skin. |
 | NVIDIA DLSS | `VICTORY_DLSS=1`, `VICTORY_DLSS_DLL`, `VICTORY_DLSS_MODE` | off | DLSS upscales in place of the title's FidelityFX. Needs your own `nvngx_dlss.dll`. Experimental: not measured in game yet. |
 
 ![The launcher's Play page](docs/images/launcher-play.png)
 
-The Play page also has presets for 12 GB and 8 GB cards (not measured), the window mode, the keyboard layout, NVIDIA Smooth Motion, and an Advanced panel where any `VICTORY_*` value can be overridden.
+The Play page also has presets for 12 GB and 8 GB cards (not measured), the window mode, the keyboard layout, NVIDIA Smooth Motion (NVIDIA cards only), and an Advanced panel where any `VICTORY_*` value can be overridden.
+
+`anyxboxx-launcher.exe --print-env <file>` writes the environment that Play would give the game with your saved settings, without starting anything. `--play` starts the game as soon as the game folder check passes.
+
+**Scaled to your PC**: the NVIDIA set was tuned on a 16 GB card and a processor with 16 logical threads. On other machines the launcher scales part of it from what it detects, and keeps the set's own values at 16 GB and 16 threads and above:
+
+- card reservations: `VICTORY_CARD_BUFFERS_MB` and `VICTORY_CARD_WINDOWS_MB`, 1536 and 1024 at 16 GB, down in a line to 512 and 384 at 8 GB (12 GB: 1024 and 704);
+- `VICTORY_TEXTURE_ROOM_PERCENT`: 96 at 16 GB, 90 between 12 and 16 GB, 85 at 12 GB or less;
+- workers: `VICTORY_THIN_THREADS`, `VICTORY_UNDER_THREADS`, `VICTORY_LAND_THREADS`, 12, 8 and 6 at 16 threads (12 threads: 8, 6 and 4), never more than the threads less 2;
+- the lighting: ray tracing on the RT cores is the default only with DXR 1.1 and 12 GB or more; otherwise it is off unless you pick it.
+
+A card preset (8 GB, 12 GB) and the Advanced panel still win over these values. The launcher's log shows the hardware it read and the values it chose (`== hardware: ...; scaled: ... ==`), and so does `--print-env`.
 
 **Logs**: each game run writes `logs\game-<time>.log` next to the launcher. The log starts with the command and every VIctory setting used. If that folder cannot be written, the log goes to `%LOCALAPPDATA%\AnyXboxX-diffbase\logs` instead. The launcher's settings are kept in `%LOCALAPPDATA%\AnyXboxX-diffbase\launcher\settings.toml`. The full guide is in [docs/launcher.md](docs/launcher.md).
 
@@ -142,7 +153,7 @@ Every source and its author is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 **Easiest (no build tools):** download `AnyXboxX-diffbase-2026-11-28.zip` from the [latest release](https://github.com/Skyfrye/anyXboxx-diffbase/releases/latest), extract it anywhere, and run `anyxboxx-launcher.exe`. The zip holds the launcher and the engine (`victory.exe`) built from this commit, so nothing is compiled on your PC.
 
-1. In the launcher, pick your game folder (the one with `game_scarlett_master.exe`) and press Play. On NVIDIA it uses this line's measured set. For an 8 or 12 GB card, pick the matching card preset on the Play page; those presets are not measured yet.
+1. In the launcher, pick your game folder (the one with `game_scarlett_master.exe`) and press Play. On NVIDIA it uses this line's measured set. On a card with DXR 1.1 and 12 GB or more the lighting is ray tracing on the RT cores; the Features card on the Play page switches it to the title's builder or off. For an 8 or 12 GB card, pick the matching card preset on the Play page; those presets are not measured yet.
 2. DLSS (DLAA) turns itself on: on an NVIDIA card, the first start looks for an `nvngx_dlss.dll` that a PC game installed (Steam, Epic, Xbox app, EA, GOG, Ubisoft, Battle.net) and uses the newest. If none is found, the game's own anti-aliasing runs. You can change or turn it off in the launcher's features. `tools\Find-Dlss.ps1` does the same from a terminal.
 3. The first start translates the shaders (about 1-2 minutes with 16 threads) before the game starts, and the first sessions build pipelines, so the first minutes of each new place may stutter once.
 4. Play the first cutscene and walk around the open world. Please report, with your GPU, VRAM, RAM and the game's logs (the `logs` folder next to the launcher, else `%LOCALAPPDATA%\AnyXboxX-diffbase\logs`):
@@ -154,6 +165,9 @@ From source: start the launcher as in [Build and run](#build-and-run); it builds
 
 ## Known issues
 
+- Plants and blocks of the open world sometimes blink (in about 3% of the frames with RT on, down from 11%).
+- Some textures are black.
+- Reflections and GI are not on the RT cores yet: only the sun-shadow traces use them.
 - Textures sometimes swap to another image, or show noise, for a single frame, and some appear late (pop-in), most in the open world when the card's memory is full.
 - Scene cuts in the first cutscene can stall while their pipelines are made, mostly in the first runs.
 - Faces have turned to black masks in a few runs; not seen with this set's switches, still watched.

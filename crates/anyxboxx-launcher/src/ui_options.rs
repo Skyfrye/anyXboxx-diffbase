@@ -123,6 +123,7 @@ fn controls_card(app: &mut App, ui: &mut Ui) {
 fn performance_card(app: &mut App, ui: &mut Ui) {
     theme::card(ui, |ui| {
         card_title(ui, "Performance");
+        let nvidia = app.gpu == crate::host::GpuVendor::Nvidia;
         let settings = &mut app.settings;
         pills(
             ui,
@@ -163,14 +164,20 @@ fn performance_card(app: &mut App, ui: &mut Ui) {
             "Tap Enter (and A) through the start screens for 150 seconds",
             &mut settings.options.auto_a,
         );
-        toggle_row(
-            ui,
-            "NVIDIA Smooth Motion: driver frame generation (RTX 40 and 50 series)",
-            &mut settings.options.smooth_motion,
-        );
+        ui.add_enabled_ui(nvidia, |ui| {
+            toggle_row(
+                ui,
+                "NVIDIA Smooth Motion: driver frame generation (RTX 40 and 50 series)",
+                &mut settings.options.smooth_motion,
+            );
+        });
         hint(
             ui,
-            "Twice the pictures shown, not more responsive. Written into the NVIDIA driver's profile for victory.exe at each launch.",
+            if nvidia {
+                "Twice the pictures shown, not more responsive. Written into the NVIDIA driver's profile for victory.exe at each launch."
+            } else {
+                "Smooth Motion is the NVIDIA driver's: not on this card."
+            },
         );
     });
 }

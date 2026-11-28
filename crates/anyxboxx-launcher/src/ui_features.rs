@@ -4,7 +4,7 @@
 use eframe::egui::{self, Ui};
 
 use crate::app::App;
-use crate::features::{self, DlssMode};
+use crate::features::{self, DlssMode, Lighting};
 use crate::host::GpuVendor;
 use crate::ui_options::{card_title, hint, pills, toggle_row};
 use crate::{theme, tokens, widgets};
@@ -13,6 +13,7 @@ pub fn card(app: &mut App, ui: &mut Ui) {
     theme::card(ui, |ui| {
         card_title(ui, "Features");
         let nvidia = app.gpu == GpuVendor::Nvidia;
+        let hw = app.hardware;
         let mut pick_model = false;
         let features = &mut app.settings.options.features;
         toggle_row(ui, "Stats overlay (F3 in game)", &mut features.overlay);
@@ -21,15 +22,50 @@ pub fn card(app: &mut App, ui: &mut Ui) {
             "Frame rate, frame time, memory and textures in the upper left corner.",
         );
         ui.add_space(tokens::S);
-        toggle_row(
-            ui,
-            "Ray-traced light: the title's own, interiors lit right (about 14 fps)",
-            &mut features.ray_tracing,
-        );
-        ui.add_enabled_ui(!features.ray_tracing, |ui| {
+        ui.label(tokens::body("Lighting").strong());
+        // A card known to lack DXR 1.1 is not offered the RT cores: they would not run there.
+        let offered: Vec<Lighting> = Lighting::ALL
+            .into_iter()
+            .filter(|l| *l != Lighting::RtCores || hw.dxr != Some(false))
+            .collect();
+        let mut shown = features.lighting_on(&hw);
+        pills(ui, &mut shown, &offered, Lighting::label);
+        if shown != features.lighting_on(&hw) {
+            features.lighting = Some(shown);
+        }
+        let runs = features.lighting_on(&hw);
+        hint(ui, runs.description());
+        if features.lighting.is_none() {
+            hint(
+                ui,
+                if hw.rt_by_default() {
+                    "Chosen for this card: DXR 1.1 and 12 GB or more."
+                } else {
+                    "Chosen for this card: the RT cores are the default only with DXR 1.1 and 12 GB or more of card memory."
+                },
+            );
+        } else if widgets::secondary_button(ui, true, "Choose for this card").clicked() {
+            features.lighting = None;
+        }
+        match hw.dxr {
+            Some(false) if features.lighting == Some(Lighting::RtCores) => {
+                ui.label(
+                    tokens::caption(
+                        "This card does not have DXR 1.1 (ray queries): the RT cores cannot run, so the game runs without ray tracing.",
+                    )
+                    .color(theme::WARN),
+                );
+            }
+            None if runs == Lighting::RtCores => hint(
+                ui,
+                "The card's DXR support could not be read: the RT cores are asked for. Pick Off if the card has no DXR 1.1.",
+            ),
+            _ => {}
+        }
+        ui.add_enabled_ui(runs != Lighting::Builder, |ui| {
             toggle_row(
                 ui,
-                "Natural eyes without ray tracing (reflections bounded)",
+                "Natural eyes (reflections bounded; not with the title's builder)",
                 &mut features.natural_eyes,
             );
         });

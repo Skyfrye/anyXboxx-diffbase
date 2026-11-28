@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::detached;
 use crate::env::{self, EnvError};
+use crate::hardware::{self, Hardware};
 use crate::launch::Plan;
 use crate::options::LaunchOptions;
 use crate::processes::{self, GuardError, ProcessSource};
@@ -54,15 +55,41 @@ impl Settings {
     }
 }
 
-/// The launch plan for `profile`, with the user's overrides applied.
+/// The launch plan for `profile`, with the user's overrides applied, for this PC's main screen and
+/// hardware (the card's memory, the threads, DXR 1.1: `hardware`).
 pub fn make_plan(
     settings: &Settings,
     repo: &Path,
     victory_exe: Option<&Path>,
     profile: &Profile,
 ) -> Result<Plan, SessionError> {
+    let host = Machine {
+        screen: crate::screen::primary_size(),
+        hw: Hardware::current(),
+    };
+    make_plan_on(settings, repo, victory_exe, profile, host)
+}
+
+/// What the plan reads of the PC: the main screen's size and the hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Machine {
+    pub screen: Option<(u32, u32)>,
+    pub hw: Hardware,
+}
+
+/// [`make_plan`] on the PC `host` describes.
+pub fn make_plan_on(
+    settings: &Settings,
+    repo: &Path,
+    victory_exe: Option<&Path>,
+    profile: &Profile,
+    host: Machine,
+) -> Result<Plan, SessionError> {
     let game_dir = settings.game_path().ok_or(SessionError::NoGameFolder)?;
-    let mut overrides = settings.options.env_pairs(crate::screen::primary_size());
+    // The hardware's values first: the Play page's choices (a card preset) and the user's own
+    // overrides come after them and win.
+    let mut overrides = hardware::scaled(&profile.env, &host.hw);
+    overrides.extend(settings.options.env_pairs(host.screen, &host.hw));
     overrides.extend(env::parse_overrides(&settings.overrides)?);
     let env = env::build_env(&game_dir, profile, &overrides)?;
     let victory = match victory_exe {
@@ -162,6 +189,258 @@ mod tests {
         assert_eq!(plan.jobs, Some(6));
         assert_eq!(plan.game_dir, dir.path());
         assert!(plan.env.iter().any(|(k, _)| k == "VICTORY_RELAY"));
+    }
+
+    /// The test build of 2026-11-28 (the set played and measured on an RTX 5080), with the blinking
+    /// fix of that evening (`VICTORY_MERGE_SETTLE=4`, RT mode only), less what is the
+    /// player's own (the game folder, the DLSS model's path), what the screen gives (2560x1440,
+    /// native), and two switches of the harness that VIctory does not read (`VICTORY_DISCORD`,
+    /// `VICTORY_TITLE_PRIORITIES`).
+    const TEST_BUILD: &[(&str, &str)] = &[
+        ("VICTORY_AMBIENT", "0"),
+        ("VICTORY_AMBIENT_SPECULAR", "1.5"),
+        ("VICTORY_BACKGROUND_CORES", "1"),
+        ("VICTORY_BVH_BUILDER", "0"),
+        ("VICTORY_CARD_BUFFERS_MB", "1536"),
+        ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+        ("VICTORY_CARD_REHASH_RUNS", "1"),
+        ("VICTORY_CARD_RESERVE_BUDGETS", "1"),
+        ("VICTORY_CARD_STEPS", "2"),
+        ("VICTORY_CARD_WINDOWS_MB", "1024"),
+        ("VICTORY_DLSS", "1"),
+        ("VICTORY_DLSS_MODE", "dlaa"),
+        ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
+        ("VICTORY_HELPERS_ABOVE", "1"),
+        ("VICTORY_INDIRECT_BATCH", "2"),
+        ("VICTORY_INDIRECT_WINDOW", "1"),
+        ("VICTORY_JOIN_COPIES", "1"),
+        ("VICTORY_JOIN_PARTS", "1"),
+        ("VICTORY_LAND_THREADS", "6"),
+        ("VICTORY_LANE_CORE", "1"),
+        ("VICTORY_MAP_THREADS", "1"),
+        ("VICTORY_MERGE_SETTLE", "4"),
+        ("VICTORY_MOVIE_PLANES", "1"),
+        ("VICTORY_OUTPUT", "2560x1440"),
+        ("VICTORY_PANEL", "1"),
+        ("VICTORY_PLACED_ORDER", "1"),
+        ("VICTORY_PLACED_SOURCE", "1"),
+        ("VICTORY_PORT_JOURNAL", "1"),
+        ("VICTORY_RAM_LINE", "0"),
+        ("VICTORY_RELAY", "2"),
+        ("VICTORY_RELAY_COPY", "1"),
+        ("VICTORY_RENDER_SCALE", "1.0"),
+        ("VICTORY_RESIDENCY", "1"),
+        ("VICTORY_RT_CORES", "1"),
+        ("VICTORY_RT_CORES_TRACE", "1"),
+        ("VICTORY_RT_SHADOW_TRACE", "0"),
+        ("VICTORY_SHARE_PRELUDE", "1"),
+        ("VICTORY_SHOW_AFTER", "1"),
+        ("VICTORY_SLOT_WAIT", "1"),
+        ("VICTORY_TEXTURE_NO_WAIT", "1"),
+        ("VICTORY_TEXTURE_ROOM_PERCENT", "96"),
+        ("VICTORY_THIN", "1"),
+        ("VICTORY_THIN_THREADS", "12"),
+        ("VICTORY_UNDER_THREADS", "8"),
+        ("VICTORY_UPLOAD_AHEAD", "1"),
+        ("VICTORY_WIDE_BACK", "1"),
+        ("VICTORY_WIDE_COPY", "1"),
+    ];
+
+    const RTX_1440: Machine = Machine {
+        screen: Some((2560, 1440)),
+        hw: Hardware::TUNED,
+    };
+
+    fn sorted_env(plan: &Plan) -> Vec<(String, String)> {
+        let mut env: Vec<(String, String)> = plan
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string_lossy().into_owned()))
+            .collect();
+        env.sort();
+        env
+    }
+
+    fn value(env: &[(String, String)], name: &str) -> Option<String> {
+        env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+
+    /// The launcher's defaults on an NVIDIA card with DXR 1.1 and a 2560x1440 screen, once the
+    /// first start found a DLSS model: exactly the test build.
+    #[test]
+    fn the_defaults_on_an_rtx_card_are_the_test_build() {
+        let dir = game_folder();
+        let model = dir.path().join("nvngx_dlss.dll");
+        std::fs::write(&model, b"MZ").expect("write");
+        let mut settings = Settings {
+            game_dir: dir.path().display().to_string(),
+            ..Settings::default()
+        };
+        let features = &mut settings.options.features;
+        features.dlss = true;
+        features.dlss_dll = model.display().to_string();
+        let plan =
+            make_plan_on(&settings, Path::new("repo"), None, &profile(), RTX_1440).expect("plan");
+        let mut expected: Vec<(String, String)> = TEST_BUILD
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        expected.push((
+            "VICTORY_GAME_DIR".to_string(),
+            dir.path().display().to_string(),
+        ));
+        expected.push(("VICTORY_DLSS_DLL".to_string(), model.display().to_string()));
+        expected.sort();
+        assert_eq!(sorted_env(&plan), expected);
+    }
+
+    /// Without DXR 1.1 the same choices run the profile's set without ray tracing.
+    #[test]
+    fn a_card_without_dxr_1_1_gets_the_set_without_ray_tracing() {
+        let dir = game_folder();
+        let settings = Settings {
+            game_dir: dir.path().display().to_string(),
+            ..Settings::default()
+        };
+        let host = Machine {
+            hw: Hardware {
+                dxr: Some(false),
+                ..Hardware::TUNED
+            },
+            ..RTX_1440
+        };
+        let plan =
+            make_plan_on(&settings, Path::new("repo"), None, &profile(), host).expect("plan");
+        let env = sorted_env(&plan);
+        assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
+        assert_eq!(value(&env, "VICTORY_RT_CORES_TRACE"), None);
+        assert_eq!(value(&env, "VICTORY_MERGE_SETTLE"), None);
+        assert_eq!(value(&env, "VICTORY_AMBIENT").as_deref(), Some("0.8"));
+        assert_eq!(value(&env, "VICTORY_OUTPUT").as_deref(), Some("2560x1440"));
+    }
+
+    /// Every preset and option of the Play page reaches the plan: the card presets' reservations,
+    /// the size, the render scale, the DLSS mode, the lighting, the window, the keys, the overlay.
+    #[test]
+    fn each_choice_of_the_play_page_reaches_the_plan() {
+        use crate::features::{DlssMode, Lighting};
+        use crate::options::{Keyboard, LogLevel, Preset, WindowMode};
+        use crate::output::Output;
+        let dir = game_folder();
+        let plan_of = |edit: &dyn Fn(&mut Settings)| {
+            let mut settings = Settings {
+                game_dir: dir.path().display().to_string(),
+                ..Settings::default()
+            };
+            edit(&mut settings);
+            let plan = make_plan_on(&settings, Path::new("repo"), None, &profile(), RTX_1440)
+                .expect("plan");
+            sorted_env(&plan)
+        };
+        for preset in Preset::ALL {
+            let env = plan_of(&|s: &mut Settings| s.options.preset = preset);
+            for (name, wanted) in preset.overrides() {
+                assert_eq!(value(&env, &name), Some(wanted), "{preset:?} {name}");
+            }
+        }
+        let env = plan_of(&|s: &mut Settings| s.options.preset = Preset::Fast);
+        assert_eq!(
+            value(&env, "VICTORY_CARD_BUFFERS_MB").as_deref(),
+            Some("1536")
+        );
+        let env = plan_of(&|s: &mut Settings| {
+            s.options.output = Output::P1080;
+            s.options.native_render = false;
+        });
+        assert_eq!(value(&env, "VICTORY_OUTPUT").as_deref(), Some("1920x1080"));
+        assert_eq!(value(&env, "VICTORY_RENDER_SCALE"), None);
+        let env = plan_of(&|s: &mut Settings| s.options.output = Output::P2160);
+        assert_eq!(value(&env, "VICTORY_OUTPUT").as_deref(), Some("3840x2160"));
+        assert_eq!(value(&env, "VICTORY_RENDER_SCALE").as_deref(), Some("1.0"));
+        let env = plan_of(&|s: &mut Settings| s.options.output = Output::TitleDefault);
+        assert_eq!(value(&env, "VICTORY_OUTPUT"), None);
+        assert_eq!(value(&env, "VICTORY_RENDER_SCALE"), None);
+        for (mode, wanted) in [
+            (DlssMode::Quality, None),
+            (DlssMode::Balanced, Some("balanced")),
+            (DlssMode::Performance, Some("performance")),
+            (DlssMode::UltraPerformance, Some("ultra-performance")),
+            (DlssMode::Dlaa, Some("dlaa")),
+        ] {
+            let env = plan_of(&|s: &mut Settings| {
+                s.options.features.dlss = true;
+                s.options.features.dlss_mode = mode;
+            });
+            assert_eq!(value(&env, "VICTORY_DLSS").as_deref(), Some("1"));
+            assert_eq!(
+                value(&env, "VICTORY_DLSS_MODE").as_deref(),
+                wanted,
+                "{mode:?}"
+            );
+        }
+        let env =
+            plan_of(&|s: &mut Settings| s.options.features.lighting = Some(Lighting::Builder));
+        assert_eq!(value(&env, "VICTORY_BVH_BUILDER").as_deref(), Some("1"));
+        assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
+        assert_eq!(value(&env, "VICTORY_AMBIENT").as_deref(), Some("0.8"));
+        let env = plan_of(&|s: &mut Settings| s.options.features.lighting = Some(Lighting::Off));
+        assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
+        assert_eq!(value(&env, "VICTORY_BVH_BUILDER"), None);
+        let env = plan_of(&|s: &mut Settings| {
+            s.options.window = WindowMode::Borderless;
+            s.options.keyboard = Keyboard::Qwertz;
+            s.options.log = LogLevel::Info;
+            s.options.auto_a = true;
+            s.options.features.overlay = false;
+        });
+        assert_eq!(
+            value(&env, "VICTORY_WINDOW_MODE").as_deref(),
+            Some("borderless")
+        );
+        assert_eq!(value(&env, "VICTORY_KEYBOARD").as_deref(), Some("qwertz"));
+        assert_eq!(value(&env, "VICTORY_LOG").as_deref(), Some("info"));
+        assert!(value(&env, "VICTORY_KEYS").is_some());
+        assert_eq!(value(&env, "VICTORY_PANEL"), None);
+    }
+
+    /// A smaller machine (8 GB card, 12 threads, DXR 1.1): smaller reservations and fewer
+    /// workers, no ray tracing unless picked, and a card preset still wins over the scaling.
+    #[test]
+    fn a_smaller_machine_gets_scaled_values() {
+        use crate::options::Preset;
+        let dir = game_folder();
+        let small = Machine {
+            screen: Some((1920, 1080)),
+            hw: Hardware {
+                dxr: Some(true),
+                vram_mb: Some(8 * 1024),
+                threads: Some(12),
+            },
+        };
+        let mut settings = Settings {
+            game_dir: dir.path().display().to_string(),
+            ..Settings::default()
+        };
+        let plan =
+            make_plan_on(&settings, Path::new("repo"), None, &profile(), small).expect("plan");
+        let env = sorted_env(&plan);
+        for (name, wanted) in [
+            ("VICTORY_CARD_BUFFERS_MB", "512"),
+            ("VICTORY_CARD_WINDOWS_MB", "384"),
+            ("VICTORY_TEXTURE_ROOM_PERCENT", "85"),
+            ("VICTORY_THIN_THREADS", "8"),
+            ("VICTORY_UNDER_THREADS", "6"),
+            ("VICTORY_LAND_THREADS", "4"),
+            ("VICTORY_OUTPUT", "1920x1080"),
+        ] {
+            assert_eq!(value(&env, name).as_deref(), Some(wanted), "{name}");
+        }
+        assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
+        settings.options.preset = Preset::LowVram;
+        let plan =
+            make_plan_on(&settings, Path::new("repo"), None, &profile(), small).expect("plan");
+        let env = sorted_env(&plan);
+        assert_eq!(value(&env, "VICTORY_CARD_WINDOWS_MB").as_deref(), Some("0"));
     }
 
     #[test]

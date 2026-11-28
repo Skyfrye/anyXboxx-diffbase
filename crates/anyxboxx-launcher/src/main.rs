@@ -26,6 +26,7 @@ mod dlss_find;
 mod env;
 mod features;
 mod format;
+mod hardware;
 mod home;
 mod host;
 mod job;
@@ -70,6 +71,19 @@ use eframe::egui;
 const TITLE: &str = "AnyXboxX diffbase";
 
 fn main() -> eframe::Result {
+    let args = app_launch::parse_args(std::env::args().skip(1));
+    // `--print-env <file>`: the environment of Play, without a window (a failure goes to the file).
+    if let Some(out) = args.print_env.clone() {
+        let written = app::App::new().and_then(|mut state| {
+            state.apply_args(args);
+            state.print_env(&out)
+        });
+        if let Err(error) = written {
+            let _ = std::fs::write(&out, format!("# error: {error}\n"));
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_inner_size([1180.0, 780.0])
@@ -87,7 +101,7 @@ fn main() -> eframe::Result {
         Box::new(|creation| {
             theme::apply(&creation.egui_ctx);
             let mut state = app::App::new()?;
-            state.apply_args(app_launch::parse_args(std::env::args().skip(1)));
+            state.apply_args(args);
             Ok(Box::new(state))
         }),
     )

@@ -1,11 +1,13 @@
 //! The optional features of this line, each one VIctory switch (or a few), off unless said:
-//! the stats overlay (on by default), NVIDIA DLSS, the title's ray-traced light, the reflection bound
-//! that gives natural eyes without ray tracing, and the skin confetti fix. `FEATURE_NAMES` lists
-//! every variable this module may set; a test checks each against VIctory's sources.
+//! the stats overlay (on by default), NVIDIA DLSS, the lighting (ray tracing on the card's RT cores
+//! by default where the card has DXR 1.1, the title's own compute builder, or none), the reflection
+//! bound that gives natural eyes, and the skin confetti fix. `FEATURE_NAMES` lists every variable
+//! this module may set; a test checks each against VIctory's sources.
 
 use serde::{Deserialize, Serialize};
 
 use crate::env::Pair;
+use crate::hardware::Hardware;
 
 /// The numbers on the picture, drawn in release builds too; F3 shows and hides them in game.
 pub const PANEL: &str = "VICTORY_PANEL";
@@ -15,6 +17,18 @@ pub const DLSS_DLL: &str = "VICTORY_DLSS_DLL";
 pub const DLSS_MODE: &str = "VICTORY_DLSS_MODE";
 /// The title's own BVH builder: ray-traced indirect light (interiors lit right), slower.
 pub const BVH_BUILDER: &str = "VICTORY_BVH_BUILDER";
+/// Ray tracing on the card's RT cores (`anyxboxx::run::RT_CORES` sets these, the builder's switch
+/// and the ambient stand-in's; named here for the tests).
+#[cfg(test)]
+pub const RT_CORES: &str = "VICTORY_RT_CORES";
+#[cfg(test)]
+pub const RT_CORES_TRACE: &str = "VICTORY_RT_CORES_TRACE";
+/// The ambient stand-in (light where the title's rays find nothing): 0 with the RT cores.
+#[cfg(test)]
+pub const AMBIENT: &str = "VICTORY_AMBIENT";
+/// Copies merged under flights' writes settled (4: where the title's bytes differ), with the RT cores.
+#[cfg(test)]
+pub const MERGE_SETTLE: &str = "VICTORY_MERGE_SETTLE";
 /// The ambient stand-in's bound on the reflections: natural eyes with ray tracing off.
 pub const AMBIENT_SPECULAR: &str = "VICTORY_AMBIENT_SPECULAR";
 pub const AMBIENT_SPECULAR_VALUE: &str = "1.5";
@@ -24,15 +38,61 @@ pub const FIRST_UPLOAD_FRONT: &str = "VICTORY_FIRST_UPLOAD_FRONT";
 pub const DLSS_MODEL_FILE: &str = "nvngx_dlss.dll";
 
 #[cfg(test)]
-pub const FEATURE_NAMES: [&str; 7] = [
+pub const FEATURE_NAMES: [&str; 11] = [
     PANEL,
     DLSS,
     DLSS_DLL,
     DLSS_MODE,
     BVH_BUILDER,
+    RT_CORES,
+    RT_CORES_TRACE,
+    AMBIENT,
+    MERGE_SETTLE,
     AMBIENT_SPECULAR,
     FIRST_UPLOAD_FRONT,
 ];
+
+/// How the light the title traces rays for is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lighting {
+    /// The title's structures built and traced on the card's own ray-tracing hardware (DXR 1.1):
+    /// `anyxboxx::run::RT_CORES`. Measured on an RTX 5080 walking the open world at 2560x1440
+    /// native (DLAA): 19.3 fps median, 15.4 with the blinking fix (`VICTORY_MERGE_SETTLE=4`).
+    #[default]
+    RtCores,
+    /// The title's own BVH builder in compute programs (`VICTORY_BVH_BUILDER=1`): interiors lit
+    /// right, about 14 fps.
+    Builder,
+    /// No ray tracing: the profile's ambient stand-in (`VICTORY_AMBIENT`) lights what the rays miss.
+    Off,
+}
+
+impl Lighting {
+    pub const ALL: [Lighting; 3] = [Lighting::RtCores, Lighting::Builder, Lighting::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Lighting::RtCores => "RT cores",
+            Lighting::Builder => "Title's builder",
+            Lighting::Off => "Off",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Lighting::RtCores => {
+                "Ray tracing on the card's own RT hardware (DXR 1.1), with the fix for blinking plants and blocks. Walking the open world on an RTX 5080 at 2560x1440 native (DLAA): 19.3 fps median before that fix, 15.4 with it. Reflections and GI are not on the RT cores yet."
+            }
+            Lighting::Builder => {
+                "The title's own structure builder run as compute programs: interiors lit right, slower (about 14 fps)."
+            }
+            Lighting::Off => {
+                "No ray tracing: an ambient stand-in lights what the title's rays would. The default on cards without DXR 1.1 or with less than 12 GB."
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -84,8 +144,13 @@ pub struct Features {
     /// The DLSS model file or its folder, as picked or typed.
     pub dlss_dll: String,
     pub dlss_mode: DlssMode,
+    /// How the traced light is made ([`Lighting`]), as picked; `None` (not picked): the
+    /// hardware's default ([`Features::lighting_on`]).
+    pub lighting: Option<Lighting>,
+    /// Files before version 3: the title's builder on ([`Lighting::Builder`]); read, not written.
+    #[serde(skip_serializing)]
     pub ray_tracing: bool,
-    /// Only applied with ray tracing off (the bound is for the ambient stand-in).
+    /// The reflection bound; not applied with the title's builder (whose rays answer them).
     pub natural_eyes: bool,
     pub confetti_fix: bool,
     /// What these settings were written as: 0 (missing) in files from before 2026-11-28, whose eyes
@@ -98,8 +163,9 @@ pub struct Features {
     pub dlss_searched: bool,
 }
 
-/// [`Features::version`] now.
-pub const FEATURES_VERSION: u32 = 2;
+/// [`Features::version`] now (3: [`Features::lighting`], RT cores by default where the hardware
+/// takes them).
+pub const FEATURES_VERSION: u32 = 3;
 
 impl Default for Features {
     fn default() -> Self {
@@ -110,6 +176,9 @@ impl Default for Features {
             // DLAA (render scale 1): what was measured on this line (2026-11-28); DLSS stays off
             // until the user picks a model file.
             dlss_mode: DlssMode::Dlaa,
+            // Not picked: the RT cores, as measured on this line (2026-11-28), on a card with
+            // DXR 1.1 and 12 GB or more; else Off ([`Features::lighting_on`]).
+            lighting: None,
             ray_tracing: false,
             // On, as in the measured NVIDIA set (`profiles.toml` windows-nvidia, which sets both):
             // the UI shows what runs.
@@ -145,16 +214,35 @@ impl Features {
             self.natural_eyes = true;
             self.confetti_fix = true;
         }
+        // Before version 3 the title's builder was a box (`ray_tracing`) and nothing used the RT
+        // cores: a box left on keeps the builder, else the hardware's default runs.
+        if self.version < 3 && self.ray_tracing {
+            self.lighting = Some(Lighting::Builder);
+        }
+        self.ray_tracing = false;
         self.version = FEATURES_VERSION;
     }
 
-    /// Natural eyes applies: asked for, and ray tracing off.
-    pub fn eyes_apply(&self) -> bool {
-        self.natural_eyes && !self.ray_tracing
+    /// The lighting that runs on `hw`. Not picked: the RT cores where they are the default
+    /// (DXR 1.1 and 12 GB or more, [`Hardware::rt_by_default`]), else Off. Picked: as picked, but
+    /// the RT cores fall back to Off on a card known to lack DXR 1.1.
+    pub fn lighting_on(&self, hw: &Hardware) -> Lighting {
+        match self.lighting {
+            None if hw.rt_by_default() => Lighting::RtCores,
+            None => Lighting::Off,
+            Some(Lighting::RtCores) if hw.dxr == Some(false) => Lighting::Off,
+            Some(lighting) => lighting,
+        }
     }
 
-    /// The variables of the features that are on, in this order.
-    pub fn env_pairs(&self) -> Vec<Pair> {
+    /// Natural eyes applies: asked for, and not with the title's builder.
+    pub fn eyes_apply(&self, hw: &Hardware) -> bool {
+        self.natural_eyes && self.lighting_on(hw) != Lighting::Builder
+    }
+
+    /// The variables of the features that are on, in this order, on `hw` (for the lighting,
+    /// [`Self::lighting_on`]).
+    pub fn env_pairs(&self, hw: &Hardware) -> Vec<Pair> {
         let mut pairs: Vec<Pair> = Vec::new();
         let mut push = |k: &str, v: &str| pairs.push((k.to_string(), v.to_string()));
         if self.overlay {
@@ -170,13 +258,19 @@ impl Features {
                 push(DLSS_MODE, mode);
             }
         }
-        if self.ray_tracing {
-            push(BVH_BUILDER, "1");
+        match self.lighting_on(hw) {
+            Lighting::RtCores => {
+                for (k, v) in anyxboxx::run::RT_CORES {
+                    push(k, v);
+                }
+            }
+            Lighting::Builder => push(BVH_BUILDER, "1"),
+            Lighting::Off => {}
         }
         // Both always said, on or off: the windows-nvidia profile sets them, and a feature turned off
-        // (or the eyes' bound with ray tracing on) must not stay on through it. 0 is VIctory's off
+        // (or the eyes' bound with the builder) must not stay on through it. 0 is VIctory's off
         // for both (`ambient.rs`: unset or 0, the title's own; `texture.rs`: only 1 turns it on).
-        push(AMBIENT_SPECULAR, if self.eyes_apply() { AMBIENT_SPECULAR_VALUE } else { "0" });
+        push(AMBIENT_SPECULAR, if self.eyes_apply(hw) { AMBIENT_SPECULAR_VALUE } else { "0" });
         push(FIRST_UPLOAD_FRONT, if self.confetti_fix { "1" } else { "0" });
         pairs
     }
@@ -193,18 +287,93 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The machine the set was tuned on (DXR 1.1, 16 GB, 16 threads).
+    const RTX: Hardware = Hardware::TUNED;
+    /// A card known to lack DXR 1.1.
+    const NO_DXR: Hardware = Hardware {
+        dxr: Some(false),
+        ..Hardware::TUNED
+    };
+    /// A card whose DXR support could not be read.
+    const UNKNOWN: Hardware = Hardware {
+        dxr: None,
+        ..Hardware::TUNED
+    };
+
     #[test]
-    fn by_default_the_overlay_eyes_and_confetti_fix_are_on() {
-        let pairs = Features::default().env_pairs();
+    fn by_default_the_overlay_rt_cores_eyes_and_confetti_fix_are_on() {
         let on = |k: &str, v: &str| (k.to_string(), v.to_string());
-        assert_eq!(
-            pairs,
-            vec![
-                on(PANEL, "1"),
-                on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
-                on(FIRST_UPLOAD_FRONT, "1")
-            ]
-        );
+        let picked = Features {
+            lighting: Some(Lighting::RtCores),
+            ..Features::default()
+        };
+        for (features, hw) in [(Features::default(), RTX), (picked, UNKNOWN)] {
+            assert_eq!(
+                features.env_pairs(&hw),
+                vec![
+                    on(PANEL, "1"),
+                    on(RT_CORES, "1"),
+                    on(RT_CORES_TRACE, "1"),
+                    on(BVH_BUILDER, "0"),
+                    on(AMBIENT, "0"),
+                    on(MERGE_SETTLE, "4"),
+                    on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
+                    on(FIRST_UPLOAD_FRONT, "1")
+                ]
+            );
+        }
+    }
+
+    /// Not picked, the RT cores run only with DXR 1.1 known and 12 GB or more.
+    #[test]
+    fn the_default_lighting_follows_the_hardware() {
+        let features = Features::default();
+        assert_eq!(features.lighting_on(&RTX), Lighting::RtCores);
+        assert_eq!(features.lighting_on(&UNKNOWN), Lighting::Off);
+        let eight = Hardware {
+            vram_mb: Some(8 * 1024),
+            ..RTX
+        };
+        assert_eq!(features.lighting_on(&eight), Lighting::Off);
+        // Picked, the RT cores run on an 8 GB card that has DXR 1.1.
+        let picked = Features {
+            lighting: Some(Lighting::RtCores),
+            ..Features::default()
+        };
+        assert_eq!(picked.lighting_on(&eight), Lighting::RtCores);
+        assert_eq!(picked.lighting_on(&NO_DXR), Lighting::Off);
+    }
+
+    #[test]
+    fn a_card_without_dxr_1_1_runs_without_ray_tracing() {
+        let features = Features::default();
+        assert_eq!(features.lighting_on(&NO_DXR), Lighting::Off);
+        let pairs = features.env_pairs(&NO_DXR);
+        for name in [RT_CORES, RT_CORES_TRACE, BVH_BUILDER, AMBIENT, MERGE_SETTLE] {
+            assert_eq!(get(&pairs, name), None, "{name}");
+        }
+        assert_eq!(get(&pairs, AMBIENT_SPECULAR), Some(AMBIENT_SPECULAR_VALUE));
+        // The builder needs no DXR: asked for, it runs whatever the card says.
+        let builder = Features {
+            lighting: Some(Lighting::Builder),
+            ..Features::default()
+        };
+        assert_eq!(get(&builder.env_pairs(&NO_DXR), BVH_BUILDER), Some("1"));
+    }
+
+    #[test]
+    fn the_rt_cores_choice_is_the_published_rt_set() {
+        let features = Features::default();
+        let pairs = features.env_pairs(&RTX);
+        for (name, value) in anyxboxx::run::RT_CORES {
+            assert_eq!(get(&pairs, name), Some(*value), "{name}");
+        }
+        assert_eq!(anyxboxx::run::RT_CORES.len(), 5);
+        let off = Features {
+            lighting: Some(Lighting::Off),
+            ..Features::default()
+        };
+        assert_eq!(get(&off.env_pairs(&RTX), RT_CORES), None);
     }
 
     #[test]
@@ -221,13 +390,35 @@ mod tests {
     }
 
     #[test]
+    fn an_older_files_builder_box_stays_the_builder_else_the_rt_cores_run() {
+        let mut builder: Features = toml::from_str("ray_tracing = true\nversion = 2\n").unwrap();
+        builder.migrate();
+        assert_eq!(builder.lighting, Some(Lighting::Builder));
+        let mut plain: Features = toml::from_str("ray_tracing = false\nversion = 2\n").unwrap();
+        plain.migrate();
+        assert_eq!(plain.lighting, None);
+        // Written now: the choice, not the old box.
+        let text = toml::to_string(&builder).unwrap();
+        assert!(
+            text.contains("lighting = \"builder\"") && !text.contains("ray_tracing"),
+            "{text}"
+        );
+        let mut again: Features = toml::from_str(&text).unwrap();
+        again.migrate();
+        assert_eq!(again.lighting, Some(Lighting::Builder));
+        let mut off: Features = toml::from_str("lighting = \"off\"\nversion = 3\n").unwrap();
+        off.migrate();
+        assert_eq!(off.lighting, Some(Lighting::Off));
+    }
+
+    #[test]
     fn features_turned_off_turn_the_profiles_values_off() {
         let off = Features {
             natural_eyes: false,
             confetti_fix: false,
             ..Features::default()
         };
-        let pairs = off.env_pairs();
+        let pairs = off.env_pairs(&RTX);
         assert_eq!(get(&pairs, AMBIENT_SPECULAR), Some("0"));
         assert_eq!(get(&pairs, FIRST_UPLOAD_FRONT), Some("0"));
     }
@@ -241,7 +432,7 @@ mod tests {
             dlss_mode: DlssMode::Performance,
             ..Features::default()
         };
-        let pairs = features.env_pairs();
+        let pairs = features.env_pairs(&RTX);
         assert_eq!(get(&pairs, DLSS), Some("1"));
         assert_eq!(
             get(&pairs, DLSS_DLL),
@@ -254,21 +445,28 @@ mod tests {
             ..Features::default()
         };
         assert_eq!(Features::default().dlss_mode, DlssMode::Dlaa);
-        assert_eq!(get(&quality.env_pairs(), DLSS_MODE), None);
-        assert_eq!(get(&quality.env_pairs(), DLSS_DLL), None);
+        assert_eq!(get(&quality.env_pairs(&RTX), DLSS_MODE), None);
+        assert_eq!(get(&quality.env_pairs(&RTX), DLSS_DLL), None);
     }
 
     #[test]
-    fn natural_eyes_only_without_ray_tracing() {
+    fn natural_eyes_except_with_the_titles_builder() {
         let mut features = Features {
             natural_eyes: true,
             ..Features::default()
         };
-        assert_eq!(get(&features.env_pairs(), AMBIENT_SPECULAR), Some("1.5"));
-        features.ray_tracing = true;
-        let pairs = features.env_pairs();
+        for lighting in [Lighting::RtCores, Lighting::Off] {
+            features.lighting = Some(lighting);
+            assert_eq!(
+                get(&features.env_pairs(&RTX), AMBIENT_SPECULAR),
+                Some("1.5")
+            );
+        }
+        features.lighting = Some(Lighting::Builder);
+        let pairs = features.env_pairs(&RTX);
         assert_eq!(get(&pairs, AMBIENT_SPECULAR), Some("0"));
         assert_eq!(get(&pairs, BVH_BUILDER), Some("1"));
+        assert_eq!(get(&pairs, RT_CORES), None);
     }
 
     #[test]
@@ -278,7 +476,10 @@ mod tests {
             overlay: false,
             ..Features::default()
         };
-        assert_eq!(get(&features.env_pairs(), FIRST_UPLOAD_FRONT), Some("1"));
+        assert_eq!(
+            get(&features.env_pairs(&UNKNOWN), FIRST_UPLOAD_FRONT),
+            Some("1")
+        );
     }
 
     #[test]

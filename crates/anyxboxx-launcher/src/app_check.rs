@@ -85,7 +85,13 @@ impl App {
         };
         let launch = std::mem::take(&mut self.launch_when_ready);
         if launch && matches!(&self.verify, Verify::Done(report) if report.is_ok()) {
-            self.start(false);
+            if self.searching_dlss() {
+                // The first start's DLSS search is not over: Play follows it (`App::poll_dlss`),
+                // so the game starts with the DLSS it found.
+                self.launch_when_ready = true;
+            } else {
+                self.start(false);
+            }
         }
     }
 
