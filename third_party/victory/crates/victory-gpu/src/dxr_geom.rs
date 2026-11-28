@@ -26,6 +26,7 @@ pub mod fmt {
     pub const R32G32B32A32_FLOAT: u32 = 2;
     pub const R32G32B32_FLOAT: u32 = 6;
     pub const R16G16B16A16_FLOAT: u32 = 10;
+    pub const R16G16B16A16_UNORM: u32 = 11;
     pub const R16G16B16A16_SNORM: u32 = 13;
     pub const QUANTIZED_16: u32 = 16;
     pub const R32_UINT: u32 = 42;
@@ -103,6 +104,13 @@ pub fn decode_vertices(
                 f16_to_f32(u16::from_le_bytes(bytes[base + 2..base + 4].try_into().ok()?)),
                 f16_to_f32(u16::from_le_bytes(bytes[base + 4..base + 6].try_into().ok()?)),
             ],
+            fmt::R16G16B16A16_UNORM | fmt::QUANTIZED_16 => {
+                let u = |o: usize| -> f32 {
+                    let bits = u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+                    f32::from(bits) / 65535.0
+                };
+                [u(base), u(base + 2), u(base + 4)]
+            }
             fmt::R16G16B16A16_SNORM => {
                 let s = |off: usize| {
                     let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]);
@@ -438,7 +446,10 @@ pub unsafe fn decode_geometry_from_title(g: &rtcores::Geometry) -> Option<Decode
     let stride = match g.vertex_format {
         fmt::R32G32B32_FLOAT => (g.vertex_stride as usize).max(12),
         fmt::R32G32B32A32_FLOAT => (g.vertex_stride as usize).max(16),
-        fmt::R16G16B16A16_FLOAT | fmt::R16G16B16A16_SNORM => (g.vertex_stride as usize).max(8),
+        fmt::R16G16B16A16_FLOAT
+        | fmt::R16G16B16A16_UNORM
+        | fmt::R16G16B16A16_SNORM
+        | fmt::QUANTIZED_16 => (g.vertex_stride as usize).max(8),
         _ => return None,
     };
     let vlen = (g.vertex_count as usize).checked_mul(stride)?;

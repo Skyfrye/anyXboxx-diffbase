@@ -836,6 +836,8 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             z.map(hex).unwrap_or_default()
         );
     }
+    #[cfg(windows)]
+    s.ensure_scene();
     for n in 0..u64::from(count) {
         // SAFETY: the title's array.
         if let Some(build) = unsafe { read::<Build>(descs + 48 * n) } {
@@ -854,6 +856,8 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             }
             // The geometry it names for the structure.
             let mut all = 0;
+            #[cfg(windows)]
+            let mut decoded_meshes = Vec::new();
             for g in 0..u64::from(build.inputs.count.min(1 << 12)) {
                 let at = if build.inputs.layout == 0 {
                     Some(build.inputs.descs + size_of::<Geometry>() as u64 * g)
@@ -873,6 +877,13 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                     .formats
                     .entry((geometry.index_format, geometry.vertex_format, geometry.vertex_stride))
                     .or_default() += 1;
+                #[cfg(windows)]
+                if s.scene.is_some() && s.recorder.is_some() && t > 0 {
+                    // SAFETY: `decode_geometry_from_title` validates every read.
+                    if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&geometry) } {
+                        decoded_meshes.push(mesh);
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 dump::line(format_args!(
                     "  geometry {g} of {:#x} kind {} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x} ; description {} ; indices {} ; vertices {} ; transform {}",
@@ -888,9 +899,40 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             s.bottoms.insert(build.dest, all);
             #[cfg(windows)]
             {
-                s.pending_rehydrates.insert(build.dest);
+                let mut built_static = false;
+                if !decoded_meshes.is_empty() {
+                    let st = &mut *s;
+                    if let (Some(h), Some(scene), Some(rec)) =
+                        (crate::host::made_host(), st.scene.as_mut(), st.recorder.as_mut())
+                    {
+                        if let Some(list) = rec.list(&h.device) {
+                            match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
+                                Ok((keep, old)) => {
+                                    for buf in keep.buffers {
+                                        crate::host::retire_resource(buf);
+                                    }
+                                    if let Some(old) = old {
+                                        crate::host::retire(old);
+                                    }
+                                    st.counts.dxr_blas_rehydrated += 1;
+                                    built_static = true;
+                                }
+                                Err(_) => {
+                                    st.counts.dxr_blas_errors += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !built_static {
+                    s.pending_rehydrates.insert(build.dest);
+                }
             }
         }
+    }
+    #[cfg(windows)]
+    if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
+        rec.flush(h);
     }
     s.line();
 }
