@@ -45,7 +45,7 @@ const FILE: &str = "static-samplers.txt";
 /// `D3D12_STATIC_SAMPLER_DESC`'s fields (floats as their bits).
 type Key = [u32; 13];
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
 }

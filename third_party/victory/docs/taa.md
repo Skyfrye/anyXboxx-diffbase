@@ -90,19 +90,34 @@ s1 named whatever sampler this run put there, a point sampler in the banded
 runs.
 
 The remedy (`pipeline/sampler_order.rs`, `library::with_static_samplers`):
-- pipelines with static samplers are made by the driver and its own cache,
-  which knows the places, never loaded from our library
-  (`VICTORY_LIBRARY_STATIC_SAMPLERS=1`: kept there, as before, under names
-  that hold the order's mark);
 - every static sampler met is kept in `static-samplers.txt` beside the
-  library and placed in that order before the first root signature that has
-  one (before NGX starts, too), so the driver's cache answers in every run
-  (`VICTORY_SAMPLER_ORDER=0`: as they come).
+  library, in the order first met, and a root signature of each alone is
+  created in that order before the first root signature that has one (and
+  before NGX starts), kept for the run: a sampler's place is its line, in
+  every run (`VICTORY_SAMPLER_ORDER=0`: as they come);
+- pipelines with static samplers stay in our library, under names that hold
+  the list's mark (one compiled under other places is never met; one made
+  with a sampler new to the list takes the run's own mark and is not used
+  again). `VICTORY_LIBRARY_STATIC_SAMPLERS=0` leaves them to the driver's own
+  cache instead, as the fork does: right too, but a warmed-up start then made
+  1,400 of them one after another, a world at 3.5 fps for its first minute
+  and a half (run tap1).
 
-The price, once: the driver's cache holds these pipelines under other places,
-so they are compiled again (some 1,500 in the open world, seconds each: the
-first run after the change drew a black world at 3.7 fps for minutes, run
-tao1). `victory warm --used --again` does it outside the game.
+The price, once: the library holds these pipelines under their old names and
+the driver's cache under other places, so each is compiled again:
+`victory warm --used --again` (3,593 pipelines, 276 s on this PC) before the
+first run, or minutes of a black world at 3.7 fps in it (run tao1).
+
+Checked (release build, docks save, the play set, captures every second
+from 80 s, each run looked at): four runs in a row after the warm-up, two
+with the title's own pass and two with DLAA, all smooth (runs tak1 to tak4:
+27, 31, 11 and 11 captures), where about every second run was banded before.
+Their starts are as before (23 fps at 80 to 90 s in tak1); pipelines no
+earlier run drew with are made in the background once more (some 1,000
+waiting at the world's start in tak1), which costs fps in the first runs
+(16.5 median on the walk against 18 to 19) until the library has them. A
+fifth run with the code as committed and no switch (tal1): 32 captures, all
+smooth, 20.1 fps median on the walk.
 
 ### 3. Blocks of light along shadow edges
 
@@ -137,6 +152,14 @@ the PC>` (310.9.1, preset M by default), render and output 2560x1440.
   (stair-steps on walls beside shadow edges while walking), plants that blink
   (seen as half-transparent reeds), and a blocky edge between the sharp
   character and the motion-blurred background.
-- Speed: the walk in a release build, 70 to 168 s, median 19.7 fps with DLAA
-  (run tar1) against 18.1 to 18.8 with TAA2 (the lead's runs o0w, k64w): the
-  card has the room.
+- Speed: no cost found. The walk in a release build, 70 to 168 s: median
+  19.7 fps with DLAA (run tar1) against 18.1 to 18.8 with TAA2 (the lead's
+  runs o0w, k64w); a pair on one build, one after the other: 16.7 with DLAA
+  (tak2) and 16.5 with TAA2 (tak1), both with pipelines being made in the
+  background. (A pair of diagnostics runs gave 15.5 against 21.0, tad1 and
+  tad0: the DLAA one was the first with its path's pipelines.)
+
+The play set's lines for it:
+
+    export VICTORY_DLSS=1 VICTORY_DLSS_MODE=dlaa
+    export VICTORY_DLSS_DLL='C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto V\nvngx_dlss.dll'

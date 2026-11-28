@@ -667,17 +667,24 @@ thread_local! {
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// kept in the library too, as before, under names that hold the mark of the
-/// kept sampler order (`super::sampler_order`).
+/// Whether pipelines with static samplers are kept in the library: with the
+/// kept sampler order (`super::sampler_order`), under names that hold the
+/// order's mark. `VICTORY_LIBRARY_STATIC_SAMPLERS=0`: never, they are left
+/// to the driver's own cache; `=1`: always, without the kept order too, as
+/// before both.
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_LIBRARY_STATIC_SAMPLERS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => super::sampler_order::on(),
+    })
 }
 
 /// While the guard lives, the pipelines this thread makes have static
-/// samplers (`samplers`): they are made, never loaded from the library or
-/// stored in it.
+/// samplers (`samplers`): if those are not kept in the library
+/// ([`static_samplers_kept`]) they are made, never loaded from it or stored
+/// in it.
 ///
 /// Why: the driver keeps static samplers in a table of its own and puts
 /// their places in it into the compiled pipeline (`super::sampler_order`). A
@@ -685,10 +692,14 @@ fn static_samplers_kept() -> bool {
 /// that compiled it, where this run may have other samplers: the title's
 /// final composite read its colour tables through a point sampler where it
 /// asks for a bilinear one, a banded picture in about half of the runs
-/// (`docs/taa.md`). The driver's own cache on disk knows the places and
-/// answers such pipelines instead, at once where the places are kept.
+/// (`docs/taa.md`). With the places kept the library's pipelines are right
+/// in every run, and their names hold the order's mark so that one compiled
+/// under other places is never met. Left to the driver's own cache instead,
+/// which knows the places, a warmed-up start still made 1,400 of them one
+/// after another: a world at 3.5 fps for its first minute and a half (run
+/// tap1), against none waited for from the library.
 /// (After fxceless/victory-fork, `library::with_static_samplers`,
-/// GPL-3.0-or-later, as this.)
+/// GPL-3.0-or-later, as this; there they stay out of the library.)
 pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
     StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
 }
@@ -720,7 +731,7 @@ pub(crate) fn pipeline(
     if STATIC_SAMPLERS.get() {
         MADE.fetch_add(1, Ordering::Relaxed);
         if BESIDE.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::info!("pipelines with static samplers are made beside the pipeline library, by the driver and its own cache (VICTORY_LIBRARY_STATIC_SAMPLERS=1: kept in the library, as before)");
+            tracing::info!("pipelines with static samplers are made beside the pipeline library, by the driver and its own cache (VICTORY_LIBRARY_STATIC_SAMPLERS=0, or no kept sampler order)");
         }
         return create();
     }
