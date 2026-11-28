@@ -1233,6 +1233,7 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
+            kinds(r.kind, r.count);
             ok &= match r.kind {
                 0 if inside(r.count) => map(at, source, len),
                 1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
@@ -1251,6 +1252,20 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Pages of the title's page-mapping copies by kind of range (0 copied, 1 one
+/// page shown many times, 2 unmapped, 3 left), for the log at each power of
+/// two of all.
+fn kinds(kind: u32, pages: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    BY[(kind as usize).min(4)].fetch_add(u64::from(pages), Ordering::Relaxed);
+    let all: u64 = BY.iter().map(|b| b.load(Ordering::Relaxed)).sum();
+    if all >= 64 && (all - u64::from(pages)).max(1).ilog2() != all.ilog2() {
+        let n: Vec<u64> = BY.iter().map(|b| b.load(Ordering::Relaxed)).collect();
+        tracing::info!(copied = n[0], one_page = n[1], unmapped = n[2], left = n[3], other = n[4], "pages of the title's page-mapping copies, by kind of range");
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

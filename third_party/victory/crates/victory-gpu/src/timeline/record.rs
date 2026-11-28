@@ -570,11 +570,30 @@ struct Stage {
     before: Option<super::report::Threads>,
 }
 
+/// Milliseconds since the title's last present came back.
+fn gap_ms() -> f64 {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let gap = last.map_or(0.0, |t| (now - t).as_secs_f64() * 1e3);
+    *last = Some(now);
+    gap
+}
+
+/// `VICTORY_TIMELINE_LONG=<ms>`: a recording that is due waits for a frame
+/// of at least that long (a stall) and begins two frames after it, to catch
+/// stalls that come in bursts at times no run can foretell.
+fn long_ms() -> Option<f64> {
+    static LONG: OnceLock<Option<f64>> = OnceLock::new();
+    *LONG.get_or_init(|| std::env::var("VICTORY_TIMELINE_LONG").ok().and_then(|v| v.trim().parse::<f64>().ok()))
+}
+
 /// The title's present came back.
 pub(crate) fn presented() {
     let Some(asked) = asked() else {
         return;
     };
+    let gap = gap_ms();
     static STAGE: Mutex<Stage> = Mutex::new(Stage {
         ready: false,
         began: false,
@@ -588,6 +607,9 @@ pub(crate) fn presented() {
         return;
     };
     if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+        return;
+    }
+    if !stage.ready && long_ms().is_some_and(|long| gap < long) {
         return;
     }
     if !stage.ready {
