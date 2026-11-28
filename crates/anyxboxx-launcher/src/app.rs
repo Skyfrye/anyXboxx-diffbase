@@ -66,6 +66,9 @@ pub struct App {
     pub adapter_name: Option<String>,
     /// The main screen's size in pixels, read at start (`screen`).
     pub screen: Option<(u32, u32)>,
+    /// The first start's search for a DLSS model, on a thread of its own (it takes some seconds):
+    /// what it found, once it is done ([`App::poll_dlss`]).
+    dlss_search: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     adapters: Option<Vec<Adapter>>,
     pub setup: Vec<Item>,
     pub settings: Settings,
@@ -158,6 +161,7 @@ impl App {
             gpu,
             adapter_name,
             screen: crate::screen::primary_size(),
+            dlss_search: None,
             setup: read_setup(adapters.as_deref()),
             adapters,
             settings,
@@ -194,14 +198,20 @@ impl App {
         app.find_game_folder();
         // DLSS without anyone looking for its model: on an NVIDIA card, the first time, the newest
         // nvngx_dlss.dll a game installed turns DLSS on in DLAA (what was measured on this line).
-        let features = &mut app.settings.options.features;
+        // The search walks the game folders of every drive (about 7 s on an RTX 5080 PC with many
+        // games), so on a thread: the window opens at once ([`App::poll_dlss`]).
+        let features = &app.settings.options.features;
         if !features.dlss_searched && app.gpu == GpuVendor::Nvidia && features.dlss_dll.trim().is_empty() {
-            if let Some(model) = crate::dlss_find::find_model() {
-                features.dlss = true;
-                features.dlss_dll = model.display().to_string();
-                features.dlss_mode = crate::features::DlssMode::Dlaa;
+            let (to, from) = std::sync::mpsc::channel();
+            let started = std::thread::Builder::new()
+                .name("dlss-search".into())
+                .spawn(move || {
+                    let _ = to.send(crate::dlss_find::find_model());
+                })
+                .is_ok();
+            if started {
+                app.dlss_search = Some(from);
             }
-            features.dlss_searched = true;
         }
         if app.settings.game_path().is_some() {
             app.start_verify();
@@ -315,6 +325,11 @@ impl App {
             picker::launcher_dir().as_deref(),
             std::env::var_os("LOCALAPPDATA").as_deref(),
         )
+    }
+
+    /// The first start's DLSS search is still going ([`App::poll_dlss`]).
+    pub fn searching_dlss(&self) -> bool {
+        self.dlss_search.is_some()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -434,10 +449,35 @@ impl App {
 
     /// Drains the results of the threads started earlier.
     pub fn poll(&mut self) {
+        self.poll_dlss();
         self.poll_dialog();
         self.poll_verify();
         self.poll_manifest();
         self.poll_job();
+    }
+
+    /// The first start's DLSS search, when it is done: a model found turns DLSS on in DLAA, unless
+    /// the user picked one meanwhile; either way it is not searched for again.
+    fn poll_dlss(&mut self) {
+        let Some(from) = &self.dlss_search else {
+            return;
+        };
+        let found = match from.try_recv() {
+            Ok(found) => found,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        self.dlss_search = None;
+        let features = &mut self.settings.options.features;
+        if let Some(model) = found
+            && features.dlss_dll.trim().is_empty()
+        {
+            features.dlss = true;
+            features.dlss_dll = model.display().to_string();
+            features.dlss_mode = crate::features::DlssMode::Dlaa;
+            self.notice = Some(format!("DLSS (DLAA) is on, with the model at {}.", model.display()));
+        }
+        features.dlss_searched = true;
     }
 
     /// Writes the settings file when something changed since the last write.

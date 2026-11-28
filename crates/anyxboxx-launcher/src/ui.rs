@@ -22,7 +22,7 @@ impl eframe::App for App {
         if std::mem::take(&mut self.close_requested) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.is_busy() {
+        if self.is_busy() || self.searching_dlss() {
             ctx.request_repaint_after(BUSY_REPAINT);
         }
     }

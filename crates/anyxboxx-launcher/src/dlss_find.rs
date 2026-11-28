@@ -151,6 +151,15 @@ mod tests {
         );
     }
 
+    /// On this computer: what the launcher would pick (`cargo test -- --ignored this_computers_model`).
+    #[test]
+    #[ignore = "searches this computer's drives"]
+    fn this_computers_model() {
+        let started = std::time::Instant::now();
+        let found = find_model();
+        eprintln!("found {:?} version {:?} in {:?}", found, found.as_deref().map(version), started.elapsed());
+    }
+
     #[test]
     fn a_model_is_found_a_few_folders_deep() {
         let dir = tempfile::tempdir().unwrap();
