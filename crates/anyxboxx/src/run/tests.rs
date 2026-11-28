@@ -355,12 +355,14 @@ fn the_shader_warm_steps_use_victorys_shaders_command() {
 fn diffbase_is_the_tuned_set_without_card_awake_then_its_additions() {
     let joined: Vec<_> = TUNED
         .iter()
-        .filter(|(k, _)| *k != DIFFBASE_DROPS)
+        .filter(|(k, _)| !DIFFBASE_DROPS.contains(k))
         .chain(DIFFBASE_EXTRA)
         .copied()
         .collect();
     assert_eq!(DIFFBASE, joined.as_slice());
-    assert_eq!(DIFFBASE.len(), TUNED.len() - 1 + DIFFBASE_EXTRA.len());
+    assert_eq!(DIFFBASE.len(), TUNED.len() - DIFFBASE_DROPS.len() + DIFFBASE_EXTRA.len());
+    assert!(DIFFBASE_EXTRA.contains(&("VICTORY_JOIN_PARTS", "1")));
+    assert!(DIFFBASE_EXTRA.contains(&("VICTORY_SLOT_WAIT", "1")));
     assert!(DIFFBASE_EXTRA.contains(&("VICTORY_CARD_RESERVE_BUDGETS", "1")));
     assert!(DIFFBASE_EXTRA.contains(&("VICTORY_HELPERS_ABOVE", "1")));
 }
@@ -374,5 +376,6 @@ fn the_diffbase_profile_gives_its_set_and_never_card_awake() {
             .iter()
             .all(|(k, v)| value(&env, k) == Some(OsString::from(v)))
     );
-    assert_eq!(value(&env, DIFFBASE_DROPS), None);
+    assert_eq!(value(&env, "VICTORY_CARD_AWAKE"), None);
+    assert_eq!(value(&env, "VICTORY_JOIN_PARTS"), Some(OsString::from("1")));
 }

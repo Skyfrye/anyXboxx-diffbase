@@ -73,7 +73,9 @@ pub fn current_path() -> Option<PathBuf> {
 /// Reads the file; `None` when it is missing or cannot be read as settings.
 pub fn load(path: &Path) -> Option<Stored> {
     let text = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&text).ok()
+    let mut stored: Stored = toml::from_str(&text).ok()?;
+    stored.options.features.migrate();
+    Some(stored)
 }
 
 /// Writes the file, creating its folder.
@@ -90,6 +92,32 @@ mod tests {
     use super::*;
     use crate::options::{Keyboard, Preset, WindowMode};
     use crate::output::Output;
+
+    /// What `tools/Find-Dlss.ps1 -Apply` writes to a file that had only a game folder: DLSS on,
+    /// DLAA, its model; the game folder kept.
+    #[test]
+    fn the_dlss_finders_settings_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let text = [
+            r"game_dir = 'D:\Games\Title'",
+            r"keep_open_after_launch = true",
+            r"",
+            r"[options.features]",
+            r"dlss = true",
+            r"dlss_dll = 'C:\Games\Other Game\nvngx_dlss.dll'",
+            r#"dlss_mode = "dlaa""#,
+        ]
+        .join("\r\n");
+        std::fs::write(&path, text).unwrap();
+        let stored = load(&path).expect("loads");
+        assert_eq!(stored.game_dir, r"D:\Games\Title");
+        let features = &stored.options.features;
+        assert!(features.dlss);
+        assert_eq!(features.dlss_dll, r"C:\Games\Other Game\nvngx_dlss.dll");
+        assert_eq!(features.dlss_mode, crate::features::DlssMode::Dlaa);
+        assert!(features.overlay, "the other features keep their defaults");
+    }
 
     fn sample() -> Settings {
         Settings {

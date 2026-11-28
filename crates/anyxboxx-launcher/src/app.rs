@@ -192,6 +192,17 @@ impl App {
             settings_path,
         };
         app.find_game_folder();
+        // DLSS without anyone looking for its model: on an NVIDIA card, the first time, the newest
+        // nvngx_dlss.dll a game installed turns DLSS on in DLAA (what was measured on this line).
+        let features = &mut app.settings.options.features;
+        if !features.dlss_searched && app.gpu == GpuVendor::Nvidia && features.dlss_dll.trim().is_empty() {
+            if let Some(model) = crate::dlss_find::find_model() {
+                features.dlss = true;
+                features.dlss_dll = model.display().to_string();
+                features.dlss_mode = crate::features::DlssMode::Dlaa;
+            }
+            features.dlss_searched = true;
+        }
         if app.settings.game_path().is_some() {
             app.start_verify();
         }

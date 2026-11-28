@@ -100,11 +100,30 @@ pub const DIFFBASE_EXTRA: &[(&str, &str)] = &[
     ("VICTORY_SHARE_PRELUDE", "1"),
     ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
     ("VICTORY_AMBIENT_SPECULAR", "1.5"),
+    // 2026-11-28 (nb3/ports ee79d815), the set played and measured that day on an RTX 5080 at
+    // 2560x1440: plants that blinked out for a frame (parts of submissions not joined), descriptor
+    // slots that ran out while walking (a recording thread waits for landings alone), the ray-traced
+    // sun shadow passes left out without a structure builder (no blocks of light; the open world's
+    // checkerboard pass idles by default), movie planes once a frame, textures up to 96% of the
+    // card's budget, big copies in 2 MiB pieces on bigger pools, and no memory-by-owner line (it
+    // stalled a frame every 10 s). Physical pages in 2 MiB sections need no switch (VICTORY_SECTION_MB,
+    // 2 by default): walks 0-2 frames of 150 ms or more where the stalls came in about half of them.
+    ("VICTORY_JOIN_PARTS", "1"),
+    ("VICTORY_SLOT_WAIT", "1"),
+    ("VICTORY_RT_SHADOW_TRACE", "0"),
+    ("VICTORY_MOVIE_PLANES", "1"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "96"),
+    ("VICTORY_WIDE_COPY", "1"),
+    ("VICTORY_THIN_THREADS", "12"),
+    ("VICTORY_UNDER_THREADS", "8"),
+    ("VICTORY_LAND_THREADS", "6"),
+    ("VICTORY_RAM_LINE", "0"),
 ];
 
-/// The switch [`DIFFBASE`] leaves out of [`TUNED`]: on NVIDIA the keep-awake loop halved the
-/// drawing queue.
-pub const DIFFBASE_DROPS: &str = "VICTORY_CARD_AWAKE";
+/// The switches [`DIFFBASE`] leaves out of [`TUNED`]: on NVIDIA the keep-awake loop halved the
+/// drawing queue; parts of submissions are not joined (`VICTORY_JOIN_PARTS` 1 in
+/// [`DIFFBASE_EXTRA`], not 8).
+pub const DIFFBASE_DROPS: &[&str] = &["VICTORY_CARD_AWAKE", "VICTORY_JOIN_PARTS"];
 
 /// This line's NVIDIA set: [`TUNED`] without [`DIFFBASE_DROPS`], then [`DIFFBASE_EXTRA`] (a test
 /// checks it is exactly that). Kept in sync with `crates/anyxboxx-launcher/profiles.toml`
@@ -123,7 +142,6 @@ pub const DIFFBASE: &[(&str, &str)] = &[
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_PLACED_ORDER", "1"),
     ("VICTORY_CARD_RESERVE_BUDGETS", "1"),
@@ -139,6 +157,16 @@ pub const DIFFBASE: &[(&str, &str)] = &[
     ("VICTORY_SHARE_PRELUDE", "1"),
     ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
     ("VICTORY_AMBIENT_SPECULAR", "1.5"),
+    ("VICTORY_JOIN_PARTS", "1"),
+    ("VICTORY_SLOT_WAIT", "1"),
+    ("VICTORY_RT_SHADOW_TRACE", "0"),
+    ("VICTORY_MOVIE_PLANES", "1"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "96"),
+    ("VICTORY_WIDE_COPY", "1"),
+    ("VICTORY_THIN_THREADS", "12"),
+    ("VICTORY_UNDER_THREADS", "8"),
+    ("VICTORY_LAND_THREADS", "6"),
+    ("VICTORY_RAM_LINE", "0"),
 ];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`. Draw-data windows

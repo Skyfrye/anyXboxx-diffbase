@@ -12,6 +12,15 @@ fn get<'a>(pairs: &'a [Pair], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
+/// The options' own variables: without those of the features (which always say the eyes' bound
+/// and the confetti fix, on or off, over the NVIDIA profile's values).
+fn own(pairs: Vec<Pair>) -> Vec<Pair> {
+    pairs
+        .into_iter()
+        .filter(|(k, _)| !crate::features::FEATURE_NAMES.contains(&k.as_str()))
+        .collect()
+}
+
 /// Without features, the options' own variables only.
 fn plain() -> LaunchOptions {
     LaunchOptions {
@@ -32,18 +41,20 @@ fn the_defaults_draw_native_at_the_screen_size_with_the_overlay() {
             (output::OUTPUT.to_string(), "2560x1440".to_string()),
             (output::RENDER_SCALE.to_string(), "1.0".to_string()),
             (crate::features::PANEL.to_string(), "1".to_string()),
+            (crate::features::AMBIENT_SPECULAR.to_string(), "1.5".to_string()),
+            (crate::features::FIRST_UPLOAD_FRONT.to_string(), "1".to_string()),
         ]
     );
 }
 
 #[test]
 fn no_known_screen_and_no_size_means_no_render_scale() {
-    assert!(plain().env_pairs(None).is_empty());
+    assert!(own(plain().env_pairs(None)).is_empty());
     let title = LaunchOptions {
         output: Output::TitleDefault,
         ..plain()
     };
-    assert!(title.env_pairs(SCREEN).is_empty());
+    assert!(own(title.env_pairs(SCREEN)).is_empty());
     let upscaled = LaunchOptions {
         native_render: false,
         ..plain()
@@ -80,7 +91,7 @@ fn auto_a_is_the_cli_s_key_script() {
         ..plain()
     };
     assert_eq!(
-        options.env_pairs(SCREEN),
+        own(options.env_pairs(SCREEN)),
         vec![(KEYS.to_string(), anyxboxx::run::auto_a_keys())]
     );
     assert!(!LaunchOptions::default().auto_a);
@@ -96,10 +107,10 @@ fn the_features_come_last() {
         ..LaunchOptions::default()
     };
     let pairs = options.env_pairs(SCREEN);
-    assert_eq!(
-        pairs.last().map(|(k, _)| k.as_str()),
-        Some(crate::features::BVH_BUILDER)
-    );
+    let feature = |k: &str| crate::features::FEATURE_NAMES.contains(&k);
+    let first = pairs.iter().position(|(k, _)| feature(k)).expect("features");
+    assert!(pairs[first..].iter().all(|(k, _)| feature(k)), "{pairs:?}");
+    assert_eq!(get(&pairs, crate::features::BVH_BUILDER), Some("1"));
 }
 
 #[test]

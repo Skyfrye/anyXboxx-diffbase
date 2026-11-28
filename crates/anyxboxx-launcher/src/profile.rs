@@ -316,7 +316,8 @@ mod tests {
         );
         let nvidia = embedded().by_id("windows-nvidia").expect("profile").clone();
         assert_eq!(nvidia.status, Status::Measured);
-        assert!(!nvidia.env.contains_key(anyxboxx::run::DIFFBASE_DROPS));
+        assert!(!nvidia.env.contains_key("VICTORY_CARD_AWAKE"));
+        assert_eq!(nvidia.env.get("VICTORY_JOIN_PARTS").map(String::as_str), Some("1"));
     }
 
     #[test]

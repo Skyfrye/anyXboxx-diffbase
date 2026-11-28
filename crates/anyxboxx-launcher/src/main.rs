@@ -22,6 +22,7 @@ mod bar;
 mod cache;
 mod cover;
 mod detached;
+mod dlss_find;
 mod env;
 mod features;
 mod format;

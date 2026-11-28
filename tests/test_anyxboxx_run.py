@@ -73,13 +73,14 @@ def test_the_linux_table_is_the_tuned_set_then_the_linux_additions():
 
 def test_the_diffbase_table_is_the_tuned_set_without_card_awake_then_its_additions():
     extra = rust_table("DIFFBASE_EXTRA")
-    tuned = [(k, v) for k, v in play_settings() if k != "VICTORY_CARD_AWAKE"]
+    tuned = [(k, v) for k, v in play_settings() if k not in ("VICTORY_CARD_AWAKE", "VICTORY_JOIN_PARTS")]
     assert rust_table("DIFFBASE") == tuned + extra
     assert dict(extra) == {
         "VICTORY_PLACED_ORDER": "1", "VICTORY_CARD_RESERVE_BUDGETS": "1", "VICTORY_CARD_BUFFERS_MB": "1536",
         "VICTORY_CARD_WINDOWS_MB": "1024", "VICTORY_CARD_BUFFERS_MIN_KB": "64", "VICTORY_RESIDENCY": "1",
         "VICTORY_BACKGROUND_CORES": "1", "VICTORY_LANE_CORE": "1", "VICTORY_HELPERS_ABOVE": "1",
-        "VICTORY_PORT_JOURNAL": "1", "VICTORY_PLACED_SOURCE": "1", "VICTORY_SHARE_PRELUDE": "1", "VICTORY_FIRST_UPLOAD_FRONT": "1", "VICTORY_AMBIENT_SPECULAR": "1.5"}
+        "VICTORY_PORT_JOURNAL": "1", "VICTORY_PLACED_SOURCE": "1", "VICTORY_SHARE_PRELUDE": "1", "VICTORY_FIRST_UPLOAD_FRONT": "1", "VICTORY_AMBIENT_SPECULAR": "1.5",
+        "VICTORY_JOIN_PARTS": "1", "VICTORY_SLOT_WAIT": "1", "VICTORY_RT_SHADOW_TRACE": "0", "VICTORY_MOVIE_PLANES": "1", "VICTORY_TEXTURE_ROOM_PERCENT": "96", "VICTORY_WIDE_COPY": "1", "VICTORY_THIN_THREADS": "12", "VICTORY_UNDER_THREADS": "8", "VICTORY_LAND_THREADS": "6", "VICTORY_RAM_LINE": "0"}
 
 
 def test_the_quality_set_names_only_switches_of_this_base():

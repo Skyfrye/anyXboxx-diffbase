@@ -9,7 +9,7 @@ This repository contains no game files, no game code, no keys and no console or 
 ![The launcher's Home page](docs/images/launcher-home.png)
 
 > [!NOTE]
-> **Where we are (2026-11-27, evening).** The first cutscene runs at about 25 fps in most seconds at native 2560x1440 on an RTX 5080, up from about 10 fps on the combined base, with dips at its scene cuts. Its frames are steadier: in the same shot, 5% of frames take over 50 ms, against 12% in the morning's build. With ray tracing on, it runs at about 14 fps, up from about 6. The open world (a save at the docks) runs at about 20-25 fps, with texture pop-in, one-frame texture swaps and dark blocks on the water still to fix.
+> **Where we are (2026-11-28).** At native 2560x1440 on an RTX 5080 the first cutscene runs at about 23 fps (median of 5-second windows; 26.5 fps median frame time), and the open world (a save at the docks, walking) at about 19-21 fps. The open world's stall bursts are fixed: frames of half a second to a second, in bursts of 20-40 s, came in about half of the walks. Walks now have 0-2 frames of 150 ms or more. Also fixed today: the banded (posterized) picture in about half of the runs, the boxed sun-shadow edges, plants and trees blinking out for a frame, and the intro video's colour-only frames. DLAA (NVIDIA DLSS at native resolution) replaces the game's own anti-aliasing and its smear on swaying trees if you point the launcher at an `nvngx_dlss.dll` you already have (`tools\Find-Dlss.ps1` finds one). **Testers welcome:** see [Testing this build](#testing-this-build).
 
 ## Measured gains
 
@@ -28,7 +28,20 @@ Setup: first cutscene, 2560x1440 native (`VICTORY_OUTPUT=2560x1440`, `VICTORY_RE
 - **Ray tracing on** (`VICTORY_BVH_BUILDER=1`, correct indoor lighting): about 14 fps, up from about 6.
 - **Steadier frames**: the memory-by-owner line walked the process heap under its lock on the submitting thread, one 300-460 ms frame every 10 s. It no longer does. In the cell-window shot, frames over 50 ms fell from 11.9% to 5.1%.
 - **Scene cuts** still stall for 240-570 ms, and how many land in the measured span varies from run to run: that is what the "fps over the scene" and "Low" columns of the last row show, not the steady shots.
-- **Caveats**: each build was measured once, on about 2 minutes of the same cutscene, on one machine. The open world has not been measured with this line yet. The game caps itself at 30 fps.
+- **Caveats**: each build was measured once, on about 2 minutes of the same cutscene, on one machine. The game caps itself at 30 fps.
+
+**2026-11-28, this line's set** (same machine; the first cutscene from 70 s, and a scripted open-world walk from the docks save; fps from the game's frame counter in 5-second windows, long frames from the frame-time log):
+
+| Run | Median fps | Low window | Frames of 150 ms or more |
+|---|---|---|---|
+| First cutscene | 23.3 | 19.4 | 2 |
+| First cutscene, DLAA | 22.0 | 20.0 | 2 |
+| Open-world walk (3 runs) | 19.3-20.8 | 17.3-19.0 | 0-2 per walk |
+| Open-world walk, DLAA | 19.0 | 17.8 | 0 |
+
+- **Stall bursts fixed** (`VICTORY_SECTION_MB`, 2 by default): the game's physical memory is now made of 2 MiB sections instead of one 6.1 GiB section. Windows' large-page worker walked every view of that one section under its lock. The game maps it 64 KiB at a time, so there were about 100,000 views, and every page remap waited 30-100 times longer, in bursts. Before the fix about half of the walks had 20-116 frames of 150 ms or more. From Marvisak/VIctory #3177 (kernel trace by RyanCase94).
+- **Picture**: static samplers in a kept order (the banded picture, which came from a pipeline cached in another run with another sampler order), the open world's checkerboard sun-shadow trace idle without a ray-tracing structure (boxed shadow edges), submission parts not joined (`VICTORY_JOIN_PARTS=1`: blinking plants), movie planes uploaded once a frame (the intro video).
+- **Smaller fixes**: presents shown at once on G-SYNC/FreeSync screens (`VICTORY_TEARING`, on unless `0`), descriptor slots given back after split submissions, a texture copied while the game released it, NaN colours made 0 behind a switch (`VICTORY_NAN_SCRUB=1`, off).
 
 ## Requirements
 
@@ -37,7 +50,7 @@ Setup: first cutscene, 2560x1440 native (`VICTORY_OUTPUT=2560x1440`, `VICTORY_RE
 - 32 GB of RAM: the game uses about 30 GB. Keep more than 30 GB free on the system drive, because the shader cache grows as you play.
 - Your own legally obtained copy of the Xbox Series 1.0.2.1 build: a folder that contains `game_scarlett_master.exe`. It is not provided.
 - [Git](https://git-scm.com/), [Rust through rustup](https://rustup.rs/), and Visual Studio 2022 or 2026 Build Tools with the "Desktop development with C++" workload. VIctory is built from source the first time you play.
-- Optional, for DLSS: an `nvngx_dlss.dll` that you already have from another game. It is never shipped here.
+- Optional, for DLSS/DLAA: an `nvngx_dlss.dll` that you already have from another game (version 310.5 or later for DLSS 4.5's preset M). It is never shipped here. `tools\Find-Dlss.ps1` finds the newest one on your PC and, with `-Apply`, sets it in the launcher.
 
 ## Build and run
 
@@ -67,6 +80,8 @@ cargo build --release -p anyxboxx
 ```
 
 `--profile diffbase` gives VIctory this line's measured set, the same one the launcher uses on NVIDIA. Without `--profile`, `anyxboxx run` uses VIctory's own `play.ps1` set. `VICTORY_OUTPUT` takes only the title's own sizes: 1280x720, 1664x936, 1920x1080, 2560x1440 and 3840x2160. More options are in [docs/running-gta6.md](docs/running-gta6.md).
+
+For DLAA add `--override VICTORY_DLSS=1 --override VICTORY_DLSS_MODE=dlaa --override VICTORY_DLSS_DLL=<path of an nvngx_dlss.dll>` (`tools\Find-Dlss.ps1` prints the newest one on your PC).
 
 ## The launcher
 
@@ -123,17 +138,30 @@ The engine is `third_party/victory`:
 
 Every source and its author is credited in [THIRD_PARTY.md](THIRD_PARTY.md).
 
+## Testing this build
+
+**Easiest (no build tools):** download `AnyXboxX-diffbase-2026-11-28.zip` from the [latest release](https://github.com/Skyfrye/anyXboxx-diffbase/releases/latest), extract it anywhere, and run `anyxboxx-launcher.exe`. The zip holds the launcher and the engine (`victory.exe`) built from this commit, so nothing is compiled on your PC.
+
+1. In the launcher, pick your game folder (the one with `game_scarlett_master.exe`) and press Play. On NVIDIA it uses this line's measured set. For an 8 or 12 GB card, pick the matching card preset on the Play page; those presets are not measured yet.
+2. DLSS (DLAA) turns itself on: on an NVIDIA card, the first start looks for an `nvngx_dlss.dll` that a PC game installed (Steam, Epic, Xbox app, EA, GOG, Ubisoft, Battle.net) and uses the newest. If none is found, the game's own anti-aliasing runs. You can change or turn it off in the launcher's features. `tools\Find-Dlss.ps1` does the same from a terminal.
+3. The first start translates the shaders (about 1-2 minutes with 16 threads) before the game starts, and the first sessions build pipelines, so the first minutes of each new place may stutter once.
+4. Play the first cutscene and walk around the open world. Please report, with your GPU, VRAM, RAM and the game's logs (the `logs` folder next to the launcher, else `%LOCALAPPDATA%\AnyXboxX-diffbase\logs`):
+   - stalls of half a second or more, and when they come;
+   - picture faults: black or masked faces, banding, boxed shadows, blinking plants, textures that swap or come late;
+   - the fps the overlay (F3) shows in the cutscene and in the open world.
+
+From source: start the launcher as in [Build and run](#build-and-run); it builds VIctory the first time.
+
 ## Known issues
 
-- The intro video sometimes shows frames in colour only. A fix exists (`VICTORY_MOVIE_PLANES=1`) but costs the submitting thread 2-3 ms a frame and stalls the first cutscene's cuts, so it is off until it copies only the planes that changed.
-- Textures sometimes swap to another image, or show noise, for a single frame, and some appear late (pop-in).
-- In the open world, dark rectangular blocks show on the water.
-- Scene cuts in the first cutscene stall for 240-570 ms while their pipelines are made.
-- Some interiors show blocky bands.
+- Textures sometimes swap to another image, or show noise, for a single frame, and some appear late (pop-in), most in the open world when the card's memory is full.
+- Scene cuts in the first cutscene can stall while their pipelines are made, mostly in the first runs.
+- Faces have turned to black masks in a few runs; not seen with this set's switches, still watched.
+- Shadow edges can flicker by a tile while the camera moves (the sun-shadow tiles without ray tracing).
 - The game caps itself at 30 fps.
-- The game uses about 30 GB of RAM.
-- The first run is slow while the shaders are translated.
-- DLSS has not been measured in game yet.
+- The game uses about 30 GB of RAM: with 32 GB, close other programs.
+- The first run, and the first after an update of the translator, is slow while the shaders are translated.
+- DLSS needs your own `nvngx_dlss.dll`; it is never shipped here.
 
 ## Repository checks
 
