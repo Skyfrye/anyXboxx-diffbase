@@ -30,6 +30,10 @@ pub(super) fn own() -> bool {
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
+/// The bytes of one pair in a submission's memory: offset (bit 0: three
+/// ways, `crate::shadow::three_way`), word, and the word as it was.
+const PAIR: usize = 12;
+
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
@@ -69,8 +73,21 @@ RWByteAddressBuffer card : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= count) return;
-    uint2 p = pairs.Load2(at + id.x * 8u);
-    card.Store(p.x, p.y);
+    // offset (bit 0: three ways), the word, and the word the CPU's side held
+    // before it (`crate::shadow::three_way`): of such a word only the bytes the
+    // card still holds as they were take the title's, and a byte a flight's
+    // shader wrote since stays.
+    uint3 p = pairs.Load3(at + id.x * 12u);
+    uint o = p.x & ~3u;
+    if ((p.x & 1u) == 0u) {
+        card.Store(o, p.y);
+    } else {
+        uint now = card.Load(o);
+        uint d = now ^ p.z;
+        uint keep = ((d & 0xffu) != 0u ? 0xffu : 0u) | ((d & 0xff00u) != 0u ? 0xff00u : 0u)
+            | ((d & 0xff0000u) != 0u ? 0xff0000u : 0u) | ((d & 0xff000000u) != 0u ? 0xff000000u : 0u);
+        card.Store(o, (now & keep) | (p.y & ~keep));
+    }
 }
 "#;
 
@@ -175,8 +192,9 @@ pub(super) fn give_back(memory: Memory) {
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
-/// microseconds of taking them out of the CPU sides.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// microseconds of taking them out of the CPU sides, copies whose buffer
+/// another copy named, words stored three ways.
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
@@ -196,32 +214,70 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
+/// A piece of [`take`]'s work: runs of a copy's CPU side (where it is, the
+/// runs, where their pairs go), or words that go in three ways (and where).
+enum Work<'a> {
+    Runs(usize, &'a [(usize, usize)], usize),
+    Three(&'a [[u32; 3]], usize),
+}
+
+/// The three-way words of one copy that one send took, a list each: as one
+/// list if two hold the same word (a page merged twice before the send),
+/// each word once with the first's word before and the last's title word.
+/// Two pairs of one word in one dispatch would race.
+fn three_once(lists: Vec<std::sync::Arc<[[u32; 3]]>>) -> Vec<std::sync::Arc<[[u32; 3]]>> {
+    if lists.len() < 2 {
+        return lists;
+    }
+    let mut spans: Vec<(u32, u32)> = lists.iter().filter(|l| !l.is_empty()).map(|l| (l[0][0], l[l.len() - 1][0])).collect();
+    spans.sort_unstable();
+    if spans.windows(2).all(|w| w[0].1 < w[1].0) {
+        return lists;
+    }
+    // In the order noted, so that of one word the first is the earliest.
+    let mut all: Vec<[u32; 3]> = lists.iter().flat_map(|l| l.iter().copied()).collect();
+    all.sort_by_key(|w| w[0]);
+    let mut out: Vec<[u32; 3]> = Vec::with_capacity(all.len());
+    for w in all {
+        match out.last_mut() {
+            Some(last) if last[0] == w[0] => last[1] = w[1],
+            _ => out.push(w),
+        }
+    }
+    vec![out.into()]
+}
+
+/// Takes what `dirty` sends up out of the CPU sides, and the words that send
+/// `sent_as` takes three ways (`crate::shadow::three_way`).
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)], sent_as: u64) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    // The words that go in three ways, by copy: pairs, behind its runs'.
+    let three: Vec<Vec<std::sync::Arc<[[u32; 3]]>>> =
+        dirty.iter().map(|(shadow, _)| three_once(shadow.taken_three(sent_as))).collect();
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    for ((_, ranges), three) in dirty.iter().zip(&three) {
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
             at += ((b - a) as u64).next_multiple_of(16);
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        let words: usize =
+            ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum::<usize>() + three.iter().map(|l| l.len()).sum::<usize>();
         copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+        at += (words as u64 * PAIR as u64).next_multiple_of(16);
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    let mut work: Vec<Work<'_>> = Vec::new();
+    for (((shadow, ranges), copy), three) in dirty.iter().zip(&copies).zip(&three) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
         // (80,000 runs of some words a frame: in pieces of work.)
@@ -229,26 +285,38 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+                work.push(Work::Runs(from, ranges, to));
+                to += words * PAIR;
             }
         }
+        for list in three {
+            work.push(Work::Three(list, to));
+            to += list.len() * PAIR;
+        }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+    let one = |i: usize| match work[i] {
+        Work::Runs(from, ranges, to) => {
+            let mut to = to as *mut [u32; 3];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write_unaligned([offset as u32, word, 0]);
+                        to = to.add(1);
+                    }
                 }
             }
+        }
+        Work::Three(list, to) => {
+            // SAFETY: inside the memory, which has room for them, behind
+            // the copy's other pairs (pairs and the list are both 12 bytes
+            // a word).
+            unsafe { std::ptr::copy_nonoverlapping(list.as_ptr().cast::<u8>(), to as *mut u8, list.len() * PAIR) };
+            STATS[5].fetch_add(list.len() as u64, Ordering::Relaxed);
         }
     };
     crate::land::each_under(work.len(), &one);
@@ -280,25 +348,56 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        // States and transitions are a buffer's, once each, whatever copies
+        // name it: per copy, a buffer two copies named got the same transition
+        // twice in one barrier call (the second from a state it had left), and
+        // a copy without pairs went from `COPY_DEST` to a read state while the
+        // other had made the buffer an unordered-access one. (How often a
+        // buffer comes twice: [`STATS`]' last, logged with the sends.)
+        struct Buffer<'a> {
+            buffer: &'a ID3D12Resource,
+            /// Copied into ([`D3D12_RESOURCE_STATE_COPY_DEST`]) or looked at.
+            dest: bool,
+            pairs: bool,
+            /// A copy with a "before" (hashed after the sends) sent something.
+            hashed: bool,
+        }
+        let mut buffers: Vec<Buffer<'_>> = Vec::new();
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            let raw = shadow.buffer.as_raw();
+            let at = match buffers.iter().position(|b| b.buffer.as_raw() == raw) {
+                Some(at) => {
+                    STATS[4].fetch_add(1, Ordering::Relaxed);
+                    at
+                }
+                None => {
+                    buffers.push(Buffer { buffer: &shadow.buffer, dest: false, pairs: false, hashed: false });
+                    buffers.len() - 1
+                }
+            };
+            let b = &mut buffers[at];
+            b.dest |= looked(shadow) || !copy.runs.is_empty();
+            b.pairs |= copy.pairs.1 > 0;
+            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            b.hashed |= hashed && (!copy.runs.is_empty() || copy.pairs.1 > 0);
+        }
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for b in &buffers {
+            let mut state = b.dest.then_some(dest);
+            if b.pairs {
                 if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+                    first.push(transition(b.buffer, was, write));
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
-                && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+                && b.hashed
             {
-                last.push(transition(&shadow.buffer, was, read));
+                last.push(transition(b.buffer, was, read));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -319,7 +418,7 @@ impl Own {
                     let mut done = 0;
                     while done < words {
                         let n = (words - done).min(MOST);
-                        let constants = [at as u32 + done * 8, n];
+                        let constants = [at as u32 + done * PAIR as u32, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
                         done += n;

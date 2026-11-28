@@ -128,6 +128,10 @@ struct Card {
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<SentRuns>,
+    /// With [`three_way`]: the words the title changed where flights' shaders
+    /// may be writing, still to go up and sent (with the number of the send
+    /// that took them, as `sent`). Locked inside `dirty`'s lock.
+    three: Mutex<Three>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
     /// The copy this is part of, once it is registered ([`note_carded`]):
@@ -419,6 +423,69 @@ fn note_carded(shadow: &Arc<Shadow>) {
     if card.touched.load(Ordering::Acquire) {
         TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
     }
+}
+
+/// Of a copy in the card's memory, the words the title changed where
+/// flights' shaders may be writing ([`three_way`]): a page part's in a list
+/// each, as (offset in the copy with bit 0 set, the title's word, the word the
+/// CPU's side held before), in order of offset.
+#[derive(Default)]
+struct Three {
+    /// Not taken by a send yet.
+    pending: Vec<Arc<[[u32; 3]]>>,
+    /// Taken, with the number of the send that took them, until every fetch
+    /// still to be merged came after it.
+    sent: Vec<(u64, Arc<[[u32; 3]]>)>,
+}
+
+impl Three {
+    /// As (offset, before, title's) and in order of offset, the words in
+    /// `[from, to)` still to go up or sent after send `number`: where a fetch
+    /// sent after that send may hold either.
+    fn near(&self, number: u64, from: usize, to: usize) -> Vec<(usize, u32, u32)> {
+        let mut out = Vec::new();
+        let lists = self.pending.iter().chain(self.sent.iter().filter(|s| s.0 > number).map(|s| &s.1));
+        for list in lists {
+            let first = list.partition_point(|w| (w[0] & !3) as usize + 4 <= from);
+            out.extend(list[first..].iter().take_while(|w| ((w[0] & !3) as usize) < to).map(|w| ((w[0] & !3) as usize, w[2], w[1])));
+        }
+        out.sort_by_key(|w| w.0);
+        out
+    }
+}
+
+/// Of a fetched piece `[lo, hi)` of a copy in the card's memory, and the words
+/// of `near` ([`Three::near`]): the words, which a landing leaves alone, and of
+/// them the bytes the fetch (`fetched` of an offset) holds neither as the
+/// CPU's side held them before nor as the title put them: a flight's shader
+/// wrote those, and they are landed as a settle would have (`three_way`).
+/// Both in order, joined.
+fn three_split(near: &[(usize, u32, u32)], lo: usize, hi: usize, fetched: impl Fn(usize) -> u8) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let push = |list: &mut Vec<(usize, usize)>, (a, b): (usize, usize)| match list.last_mut() {
+        Some(last) if last.1 >= a => last.1 = last.1.max(b),
+        _ => list.push((a, b)),
+    };
+    let (mut skip, mut land) = (Vec::new(), Vec::new());
+    let mut i = near.partition_point(|w| w.0 + 4 <= lo);
+    while i < near.len() && near[i].0 < hi {
+        let o = near[i].0;
+        let j = i + near[i..].iter().take_while(|w| w.0 == o).count();
+        push(&mut skip, (o.max(lo), (o + 4).min(hi)));
+        for b in 0..4 {
+            let at = o + b;
+            if at < lo || at >= hi {
+                continue;
+            }
+            let f = fetched(at);
+            let byte = |w: u32| (w >> (8 * b)) as u8;
+            if !near[i..j].iter().any(|&(_, before, title)| f == byte(before) || f == byte(title)) {
+                push(&mut land, (at, at + 1));
+            }
+        }
+        i = j;
+    }
+    THREE_STATS[1].fetch_add(land.iter().map(|r| (r.1 - r.0) as u64).sum(), Ordering::Relaxed);
+    (skip, land)
 }
 
 impl Card {
@@ -759,15 +826,24 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = joined(std::mem::take(&mut *dirty));
+                let mut words = false;
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
+                    // The words to go in three ways ([`three_way`]), with the
+                    // same number (`Shadow::taken_three`).
+                    let mut three = c.three.lock().unwrap_or_else(|e| e.into_inner());
+                    three.sent.retain(|s| s.0 > fetched);
+                    let pending = std::mem::take(&mut three.pending);
+                    words = !pending.is_empty();
+                    three.sent.extend(pending.into_iter().map(|w| (sent_as, w)));
                 }
-                ranges
+                (ranges, words)
             })
             .unwrap_or_default();
-        if !ranges.is_empty() {
+        let (ranges, words) = ranges;
+        if !ranges.is_empty() || words {
             out.push((shadow, ranges));
         }
     }
@@ -2433,6 +2509,10 @@ pub(crate) fn stale_why() -> &'static str {
 /// 6 comparing and putting in. Then 7 (unused), 8 stale pages, 9 calls.
 pub(crate) static UNDER_NS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
+/// Since the last frame line ([`three_way`]): words noted to go in three ways,
+/// and bytes of them a fetch found a shader had written, landed.
+pub(crate) static THREE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn under_ns(i: usize, since: std::time::Instant) -> std::time::Instant {
     let now = std::time::Instant::now();
     UNDER_NS[i].fetch_add((now - since).as_nanos() as u64, Ordering::Relaxed);
@@ -2660,17 +2740,136 @@ fn under_fused() -> bool {
     crate::toggled!("VICTORY_UNDER_FUSED")
 }
 
+/// Whether a copy in the card's memory of `len` bytes that the title wrote
+/// where flights' shaders may be writing is settled (the flights land first)
+/// instead of having the title's bytes merged in beside theirs
+/// (`VICTORY_MERGE_SETTLE`: 1 every such copy, 2 those under 4 MiB, the small
+/// title buffers that `VICTORY_CARD_BUFFERS_MIN_KB` puts on the card; off by
+/// default). In a diagnostics build it can be one of `VICTORY_AB`'s switches
+/// (as 1).
+///
+/// Plants and trees blinked out for a frame at a time where they stood with
+/// the merge (2026-11-28, the docks, one run, the switch every 15 s: 48% of
+/// frames with blips merging, 1% settling, as many frames in both).
+fn merge_settles(len: u64) -> bool {
+    let mode = merge_settle_mode();
+    #[cfg(feature = "diagnostics")]
+    let mode = crate::ab::pick("VICTORY_MERGE_SETTLE").map_or(mode, |on| if on { 1 } else { 0 });
+    match mode {
+        1 => true,
+        2 => len < 4 << 20,
+        _ => false,
+    }
+}
+
+/// Diagnostics: copies in the card's memory merged under flights' writes:
+/// by copy, (start, length, pages, bytes), logged every 5 s, the most merged
+/// first.
+#[cfg(feature = "diagnostics")]
+static MERGES: Mutex<(u64, Option<std::collections::HashMap<u64, (u64, u64, u64, u64)>>)> = Mutex::new((0, None));
+
+#[cfg(feature = "diagnostics")]
+fn note_merge(copy: &Shadow, pages: u64, bytes: u64) {
+    let mut merges = MERGES.lock().unwrap_or_else(|e| e.into_inner());
+    let e = merges.1.get_or_insert_with(Default::default).entry(copy.id).or_insert((copy.start, copy.len, 0, 0));
+    e.2 += pages;
+    e.3 += bytes;
+    let now = crate::host::now_ms();
+    if now < merges.0 + 5000 {
+        return;
+    }
+    merges.0 = now;
+    let mut all: Vec<(u64, u64, u64, u64)> = merges.1.take().unwrap_or_default().into_values().collect();
+    all.sort_by_key(|e| std::cmp::Reverse(e.2));
+    let total: u64 = all.iter().map(|e| e.2).sum();
+    let top: Vec<String> = all.iter().take(12).map(|e| format!("{:#x}+{:#x}: {} pages {} KB", e.0, e.1, e.2, e.3 >> 10)).collect();
+    tracing::info!("card copies merged under flights' writes in 5 s: {} copies, {total} pages; {}", all.len(), top.join("; "));
+}
+
+fn merge_settle_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_MERGE_SETTLE").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
+}
+
+/// Diagnostics of [`merge_settles`] (`VICTORY_MERGE_SETTLE=3`, or
+/// `VICTORY_MERGE_WAIT` in `VICTORY_AB`): a copy in the card's memory is merged
+/// as without it, and then settled all the same. Whether the merge's bytes or
+/// the wait for the landing is what the blinking comes with.
+fn merge_waits() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MERGE_WAIT") {
+        return on;
+    }
+    merge_settle_mode() == 3
+}
+
+/// Whether the title's bytes that go in under shaders' writes, of copies in
+/// the card's memory, go in three ways (`VICTORY_THREE_WAY=1`, with
+/// [`crate::host::words_under`] and [`relay`]; off by default, as before).
+///
+/// A flight's shaders may be writing a copy whose title memory the title
+/// wrote since: the title's bytes go in beside the flight's writes
+/// ([`Shadow::merge_under_writes`]) instead of the flight being waited for
+/// (a settle). For a byte both wrote the two differ: settled, the landing
+/// comes first and puts the shader's byte into title memory and the CPU's
+/// side, and the title's byte, the same as the CPU's side then, does not go
+/// up; merged, the title's byte went up behind the flight and the landing
+/// left it alone. Plants and trees blinked out for a frame at a time where
+/// they stood (2026-11-28, the docks, one run, settling instead every 15 s:
+/// 48% of frames with blips merging, 1% settling; but settling took the
+/// first scene from 26 to 16 fps).
+///
+/// Three ways: each word the title changed goes up with the word the CPU's
+/// side held before it, and on the card only the bytes that the card still
+/// holds as they were take the title's (a byte a flight's shader wrote stays);
+/// and a landing of a fetch the word may not have reached yet lands the bytes
+/// the fetch holds neither as they were nor as the title put them
+/// ([`three_split`]): those a shader wrote. What a settle makes of the bytes,
+/// without the wait. (It also keeps the bytes of a word that a shader wrote
+/// beside the title's, which whole words put back.)
+pub(crate) fn three_way() -> bool {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (can, on) = *ON.get_or_init(|| {
+        let can = crate::host::words_under() && relay();
+        (can, can && std::env::var_os("VICTORY_THREE_WAY").is_some_and(|v| v == "1"))
+    });
+    // (A diagnostics build may switch it in a run, `VICTORY_AB`: the words
+    // noted go up and are looked at by the landings either way.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(picked) = crate::ab::pick("VICTORY_THREE_WAY") {
+        return can && picked;
+    }
+    let _ = can;
+    on
+}
+
 /// [`word_runs`], and every 32-byte block of `held` in which a word differs
 /// takes `title`'s bytes (the words of the tail that differ, one by one):
-/// `held` is `title` afterwards.
-fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+/// `held` is `title` afterwards. With `three`, every word that differs is
+/// noted there first ([`note_word`], [`three_way`]).
+fn word_runs_put(at: usize, title: &[u8], held: &mut [u8], three: Option<&mut Vec<[u32; 3]>>) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
-        return unsafe { word_runs_put_avx2(title, held) };
+        return unsafe { word_runs_put_avx2(title, held, three) };
     }
     let runs = dword_runs(at, title, held, 0);
+    let mut three = three;
     for &(r, m) in &runs {
+        if let Some(three) = three.as_deref_mut() {
+            let mut w = r;
+            while w + 4 <= r + m {
+                if (at + w).is_multiple_of(4) {
+                    note_word(three, w, &title[w..w + 4], &held[w..w + 4]);
+                }
+                w += 4;
+            }
+        }
         held[r..r + m].copy_from_slice(&title[r..r + m]);
     }
     runs
@@ -2680,7 +2879,7 @@ fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)
 /// AVX2, and two slices of one length, whole words.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8], mut three: Option<&mut Vec<[u32; 3]>>) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
@@ -2699,6 +2898,18 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
                 let old = _mm256_loadu_si256(held.as_ptr().add(at).cast());
                 let block = !_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(now, old))) as u8;
                 if block != 0 {
+                    // The words of the block that differ, before the block
+                    // goes in ([`three_way`]).
+                    if let Some(three) = three.as_deref_mut() {
+                        let mut words = block;
+                        while words != 0 {
+                            let w = words.trailing_zeros() as usize;
+                            words &= words - 1;
+                            let o = at + 4 * w;
+                            let word = |s: &[u8]| u32::from_le_bytes([s[o], s[o + 1], s[o + 2], s[o + 3]]);
+                            three.push([o as u32, word(title), word(held)]);
+                        }
+                    }
                     _mm256_storeu_si256(held.as_mut_ptr().add(at).cast(), now);
                 }
                 differ |= u64::from(block) << (8 * k);
@@ -2717,12 +2928,25 @@ unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize
     }
     while i + 4 <= n {
         if title[i..i + 4] != held[i..i + 4] {
+            if let Some(three) = three.as_deref_mut() {
+                note_word(three, i, &title[i..i + 4], &held[i..i + 4]);
+            }
             held[i..i + 4].copy_from_slice(&title[i..i + 4]);
             push(i, 4);
         }
         i += 4;
     }
     runs
+}
+
+/// A word at `w` that the title holds as `now` and the copy as `old`: noted
+/// in `three` as (`w`, the title's word, the copy's) if they differ
+/// ([`three_way`]).
+fn note_word(three: &mut Vec<[u32; 3]>, w: usize, now: &[u8], old: &[u8]) {
+    if now != old {
+        let word = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        three.push([w as u32, word(now), word(old)]);
+    }
 }
 
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
@@ -2815,7 +3039,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, note_word, put_changed, word_runs, word_runs_put};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3010,9 +3234,18 @@ mod merge_tests {
             }
             let want = word_runs(0, &title, &held);
             let mut merged = held.clone();
-            let runs = word_runs_put(0, &title, &mut merged);
+            let mut three = Vec::new();
+            let runs = word_runs_put(0, &title, &mut merged, Some(&mut three));
             assert_eq!(runs, want, "round {round}");
             assert_eq!(merged, title, "round {round}");
+            // Every word that differs, with the title's word and the copy's
+            // (`three_way`), as a word-by-word look finds them.
+            let mut want_three = Vec::new();
+            for w in (0..n / 4 * 4).step_by(4) {
+                note_word(&mut want_three, w, &title[w..w + 4], &held[w..w + 4]);
+            }
+            three.sort_unstable();
+            assert_eq!(three, want_three, "round {round}");
             // At most this many runs of more than 256 bytes (the page's
             // copies of their own, `merge_page_under_writes`).
             assert!(runs.iter().filter(|r| r.1 > 256).count() <= n / 260 + 1, "round {round}");
@@ -4259,6 +4492,8 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         UNDER_NS[9].fetch_add(1, Ordering::Relaxed);
+        // Of a copy in the card's memory, whether a page was merged ([`merge_waits`]).
+        let mut merged = false;
         for (a, e) in busy {
             let t = std::time::Instant::now();
             // As the refresh itself asks (`update_free`): the journal if
@@ -4281,6 +4516,12 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
+            // The title wrote pages of it that shaders may be writing.
+            if self.card.is_some() && merge_settles(self.len) {
+                note_stale(0);
+                return true;
+            }
+            merged |= self.card.is_some();
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -4360,6 +4601,10 @@ impl Shadow {
             }
             MERGED[1].fetch_add(runs_in, Ordering::Relaxed);
             MERGED[2].fetch_add(bytes_in, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if self.card.is_some() {
+                note_merge(self, stale.len() as u64, bytes_in);
+            }
             self.card_changed_runs(changed.into_iter());
             drop(before);
             drop(merging);
@@ -4377,7 +4622,40 @@ impl Shadow {
                 return true;
             }
         }
+        if merged && merge_waits() {
+            note_stale(0);
+            return true;
+        }
         false
+    }
+
+    /// Notes `words` ([`word_runs_put`]'s, offsets in a page part that
+    /// begins at `at` of the copy) for the sends and the landings
+    /// ([`Card::three`]).
+    fn note_three(&self, at: usize, mut words: Vec<[u32; 3]>) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if words.is_empty() {
+            return;
+        }
+        THREE_STATS[0].fetch_add(words.len() as u64, Ordering::Relaxed);
+        for w in &mut words {
+            w[0] = (at as u32 + w[0]) | 1;
+        }
+        let _dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        card.three.lock().unwrap_or_else(|e| e.into_inner()).pending.push(words.into());
+        // (Under `dirty`'s lock, as `card_changed_runs`.)
+        card.touch();
+    }
+
+    /// The words of [`Card::three`] that send `number` took ([`card_dirty`]).
+    pub(crate) fn taken_three(&self, number: u64) -> Vec<Arc<[[u32; 3]]>> {
+        let Some(card) = &self.card else {
+            return Vec::new();
+        };
+        let three = card.three.lock().unwrap_or_else(|e| e.into_inner());
+        three.sent.iter().filter(|s| s.0 == number).map(|s| s.1.clone()).collect()
     }
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
@@ -4411,6 +4689,24 @@ impl Shadow {
             let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+            if self.card.is_some()
+                && three_way()
+                && under_fused()
+                && !crate::host::upcheck::on()
+                && at.is_multiple_of(4)
+                && lo.is_multiple_of(4)
+                && n.is_multiple_of(4)
+            {
+                // Every word that differs goes up three ways ([`three_way`]),
+                // a pair each: none is a copy of its own, and none goes into
+                // `dirty` (whose sends would put the whole word in).
+                let mut words = Vec::new();
+                let runs = word_runs_put(lo, title, held, Some(&mut words));
+                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum::<u64>(), Ordering::Relaxed);
+                self.note_three(at, words);
+                return Ok(Some(Vec::new()));
+            }
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
@@ -4435,7 +4731,7 @@ impl Shadow {
                         }
                     };
                 let runs = if fused {
-                    word_runs_put(lo, title, held)
+                    word_runs_put(lo, title, held, None)
                 } else if crate::host::words_under() {
                     word_runs(lo, title, held)
                 } else {
@@ -5209,19 +5505,29 @@ impl Shadow {
         let last = last_difference(gpu, held).unwrap_or(first);
         let (at, n) = (at + first, last + 1 - first);
         let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
-        let skip: Vec<(usize, usize)> = {
+        let (mut skip, three) = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < at + n && b > at).collect();
             sent.near(fetched_after, at, at + n, &mut skip);
-            skip
+            let three = card.three.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, at, at + n);
+            (skip, three)
         };
+        // The words that go in three ways ([`three_way`]): left alone, but
+        // for the bytes a shader wrote.
+        let (words, land) = three_split(&three, at, at + n, |o| gpu[o - at]);
+        skip.extend(words);
+        let mut parts = outside(at, at + n, skip);
+        if !land.is_empty() {
+            parts.extend(land);
+            parts.sort_unstable();
+        }
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let was = title.clone();
         let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
+        for (a, b) in parts {
             let (a, b) = (a - at, b - at);
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
@@ -5231,6 +5537,33 @@ impl Shadow {
             return 0;
         }
         put_changed(start + at, &was, title)
+    }
+}
+
+#[cfg(test)]
+mod three_tests {
+    use super::three_split;
+
+    /// A landing leaves the three-way words alone but for the bytes the
+    /// fetch holds neither as they were nor as the title put them.
+    #[test]
+    fn three_split_lands_only_what_a_shader_wrote() {
+        // Words at 8 (before 0x11223344, the title's 0x11AA3344) and 12
+        // (before 0, the title's 0x01020304, and again 0x01020305).
+        let near = [(8, 0x1122_3344, 0x11AA_3344), (12, 0, 0x0102_0304), (12, 0x0102_0304, 0x0102_0305)];
+        let mut fetched = [0u8; 32];
+        // At 8: byte 0 as before, byte 1 a shader's (0x77), byte 2 the
+        // title's, byte 3 as before.
+        fetched[8..12].copy_from_slice(&[0x44, 0x77, 0xAA, 0x11]);
+        // At 12: the first title word, but byte 3 a shader's (0x09).
+        fetched[12..16].copy_from_slice(&[0x04, 0x03, 0x02, 0x09]);
+        let (skip, land) = three_split(&near, 0, 32, |at| fetched[at]);
+        assert_eq!(skip, vec![(8, 16)]);
+        assert_eq!(land, vec![(9, 10), (15, 16)]);
+        // A piece that holds only part of a word: that part.
+        let (skip, land) = three_split(&near, 10, 14, |at| fetched[at]);
+        assert_eq!(skip, vec![(10, 14)]);
+        assert!(land.is_empty());
     }
 }
 
@@ -5283,6 +5616,7 @@ impl Shadow {
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                three: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len.next_multiple_of(PIECE as u64),
@@ -5339,20 +5673,29 @@ impl Shadow {
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
+        let (skip, three) = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
-            skip
+            let three = card.three.lock().unwrap_or_else(|e| e.into_inner()).near(fetched_after, from, to);
+            (skip, three)
         };
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let mut near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            // SAFETY: the piece's fetched bytes, `hi - lo` of them (the caller's).
+            let (words, land) = three_split(&three, lo, hi, |at| unsafe { (now as *const u8).add(at - lo).read() });
+            near.extend(words);
+            let mut parts = outside(lo, hi, near);
+            if !land.is_empty() {
+                parts.extend(land);
+                parts.sort_unstable();
+            }
+            let parts: Vec<(usize, usize)> = parts.into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -5440,6 +5783,7 @@ mod land_tests {
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
+            three: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
             size: len as u64,
@@ -5880,6 +6224,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
+                    three: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                     size,
@@ -6107,6 +6452,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
+        three: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
         size: len,
@@ -6197,6 +6543,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
+                three: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
                 size: len,

@@ -669,6 +669,13 @@ fn stands_in(view: &View) -> bool {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_STAND_IN").is_none_or(|v| v != "0")) {
         return false;
     }
+    // `VICTORY_STAND_IN_ALL=1`: every texture view that waits shows the
+    // stand-in, also one of a texture the host renders to or writes (null
+    // before: it read as zeros, alpha 0 too, until its pass). A test of
+    // whether the plants that blink in the open world are such reads.
+    if stand_in_all() && is_texture_view(view) {
+        return true;
+    }
     match view {
         View::Placed(false, resource, _) => crate::resource::placed_fills(resource),
         View::Shader(r, _) => {
@@ -677,6 +684,12 @@ fn stands_in(view: &View) -> bool {
         }
         _ => false,
     }
+}
+
+/// See [`stands_in`] (`VICTORY_STAND_IN_ALL=1`; off by default).
+fn stand_in_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAND_IN_ALL").is_some_and(|v| v == "1"))
 }
 
 /// Whether slots written with a view of a placed texture whose host copy
@@ -4590,6 +4603,22 @@ impl HostHeap {
                 Some(shown)
             } else {
                 if made.is_none() && !self.sampler {
+                    // (`VICTORY_STAND_IN_ALL=1`: a texture view that could not be
+                    // made shows the stand-in too, not zeros.)
+                    if stand_in_all() && is_texture_view(&view) {
+                        let shown = neutral_for(&view, self.at(index));
+                        stood_in(shown.as_ref());
+                        return {
+                            self.put(index);
+                            self.twin_made(index, false);
+                            self.keep(index, shown);
+                            self.quick_is(index, 0);
+                            self.made.set(index, 0);
+                            drop(held);
+                            self.unmake_stale(index, stale);
+                            Some(view)
+                        };
+                    }
                     null_for(&view, self.at(index));
                     if is_texture_view(&view) {
                         stood_in(None);

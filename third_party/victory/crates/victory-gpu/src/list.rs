@@ -2034,6 +2034,17 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Draws, dispatches and indirect executions the title recorded since the
+/// start (never reset; `crate::popwatch` logs them per frame).
+static TOTALS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`TOTALS`] now (read by the pop watch, a diagnostics build's).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn totals() -> [u64; 3] {
+    std::array::from_fn(|i| TOTALS[i].load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -2062,6 +2073,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    TOTALS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2113,6 +2125,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

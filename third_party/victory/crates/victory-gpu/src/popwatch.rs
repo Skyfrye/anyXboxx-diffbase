@@ -70,6 +70,8 @@ struct Job {
     ms: u64,
     causes: [u64; 6],
     phase: usize,
+    /// `crate::list::totals` when the frame was presented.
+    counts: [u64; 3],
 }
 
 /// Read-back buffers not in use.
@@ -201,6 +203,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         causes: crate::descriptor::host::pop_causes(),
         // (The first two switches `VICTORY_AB` changes, whichever they are.)
         phase: usize::from(crate::ab::on(0)) + 2 * usize::from(crate::ab::on(1)),
+        counts: crate::list::totals(),
     };
     let _ = to.send(job);
 }
@@ -227,6 +230,7 @@ struct Picture {
     /// Per block: how much it differs from the frame before.
     changed: Vec<f32>,
     saved: bool,
+    counts: [u64; 3],
 }
 
 /// Per block, the mean of the pixels' largest channel change.
@@ -341,9 +345,9 @@ fn watch(from: &mpsc::Receiver<Job>) {
             last.clear();
         }
         let changed = last.back().map(|p| differ(&p.rgb, &rgb)).unwrap_or_default();
-        let (frame, ms, causes, phase) = (job.frame, job.ms, job.causes, job.phase);
+        let (frame, ms, causes, phase, counts) = (job.frame, job.ms, job.causes, job.phase, job.counts);
         let half = half(&rgb);
-        last.push_back(Picture { frame, ms, causes, phase, rgb, half, changed, saved: false });
+        last.push_back(Picture { frame, ms, causes, phase, rgb, half, changed, saved: false, counts });
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
@@ -363,8 +367,12 @@ fn watch(from: &mpsc::Receiver<Job>) {
             side.lone_frames += u64::from(!lone.is_empty());
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
+                // What the title recorded for this frame and the one before (draws,
+                // dispatches, indirect executions): a draw the title left out drops them.
+                let this: Vec<u64> = now.counts.iter().zip(&before.counts).map(|(a, b)| a.saturating_sub(*b)).collect();
+                let next: Vec<u64> = after.counts.iter().zip(&now.counts).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale, table slots remade before their draw ran, uploads into a kept copy] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale, table slots remade before their draw ran, uploads into a kept copy] {since:?}; recorded [draws, dispatches, indirect] this frame {this:?}, the next {next:?}",
                     now.frame,
                     now.ms as f64 / 1e3
                 );

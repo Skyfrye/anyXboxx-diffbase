@@ -581,6 +581,14 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// The number the last submission the title has made so far will have
+/// (those begun, and those in the line not begun yet), for
+/// `crate::frame::presented`: the card has run them all once the finished
+/// count ([`submissions`]) reaches it.
+pub(crate) fn submitted_through() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
@@ -4132,20 +4140,27 @@ fn late_line(frames: f64) {
             let t: Vec<f64> = send::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
                 "bytes of submissions' own sent up per frame (VICTORY_SEND_OWN): {:.1} MB in {:.0} runs, {:.0} words in scatters; {:.2} ms \
-                 taking them out of the CPU sides",
+                 taking them out of the CPU sides; {:.2} copies whose buffer another copy of the sends named too; {:.0} words \
+                 of title bytes under shaders' writes noted to go in three ways, {:.0} of them sent, {:.0} bytes of them that a shader \
+                 wrote landed (VICTORY_THREE_WAY)",
                 t[0] / (1 << 20) as f64,
                 t[1],
                 t[2],
                 t[3] / 1000.0,
+                t[4],
+                crate::shadow::THREE_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                t[5],
+                crate::shadow::THREE_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames,
             );
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
+                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again; {:.2} parts of pieces not landed (VICTORY_TORN_HOLD)",
                 t[0],
                 t[1],
                 t[2],
+                torn::HELD.swap(0, Ordering::Relaxed) as f64 / frames,
             );
         }
     }
@@ -4853,7 +4868,7 @@ impl Host {
         let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = if send::own() { send::take(self, &dirty) } else { None };
+        let own = if send::own() { send::take(self, &dirty, sent_as) } else { None };
         taking.end();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
@@ -5412,13 +5427,19 @@ impl Host {
                     }
                 }
                 let mut notes = land::Notes::default();
-                for run in pieces[jobs[j].clone()].chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                // (Pieces found torn left out, with `torn::hold`.)
+                let held = |i: &usize| check.as_ref().is_some_and(|c| torn::hold() && c.torn(*i));
+                let parts: Vec<usize> = jobs[j].clone().filter(|i| !held(i)).collect();
+                if parts.len() < jobs[j].len() {
+                    torn::HELD.fetch_add((jobs[j].len() - parts.len()) as u64, Ordering::Relaxed);
+                }
+                for run in parts.chunk_by(|&a, &b| std::sync::Arc::ptr_eq(&pieces[a].0, &pieces[b].0)) {
                     let addressed: Vec<(usize, usize, usize)> =
-                        run.iter().map(|(_, lo, hi, at)| (*lo, *hi, data + *at as usize)).collect();
+                        run.iter().map(|&i| (pieces[i].1, pieces[i].2, data + pieces[i].3 as usize)).collect();
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run, and the next waits
                     // for this call.
-                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
+                    put.fetch_add(unsafe { pieces[run[0]].0.land_card(&addressed, after, &mut notes) }, Ordering::Relaxed);
                 }
                 notes.flush();
                 land::spent(land::stat::CARD_ALL, working);
@@ -5431,6 +5452,10 @@ impl Host {
                 if let Some(check) = &check {
                     // SAFETY: as below.
                     unsafe { check.look(i, data) };
+                    if torn::hold() && check.torn(i) {
+                        torn::HELD.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                 }
                 // SAFETY: the mapping of the fetched bytes, `total` of them;
                 // the copy into it has run.

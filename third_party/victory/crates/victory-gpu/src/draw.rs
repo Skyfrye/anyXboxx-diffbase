@@ -524,6 +524,11 @@ fn batches() -> u8 {
     })
 }
 
+/// Draws and dispatches dropped because a descriptor table they read found
+/// no free dynamic slots (`crate::host::slots_or_wait` gave none), since the
+/// start: logged per frame with the slot waits (`crate::list::thin`).
+pub(crate) static NO_SLOT_DROPS: AtomicU64 = AtomicU64::new(0);
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -1875,6 +1880,7 @@ impl State {
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                NO_SLOT_DROPS.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
@@ -4922,6 +4928,8 @@ impl State {
                 (bounded, 0)
             }
         };
+        #[cfg(feature = "diagnostics")]
+        let slot_drops = NO_SLOT_DROPS.load(Ordering::Relaxed);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4929,6 +4937,23 @@ impl State {
             _ => false,
         };
         if !ran {
+            // (Which of the ways: the drops of indirect executions came and
+            // went at a standing camera where plants blinked, 2026-11-28.)
+            #[cfg(feature = "diagnostics")]
+            {
+                let host = crate::pipeline::host_pipeline(self.pipeline as This);
+                let reason = if host.is_none() {
+                    "prepare failed: no host pipeline (being made, or refused)".to_owned()
+                } else if NO_SLOT_DROPS.load(Ordering::Relaxed) != slot_drops {
+                    "prepare failed: a descriptor table found no free slots".to_owned()
+                } else if host.is_some_and(|h| h.compute != (kind == DISPATCH) || h.mesh != (kind == MESH)) {
+                    "prepare failed: another kind of pipeline".to_owned()
+                } else {
+                    format!("prepare failed: bound with a pipeline, then a view, root view or index buffer missing (pipeline {:#x})", self.pipeline as usize)
+                };
+                why(&reason);
+            }
+            #[cfg(not(feature = "diagnostics"))]
             why("prepare failed");
             return false;
         }
