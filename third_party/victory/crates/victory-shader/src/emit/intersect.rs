@@ -27,7 +27,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::emit::{RT_HITS_BASE, RT_HITS_SLOTS, RT_HITS_TLAS_MARK, SLOT_RT_HITS, SLOT_TLAS};
+use crate::emit::{RT_HITS_BASE, RT_HITS_FIRST_SLOT, RT_HITS_SLOTS, RT_HITS_STEPS, RT_HITS_TLAS_MARK, RT_HITS_TRACES, SLOT_RT_HITS, SLOT_TLAS};
 use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
@@ -77,6 +77,13 @@ thread_local! {
     /// The instance inclusion mask the ray-query lowering traces with
     /// ([`ray_query_mask`]).
     static RAY_QUERY_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0xff) };
+}
+
+/// The hardware traces a lane may make in one invocation in the closest-hit
+/// lowering: `VICTORY_RT_CORES_HIT_TRACES` (diagnostics: 0 traces nothing),
+/// else [`RT_HITS_TRACES`].
+pub fn hit_traces() -> u32 {
+    std::env::var("VICTORY_RT_CORES_HIT_TRACES").ok().and_then(|v| v.parse().ok()).unwrap_or(RT_HITS_TRACES)
 }
 
 /// For the next translations on this thread: the instance inclusion mask the
@@ -462,8 +469,11 @@ impl<'a> Lower<'a> {
     /// A slot (node) of the window, by lane: dwords 0-8 the vertices, 9-11
     /// the cached `t`, `u`, `v` (sign-flipped for a back face), 12
     /// `geometry << 8 | 1` (opaque), 13 the primitive, 15 the vertex-order byte (`0x09`).
-    /// Slots start at 4 (node 0 reads as the structure's header, all zero;
-    /// node 2 is the BLAS root; pointer 0 would read as "none").
+    /// Slots start at [`RT_HITS_FIRST_SLOT`] (1 MiB in): below them the
+    /// window stays zero, so its header (node 0) reads as zeros, node 2 is the
+    /// BLAS root, and the walk's parent-pointer restart (which reads 4 bytes
+    /// per node at `base + 4 * (pointer >> 3)` with a zero header) finds no
+    /// parent for any pointer of the window: no restart loops.
     fn bvh_hardware_rt_closest_hit(
         &mut self,
         inst: &Inst,
@@ -496,7 +506,7 @@ impl<'a> Lower<'a> {
         let void = self.s.t.void;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k0, k1, k2, k3, k4, k6, k7, k8) = (k(self, 0), k(self, 1), k(self, 2), k(self, 3), k(self, 4), k(self, 6), k(self, 7), k(self, 8));
-        let (k22, k29, k255) = (k(self, 22), k(self, 29), k(self, 255));
+        let (k22, k29) = (k(self, 22), k(self, 29));
         let sign_bit = k(self, 0x8000_0000);
         let f1_bits = k(self, 1.0f32.to_bits());
         let vertex_order = k(self, 0x09);
@@ -516,9 +526,10 @@ impl<'a> Lower<'a> {
         let z_off = self.s.m.bin(head, Bin::Mul, tid[2], k65536);
         let xy = self.s.m.bin(head, Bin::Add, tid[0], y_off);
         let xyz = self.s.m.bin(head, Bin::Add, xy, z_off);
-        let spread = k(self, RT_HITS_SLOTS - 4);
+        let first_slot = k(self, RT_HITS_FIRST_SLOT);
+        let spread = k(self, RT_HITS_SLOTS - RT_HITS_FIRST_SLOT);
         let slot = self.s.m.bin(head, Bin::URem, xyz, spread);
-        let slot = self.s.m.bin(head, Bin::Add, slot, k4);
+        let slot = self.s.m.bin(head, Bin::Add, slot, first_slot);
         let slot_byte = self.s.m.bin(head, Bin::Shl, slot, k6);
         let at = |l: &mut Self, b: usize, n: u32| {
             let n = l.s.m.i32(n);
@@ -554,7 +565,23 @@ impl<'a> Lower<'a> {
         let tri_blk = self.s.m.new_block();
         let join = self.s.m.new_block();
 
-        self.s.m.terminate(head, Term::CondBr(in_window, win_blk, out_blk));
+        // Every lane's node tests of this lowering, counted in a variable of
+        // its own for the whole invocation: past `RT_HITS_STEPS` the tests
+        // answer "nothing" (no child, no hit) and trace no more, so no walk of
+        // the title's can go on for ever on what the lowering hands it.
+        let steps_var = self.s.m.private_global("rt_hits_steps", k0);
+        let steps = self.s.m.load(head, steps_var);
+        let steps1 = self.s.m.bin(head, Bin::Add, steps, k1);
+        self.s.m.store(head, steps_var, steps1);
+        let cap = k(self, RT_HITS_STEPS);
+        let within = self.s.m.cmp(head, pred::IULT, steps, cap);
+        // Spent: a box has no children, a triangle is missed.
+        let spent_out: [V; 4] = std::array::from_fn(|n| self.s.m.select(head, is_box, invalid, miss[n]));
+        let spent = self.s.m.new_block();
+        let go = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(within, go, spent));
+        self.s.m.terminate(spent, Term::Br(join));
+        self.s.m.terminate(go, Term::CondBr(in_window, win_blk, out_blk));
         self.s.m.terminate(win_blk, Term::CondBr(is_box, root_blk, win_leaf));
         self.s.m.terminate(win_leaf, Term::CondBr(is_tri, tri_blk, join));
         self.s.m.terminate(out_blk, Term::CondBr(is_box, check_blk, join));
@@ -594,19 +621,35 @@ impl<'a> Lower<'a> {
         for c in [some, ahead, bounded] {
             fine = self.s.m.bin(check_end, Bin::And, fine, c);
         }
+        // And at most `RT_HITS_TRACES` hardware traces a lane, an invocation.
+        let traces_var = self.s.m.private_global("rt_hits_traces", k0);
+        let traces = self.s.m.load(check_end, traces_var);
+        let traces_cap = k(self, hit_traces());
+        let left = self.s.m.cmp(check_end, pred::IULT, traces, traces_cap);
+        let fine = self.s.m.bin(check_end, Bin::And, fine, left);
+        let traces1 = self.s.m.bin(check_end, Bin::Add, traces, k1);
+        let traces_next = self.s.m.select(check_end, fine, traces1, traces);
+        self.s.m.store(check_end, traces_var, traces_next);
         let ours = fine;
         let count = words[3];
         self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
         // 1) The TLAS: one hardware trace with the world ray.
         let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
+        let program_mask = k(self, u32::from(RAY_QUERY_MASK.get()));
+        // A hit at the extent itself is one the walk already committed (it
+        // takes only `t < extent`): traced to just short of it, a second
+        // visit of the root (a restart) finds only a nearer hit or none, so no
+        // visit sequence repeats.
+        let shy = self.s.m.f32((1.0f32 - 1.0 / 65536.0).to_bits());
+        let t_max = self.s.m.bin(tlas_blk, Bin::Mul, ray.extent, shy);
         self.s.ray_query_trace_ray_inline(
             tlas_blk,
             q,
             tlas,
             k0,
-            k255,
-            RayDesc { origin: ray.origin, t_min: f0, direction: ray.direction, t_max: ray.extent },
+            program_mask,
+            RayDesc { origin: ray.origin, t_min: f0, direction: ray.direction, t_max },
         );
         self.s.m.terminate(tlas_blk, Term::Br(loop_hdr));
         let cont = self.s.ray_query_proceed(loop_hdr, q);
@@ -672,7 +715,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(tri_end, Term::Br(join));
 
         self.cur = join;
-        let outs: [(usize, [V; 4]); 7] = [
+        let outs: [(usize, [V; 4]); 8] = [
             (store_hit, [inst_ptr, invalid, invalid, invalid]),
             (after_trace, [invalid; 4]),
             (root_blk, [tri_ptr, invalid, invalid, invalid]),
@@ -680,6 +723,7 @@ impl<'a> Lower<'a> {
             (win_leaf, miss),
             (out_blk, miss),
             (check_end, [invalid; 4]),
+            (spent, spent_out),
         ];
         let mut results = Vec::with_capacity(4);
         for n in 0..4 {

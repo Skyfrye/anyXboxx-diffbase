@@ -557,7 +557,12 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
     if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
         return;
     }
-    let needed = 128usize.saturating_add(resolved.len().saturating_mul(128));
+    // Header, root (zeros), the nodes, then zeros where the walk's
+    // parent-pointer restart looks (4 bytes per 8-byte pointer unit, the
+    // nodes' pointers reaching `2 * n + 2`): it finds no parent, so it ends.
+    let nodes_end = 128usize.saturating_add(resolved.len().saturating_mul(128));
+    let parents = 4 * (2 * resolved.len() + 4);
+    let needed = nodes_end + parents;
     // The whole range must be committed and writable, and not guarded (it may
     // span several regions).
     use windows_sys::Win32::System::Memory::{
@@ -590,7 +595,11 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
     hdr[3] = resolved.len() as u32; // element count
     hdr[5] = u32::from(primary);
     hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
-    hdr[13] = 128; // offset +52: elements/instances start at byte 128
+    // +52, +56: where the parent-pointer array lies, as the walk computes it:
+    // `base + 4 * ((pointer >> 3) - (d13 >> 6) + (d14 >> 2))`, here the zeros
+    // after the nodes.
+    hdr[13] = 0;
+    hdr[14] = nodes_end as u32;
     // SAFETY: `dst..dst+needed` verified committed and writable above.
     unsafe {
         std::ptr::copy_nonoverlapping(hdr.as_ptr().cast::<u8>(), dst, 64);
@@ -617,6 +626,13 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
         unsafe {
             std::ptr::copy_nonoverlapping(node.as_ptr().cast::<u8>(), dst.add(128 + i * 128), 128);
         }
+    }
+    // SAFETY: `nodes_end + parents == needed`, verified committed & writable;
+    // the root box at +64 reads as zeros too (no children: the walk takes
+    // what the lowering returns, never these bytes).
+    unsafe {
+        std::ptr::write_bytes(dst.add(nodes_end), 0, parents);
+        std::ptr::write_bytes(dst.add(64), 0, 64);
     }
 }
 

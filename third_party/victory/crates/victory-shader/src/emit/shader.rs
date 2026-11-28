@@ -44,6 +44,16 @@ pub const SLOT_RT_HITS: u8 = 250;
 pub const RT_HITS_BASE: u64 = 0x1F_F000_0000;
 /// The window's 64-byte nodes (16 MiB).
 pub const RT_HITS_SLOTS: u32 = 1 << 18;
+/// The first slot the lowering uses: the window's first MiB stays zero
+/// (its header and the bytes its parent-pointer lookups read).
+pub const RT_HITS_FIRST_SLOT: u32 = 1 << 14;
+/// The closest-hit lowering's node tests a lane may make in one invocation
+/// (`VICTORY_RT_CORES_HIT` walks are 3 to 4 tests each; the reflection trace
+/// has 7 walks).
+pub const RT_HITS_STEPS: u32 = 64;
+/// The hardware traces a lane may make in one invocation (the reflection
+/// trace has 7 walks).
+pub const RT_HITS_TRACES: u32 = 8;
 /// TLAS header dword 2 as the host writes it for the closest-hit lowering:
 /// the lowering traces from a TLAS root only under a header with it.
 pub const RT_HITS_TLAS_MARK: u32 = 0x5254_4853;

@@ -195,8 +195,13 @@ fn key(container: &[u8]) -> [u8; 32] {
             salt.extend_from_slice(b"rt trace masks;");
         }
         // The reflection and GI traces' closest-hit lowering (`VICTORY_RT_CORES_HIT=1`).
-        if !shadow && crate::rtcores::closest_hit() && CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
-            salt.extend_from_slice(b"rt cores closest hit 2;");
+        if !shadow && crate::rtcores::closest_hit() && closest_hit_program(container) {
+            // With the translator's own build: an entry of an earlier build
+            // is served as it is (see the module's notes), which for these
+            // few programs would hide every change of their lowering.
+            salt.extend_from_slice(b"rt cores closest hit 3;");
+            salt.extend_from_slice(SOURCE.as_bytes());
+            salt.extend_from_slice(&victory_shader::emit::hit_traces().to_le_bytes());
         }
     }
     if salt.is_empty() {
@@ -242,6 +247,41 @@ const CLOSEST_HIT_TRACES: [&[u8]; 5] = [
     b"Primary_GatherVBuffer",
 ];
 
+/// The instance mask a closest-hit trace's own walk tests instance nodes
+/// against, as read from its code: the reflection trace's is a byte of its
+/// constants, 0xD5 unless set; the gathers' are constants. Traced with it,
+/// the hardware finds the nearest instance the program takes (with 0xff it
+/// found ones the program then rejected, losing the hit behind them).
+fn closest_hit_mask(container: &[u8]) -> u8 {
+    let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    if named(b"ScreenProbes_TraceRays") {
+        0xda
+    } else if named(b"GatherVBuffer") || named(b"GatherAlphaVBuffer") {
+        0x58
+    } else if named(b"RaytraceVBuffer") {
+        0xd5
+    } else {
+        0xff
+    }
+}
+
+/// Whether `container` is one of [`CLOSEST_HIT_TRACES`] and, with
+/// `VICTORY_RT_CORES_HIT_ONLY=<name>,...` (to tell them apart), one whose
+/// container holds one of those names too.
+fn closest_hit_program(container: &[u8]) -> bool {
+    static ONLY: OnceLock<Vec<String>> = OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("VICTORY_RT_CORES_HIT_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect()
+    });
+    let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    CLOSEST_HIT_TRACES.iter().any(|name| named(name)) && (only.is_empty() || only.iter().any(|n| named(n.as_bytes())))
+}
+
 /// Translates `container`; with `VICTORY_RT_CORES_TRACE=1`, shadow traces take
 /// `ShadowsOnly` and reflection/GI traces take `ClosestHit` hardware ray queries.
 fn translate_container(container: &[u8]) -> Result<HostShader, String> {
@@ -250,13 +290,17 @@ fn translate_container(container: &[u8]) -> Result<HostShader, String> {
     let shadow = SHADOW_TRACES.iter().position(|name| named(name));
     let mode = if shadow.is_some() {
         RayQueryMode::ShadowsOnly
-    } else if crate::rtcores::closest_hit() && CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
+    } else if crate::rtcores::closest_hit() && closest_hit_program(container) {
         RayQueryMode::ClosestHit
     } else {
         RayQueryMode::Off
     };
     victory_shader::emit::ray_query_mode(mode);
-    let mask = shadow.filter(|_| trace_masks()).map_or(0xff, |k| SHADOW_TRACE_MASKS[k]);
+    let mask = if mode == RayQueryMode::ClosestHit {
+        closest_hit_mask(container)
+    } else {
+        shadow.filter(|_| trace_masks()).map_or(0xff, |k| SHADOW_TRACE_MASKS[k])
+    };
     victory_shader::emit::ray_query_mask(mask);
     let done = victory_shader::emit::translate(container).map_err(|e| e.to_string());
     victory_shader::emit::ray_query_mode(RayQueryMode::ShadowsOnly);
