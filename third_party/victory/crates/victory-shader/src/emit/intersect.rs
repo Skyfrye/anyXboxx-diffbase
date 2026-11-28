@@ -117,9 +117,19 @@ pub fn hit_tmax() -> Option<f32> {
     std::env::var("VICTORY_RT_CORES_HIT_TMAX").ok().and_then(|v| v.parse().ok())
 }
 
+/// Whether the closest-hit traces pass by geometry that is not opaque
+/// (`VICTORY_RT_CORES_HIT_CULL_ALPHA`, on unless `=0`). The hardware trace
+/// answers opaque hits only: a leaf card taken whole, its cut-out parts
+/// shaded, came back black in reflections; the title's own alpha test would
+/// need a trace that goes on past a rejected hit. Passed by, foliage is
+/// missing from reflections and indirect light instead.
+pub fn hit_cull_alpha() -> bool {
+    std::env::var_os("VICTORY_RT_CORES_HIT_CULL_ALPHA").is_none_or(|v| v != "0")
+}
+
 /// The diagnostics switches of the closest-hit lowering, for the cache key.
 pub fn hit_diag_key() -> Vec<u8> {
-    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first())];
+    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), u8::from(hit_cull_alpha())];
     k.extend_from_slice(&hit_tmax().unwrap_or(-1.0).to_le_bytes());
     k
 }
@@ -681,7 +691,8 @@ impl<'a> Lower<'a> {
 
         // 1) The TLAS: one hardware trace with the world ray.
         let first = if hit_first() { ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH } else { 0 };
-        let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES | first);
+        let opacity = if hit_cull_alpha() { ray_flags::CULL_NON_OPAQUE } else { ray_flags::FORCE_OPAQUE };
+        let q = self.s.allocate_ray_query(tlas_blk, opacity | ray_flags::SKIP_PROCEDURAL_PRIMITIVES | first);
         let program_mask = k(self, u32::from(RAY_QUERY_MASK.get()));
         // A hit at the extent itself is one the walk already committed (it
         // takes only `t < extent`): traced to just short of it, a second
