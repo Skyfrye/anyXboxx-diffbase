@@ -292,16 +292,33 @@ const CS_CASES: &[(&str, &str)] = &[
         }"#,
     ),
     // Bytes and halves: SDWA operand and result selection, byte permutes,
-    // f16 conversions.
+    // f16 conversions. The console's `f32tof16` rounds to nearest even; the
+    // host's own may round toward zero (NVIDIA's does), so the PC side
+    // rounds by hand.
     (
         "sub-dword operations",
-        r#"CS {
+        r#"#ifdef CONSOLE
+        #define F16(x) f32tof16(x)
+        #else
+        uint F16(float x) {
+            // The nearest of the host's result and its neighbours, ties to even.
+            uint t = f32tof16(x), best = t;
+            float err = abs(f16tof32(t) - x);
+            for (int s = -1; s <= 1; s += 2) {
+                uint c = t + s;
+                float e = abs(f16tof32(c) - x);
+                if (e < err || e == err && (c & 1) == 0) { best = c; err = e; }
+            }
+            return best;
+        }
+        #endif
+        CS {
             uint n = d.y * 16 + d.x;
             uint x = raw.Load(4 * (n & 31)), y = raw.Load(4 * ((n * 7) & 31));
             float a = float(x >> 16) + float((y >> 8) & 255) * k.x;
             float b = f16tof32(x >> 16) + f16tof32(y);
             uint p = (x & 0xff) | ((y & 0xff) << 8) | (x & 0xff0000) | ((y >> 8) << 24);
-            uint q = f32tof16(a) | (f32tof16(b) << 16);
+            uint q = F16(a) | (F16(b) << 16);
             int s = int(x << 24) >> 24;
             uint u = (x & 0xffff) + (y >> 16) + ((x >> 24) ^ (y & 0xffff)) + asuint(k.w) * 1000 + 77;
             outb.Store4(16 * n, uint4(asuint(a), asuint(b) ^ p, q, asuint(float(s)) + u));
