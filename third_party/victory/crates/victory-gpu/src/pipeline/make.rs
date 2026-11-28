@@ -749,6 +749,8 @@ mod tests {
                 ambient: None,
                 #[cfg(windows)]
                 probe: None,
+                #[cfg(windows)]
+                gbuffer: false,
                 #[cfg(all(windows, feature = "diagnostics"))]
                 dump: None,
                 #[cfg(windows)]

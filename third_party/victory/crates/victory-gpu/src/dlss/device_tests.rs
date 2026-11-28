@@ -5,7 +5,9 @@
 //! VICTORY_DLSS_DLL=<folder or nvngx_dlss.dll> cargo test -p victory-gpu --lib dlss -- --ignored
 //! ```
 //!
-//! (`VICTORY_DLSS_PRESET` picks the model as in the game.)
+//! (`VICTORY_DLSS_PRESET` picks the model as in the game.) With
+//! `VICTORY_DLSS_RR_DLL=<folder or nvngx_dlssd.dll>` as well, ray
+//! reconstruction's tests run too (`ray_reconstruction_*`).
 //!
 //! Without the model it says why and passes; with it, NGX must start, make
 //! the feature and upscale.
@@ -13,6 +15,24 @@
 use super::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// `setup` with ray reconstruction if `VICTORY_DLSS_RR_DLL` names its model:
+/// NGX starts once a process, with the folders of the models it is given
+/// then, so every test asks for both.
+fn with_rr(mut setup: Setup) -> Setup {
+    let model = std::env::var_os("VICTORY_DLSS_RR_DLL").map(PathBuf::from);
+    let preset = std::env::var("VICTORY_DLSS_RR_PRESET").ok();
+    setup.rr = check_rr(
+        Some("1"),
+        model.as_deref(),
+        preset.as_deref(),
+        ngx::file_version,
+    )
+    .inspect_err(|why| eprintln!("no ray reconstruction: {why}"))
+    .ok()
+    .flatten();
+    setup
+}
 
 /// The colour of every rendered pixel.
 const COLOUR: [f32; 4] = [0.5, 0.25, 0.125, 1.0];
@@ -78,7 +98,7 @@ fn dlss_upscales_synthetic_frames_on_the_card() {
         ngx::file_version,
         ngx::core_path,
     ) {
-        Readiness::Ready(setup) => setup,
+        Readiness::Ready(setup) => with_rr(setup),
         other => {
             eprintln!("DLSS device test skipped: {other:?}");
             return;
@@ -128,7 +148,8 @@ fn dlss_upscales_synthetic_frames_on_the_card() {
         Mode::Dlaa,
     ] {
         let ours = render_size((2560, 1440), mode.scale());
-        let dlss = optimal_size(ngx, (2560, 1440), mode).expect("DLSS's optimal settings");
+        let dlss = optimal_size(ngx, Kind::SuperResolution, (2560, 1440), mode)
+            .expect("DLSS's optimal settings");
         eprintln!("{}: ours {ours:?}, DLSS's {dlss:?}", mode.name());
         assert_eq!(ours, dlss, "{}", mode.name());
     }
@@ -207,6 +228,7 @@ fn dlss_upscales_synthetic_frames_on_the_card() {
             exposure: None,
             reactive: None,
             output: &output,
+            guides: None,
         };
         feature
             .record(l, &textures, &frame_values)
@@ -323,7 +345,7 @@ fn dlss_evaluates_title_textures_on_a_host_list() {
         ngx::file_version,
         ngx::core_path,
     ) {
-        Readiness::Ready(setup) => setup,
+        Readiness::Ready(setup) => with_rr(setup),
         other => {
             eprintln!("DLSS device test skipped: {other:?}");
             return;
@@ -428,7 +450,7 @@ fn the_preset_hint_picks_the_model() {
         ngx::file_version,
         ngx::core_path,
     ) {
-        Readiness::Ready(setup) => setup,
+        Readiness::Ready(setup) => with_rr(setup),
         other => {
             eprintln!("DLSS device test skipped: {other:?}");
             return;
@@ -541,4 +563,307 @@ fn halves_convert() {
     assert_eq!(half(0x3800), 0.5);
     assert_eq!(half(0x3400), 0.25);
     assert_eq!(half(0x0000), 0.0);
+}
+
+/// DLSS's setup with ray reconstruction, or why the test is skipped.
+fn rr_setup() -> Option<Setup> {
+    let model = std::env::var_os("VICTORY_DLSS_DLL").map(PathBuf::from);
+    let setup = match check(
+        Some("1"),
+        Some("dlaa"),
+        None,
+        model.as_deref(),
+        ngx::file_version,
+        ngx::core_path,
+    ) {
+        Readiness::Ready(setup) => with_rr(setup),
+        other => {
+            eprintln!("ray reconstruction device test skipped: {other:?}");
+            return None;
+        }
+    };
+    if setup.rr.is_none() {
+        eprintln!(
+            "ray reconstruction device test skipped: VICTORY_DLSS_RR_DLL names no nvngx_dlssd.dll"
+        );
+        return None;
+    }
+    Some(setup)
+}
+
+/// Ray reconstruction on frames of ours: NGX runs it, its feature is made
+/// at the user's size, and a flat colour with flat guides comes out as it
+/// went in.
+#[test]
+#[ignore = "needs an NVIDIA RTX card, NGX from its driver, VICTORY_DLSS_DLL and VICTORY_DLSS_RR_DLL"]
+fn ray_reconstruction_denoises_synthetic_frames_on_the_card() {
+    let Some(setup) = rr_setup() else { return };
+    let rr = setup.rr.clone().unwrap();
+    eprintln!(
+        "ray reconstruction model {} version {:?}",
+        rr.model.display(),
+        rr.version
+    );
+    let host = crate::host::host().expect("a host GPU");
+    let ngx = ngx_with(&setup).expect("NGX starts on the host device");
+    let preset = ngx.rr.clone().expect("NGX runs ray reconstruction here");
+    let (display, mode) = ((1920, 1080), Mode::Quality);
+    let render = render_size(display, mode.scale());
+    let flags = Flags {
+        hdr: true,
+        depth_inverted: true,
+        auto_exposure: true,
+        ..Flags::default()
+    };
+    let create = Create {
+        render,
+        display,
+        flags,
+        mode,
+    };
+    let feature = Feature::made_as(ngx, create, Kind::RayReconstruction(preset), ngx.preset)
+        .expect("the ray reconstruction feature is made");
+    eprintln!(
+        "ray reconstruction feature: {render:?} to {display:?}, its own render size {:?}, {:?} MiB",
+        feature.optimal,
+        feature.vram.map(|b| b / 1048576)
+    );
+    // At the user's 2560x1440 too, DLAA (the play set's mode).
+    let dlaa = Feature::made_as(
+        ngx,
+        Create {
+            render: (2560, 1440),
+            display: (2560, 1440),
+            flags,
+            mode: Mode::Dlaa,
+        },
+        Kind::RayReconstruction(preset),
+        ngx.preset,
+    )
+    .expect("the ray reconstruction feature is made at 2560x1440");
+    eprintln!(
+        "at 2560x1440 DLAA: {:?} MiB",
+        dlaa.vram.map(|b| b / 1048576)
+    );
+    drop(dlaa);
+
+    let d = &host.device;
+    let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let colour = texture(d, render, DXGI_FORMAT_R16G16B16A16_FLOAT, target, rt);
+    let depth = texture(d, render, DXGI_FORMAT_R32_FLOAT, target, rt);
+    let motion = texture(d, render, DXGI_FORMAT_R16G16_FLOAT, target, rt);
+    let diffuse = texture(d, render, DXGI_FORMAT_R8G8B8A8_UNORM, target, rt);
+    let specular = texture(d, render, DXGI_FORMAT_R8G8B8A8_UNORM, target, rt);
+    let normals = texture(d, render, DXGI_FORMAT_R16G16B16A16_FLOAT, target, rt);
+    let output = texture(
+        d,
+        display,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let inputs = [
+        (&colour, COLOUR),
+        (&depth, [0.5; 4]),
+        (&motion, [0.0; 4]),
+        (&diffuse, [0.5, 0.5, 0.5, 1.0]),
+        (&specular, [0.04, 0.04, 0.04, 1.0]),
+        (&normals, [0.0, 0.0, -1.0, 0.5]),
+    ];
+    // SAFETY: a plain heap of render target views.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: inputs.len() as u32,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    // SAFETY: plain queries.
+    let (start, step) = unsafe {
+        (
+            heap.GetCPUDescriptorHandleForHeapStart(),
+            d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+        )
+    };
+    let views: Vec<_> = inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, clear))| {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: start.ptr + i * step as usize,
+            };
+            // SAFETY: a live texture and a slot of our heap.
+            unsafe { d.CreateRenderTargetView(t, None, at) };
+            (t, at, clear)
+        })
+        .collect();
+    let read =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let mut readback = None;
+    for frame in 0..8 {
+        let list = host.new_list().unwrap();
+        let l: &ID3D12GraphicsCommandList = &list.list;
+        // SAFETY: an open list, our live textures and views.
+        unsafe {
+            for (_, at, clear) in &views {
+                l.ClearRenderTargetView(*at, clear, None);
+            }
+            let to_read: Vec<_> = views
+                .iter()
+                .map(|(t, ..)| crate::host::transition(t, rt, read))
+                .collect();
+            l.ResourceBarrier(&to_read);
+        }
+        let (x, y) = jitter_offset(frame, jitter_phase_count(render.0, display.0));
+        let values = Frame {
+            jitter: [x, y],
+            motion_scale: [1.0, 1.0],
+            render,
+            reset: frame == 0,
+            pre_exposure: 1.0,
+            frame_ms: 16.7,
+        };
+        let aspect = render.0 as f32 / render.1 as f32;
+        let textures = Textures {
+            color: &colour,
+            depth: &depth,
+            motion: &motion,
+            exposure: None,
+            reactive: None,
+            output: &output,
+            guides: Some(Guides {
+                diffuse: &diffuse,
+                specular: &specular,
+                normals: &normals,
+                hit_distance: None,
+                world_to_view: rr::IDENTITY,
+                view_to_clip: rr::view_to_clip(aspect),
+            }),
+        };
+        feature
+            .record(l, &textures, &values)
+            .expect("ray reconstruction evaluates");
+        // Without guides it is refused before NGX.
+        let bare = Textures {
+            guides: None,
+            ..textures
+        };
+        assert!(feature.record(l, &bare, &values).is_err());
+        // SAFETY: as above.
+        unsafe {
+            let back: Vec<_> = views
+                .iter()
+                .map(|(t, ..)| crate::host::transition(t, read, rt))
+                .collect();
+            l.ResourceBarrier(&back);
+            if frame == 7 {
+                l.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                readback = Some(copy_back(d, l, &output));
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+    }
+    // SAFETY: plain query.
+    unsafe { d.GetDeviceRemovedReason() }.expect("the device is still there");
+    let (buffer, footprint) = readback.unwrap();
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: a read-back buffer the card has finished writing.
+    unsafe { buffer.Map(0, None, Some(&mut mapped)) }.unwrap();
+    let pitch = footprint.Footprint.RowPitch as usize;
+    let pixel = |x: usize, y: usize| {
+        // SAFETY: inside the mapped footprint (8 bytes a texel).
+        let p = unsafe {
+            mapped
+                .cast::<u8>()
+                .add(footprint.Offset as usize + y * pitch + x * 8)
+                .cast::<[u16; 4]>()
+                .read_unaligned()
+        };
+        p.map(half)
+    };
+    let samples = [pixel(960, 540), pixel(10, 10), pixel(1900, 1070)];
+    // SAFETY: mapped above.
+    unsafe { buffer.Unmap(0, None) };
+    eprintln!("ray reconstruction output pixels: {samples:?}");
+    for got in samples {
+        for (c, (g, want)) in got.iter().zip(COLOUR).enumerate().take(3) {
+            assert!(
+                (g - want).abs() < 0.08,
+                "channel {c}: {g} for {want} ({samples:?})"
+            );
+        }
+    }
+}
+
+/// The path a title dispatch takes with ray reconstruction: the guides made
+/// by our pass from the title's depth, then NGX's evaluation, on a host
+/// list, with a guide shown over the output last; the card is still there.
+#[test]
+#[ignore = "needs an NVIDIA RTX card, NGX from its driver, VICTORY_DLSS_DLL and VICTORY_DLSS_RR_DLL"]
+fn ray_reconstruction_evaluates_title_textures_on_a_host_list() {
+    let Some(setup) = rr_setup() else { return };
+    let host = crate::host::host().expect("a host GPU");
+    let ngx = ngx_with(&setup).expect("NGX starts on the host device");
+    let preset = ngx.rr.clone().expect("NGX runs ray reconstruction here");
+    let (display, render) = ((2560, 1440), (2560, 1440));
+    let flags = Flags {
+        hdr: true,
+        depth_inverted: true,
+        auto_exposure: true,
+        ..Flags::default()
+    };
+    let feature = Feature::made_as(
+        ngx,
+        Create {
+            render,
+            display,
+            flags,
+            mode: Mode::Dlaa,
+        },
+        Kind::RayReconstruction(preset),
+        ngx.preset,
+    )
+    .expect("the ray reconstruction feature is made");
+    let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let inputs = Inputs {
+        color: title_texture(render, DXGI_FORMAT_R16G16B16A16_FLOAT, target, rt),
+        depth: title_texture(render, DXGI_FORMAT_R32_FLOAT, target, rt),
+        motion: title_texture(render, DXGI_FORMAT_R16G16_FLOAT, target, rt),
+        exposure: std::ptr::null(),
+        reactive: std::ptr::null(),
+        output: title_texture(
+            display,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        ),
+    };
+    for show in [0, 0, 0, 2] {
+        rr::show_for_test(show);
+        let list = host.new_list().unwrap();
+        let mut pass = crate::external::Pass::new(&list);
+        let values = Frame {
+            jitter: [0.25, -0.25],
+            motion_scale: [1.0, 1.0],
+            render,
+            reset: false,
+            pre_exposure: 1.0,
+            frame_ms: 16.7,
+        };
+        rr::evaluate_in(&feature, &mut pass, &inputs, &values)
+            .expect("ray reconstruction evaluates on the title's textures");
+        list.close();
+        host.execute_sync_internal(&list);
+    }
+    rr::show_for_test(0);
+    // SAFETY: plain query.
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("the device is still there");
 }

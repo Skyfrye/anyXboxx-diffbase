@@ -14,6 +14,11 @@
 //! context of its own from then on, made from a copy of the title's
 //! description.
 //!
+//! With `VICTORY_DLSS_RR=1` a context of ours gets a DLSS ray
+//! reconstruction feature too, which its dispatches evaluate instead of
+//! super resolution while it works; once one of its evaluations fails, super
+//! resolution takes the dispatches from the next frame on.
+//!
 //! The jitter phase count the title asks for is never 0: the title divides
 //! by it (`victory_loader::resolution`'s notes). Ours is FidelityFX's own
 //! count; one FidelityFX gives as 0 or less is replaced by that count.
@@ -186,7 +191,16 @@ impl Saved {
 
 /// A context of ours: the DLSS feature made for the title's context.
 struct Ours {
-    feature: Arc<dlss::Feature>,
+    /// DLSS's super resolution: made with the context, or, when ray
+    /// reconstruction was made in its place, once that fails (it holds
+    /// hundreds of MiB on the card).
+    feature: Mutex<Option<Arc<dlss::Feature>>>,
+    /// What the features were made for.
+    asked: dlss::Create,
+    /// Ray reconstruction's, if asked for and made.
+    rr: Option<Arc<dlss::Feature>>,
+    /// Ray reconstruction failed: super resolution goes on.
+    rr_broken: Arc<AtomicBool>,
     auto_exposure: bool,
     saved: Mutex<Saved>,
     /// DLSS cannot take this context's dispatches: FidelityFX does.
@@ -196,6 +210,18 @@ struct Ours {
 }
 
 impl Ours {
+    /// Super resolution's feature, made now if it was left for later; why
+    /// not, if NGX does not make it.
+    fn super_resolution(&self) -> Result<Arc<dlss::Feature>, String> {
+        let mut feature = self.feature.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = feature.as_ref() {
+            return Ok(f.clone());
+        }
+        let made = dlss::Feature::new(self.asked)?;
+        *feature = Some(made.clone());
+        Ok(made)
+    }
+
     /// The FidelityFX context to go on with, made now if needed.
     fn console_context(&self) -> Option<usize> {
         let mut context = self.console.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,10 +353,20 @@ extern "system" fn ffxCreateContext(
         // SAFETY: a description of this type.
         let c = unsafe { &*upscale.cast::<CreateUpscale>() };
         let asked = desc::create(c, mode());
-        match dlss::Feature::new(asked) {
+        // Ray reconstruction upscales too: super resolution waits until it
+        // is needed.
+        let rr = rr_feature(asked);
+        let feature = match rr {
+            Some(_) => Ok(None),
+            None => dlss::Feature::new(asked).map(Some),
+        };
+        match feature {
             Ok(feature) => {
                 let ours = Arc::new(Ours {
-                    feature,
+                    feature: Mutex::new(feature),
+                    asked,
+                    rr,
+                    rr_broken: Arc::new(AtomicBool::new(false)),
                     auto_exposure: asked.flags.auto_exposure,
                     // SAFETY: the title's chain.
                     saved: Mutex::new(unsafe { Saved::of(desc) }),
@@ -361,6 +397,30 @@ extern "system" fn ffxCreateContext(
     };
     // SAFETY: the title's upscaler, with the title's own arguments.
     unsafe { (console.create)(context, desc, alloc) }
+}
+
+/// Ray reconstruction's feature for `asked`, if it is asked for and NGX
+/// makes it (else said once, and super resolution alone upscales).
+fn rr_feature(asked: dlss::Create) -> Option<Arc<dlss::Feature>> {
+    let rr = matches!(dlss::readiness(), dlss::Readiness::Ready(s) if s.rr.is_some());
+    if !rr {
+        return None;
+    }
+    match dlss::Feature::new_rr(asked) {
+        Ok(feature) => {
+            once(format!(
+                "ray reconstruction on: it denoises and upscales in place of super resolution ({}x{} to {}x{})",
+                asked.render.0, asked.render.1, asked.display.0, asked.display.1
+            ));
+            Some(feature)
+        }
+        Err(why) => {
+            once(format!(
+                "ray reconstruction not used: {why}; super resolution upscales"
+            ));
+            None
+        }
+    }
 }
 
 /// `ffxDestroyContext(context, allocation callbacks)`.
@@ -642,13 +702,30 @@ fn upscale(ours: &Ours, d: &DispatchUpscale) -> bool {
         }
     };
     let inputs = desc::inputs(d, ours.auto_exposure, t);
-    if dlss::dispatch(
-        &ours.feature,
-        d.command_list,
-        inputs,
-        desc::frame(d, t),
-        failed,
-    ) {
+    if let Some(rr) = &ours.rr
+        && !ours.rr_broken.load(Ordering::Relaxed)
+    {
+        let rr_broken = ours.rr_broken.clone();
+        let failed = move |why: String| {
+            if !rr_broken.swap(true, Ordering::Relaxed) {
+                tracing::warn!(%why, "DLSS ray reconstruction: stops; super resolution upscales from the next frame");
+                println!(
+                    "dlss rr        stopped: {why}; super resolution upscales from the next frame"
+                );
+            }
+        };
+        if dlss::dispatch(rr, d.command_list, inputs, desc::frame(d, t), failed) {
+            return true;
+        }
+    }
+    let feature = match ours.super_resolution() {
+        Ok(feature) => feature,
+        Err(why) => {
+            ours.give_up(&why);
+            return false;
+        }
+    };
+    if dlss::dispatch(&feature, d.command_list, inputs, desc::frame(d, t), failed) {
         return true;
     }
     ours.give_up("the dispatch's command list records nothing");

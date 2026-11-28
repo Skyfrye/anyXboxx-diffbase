@@ -4686,6 +4686,12 @@ impl State {
         {
             self.light_probe(list, p, false);
         }
+        if let Some(p) = p
+            && crate::dlss::rr::watching()
+            && p.stages.iter().any(|s| s.shader.gbuffer)
+        {
+            crate::dlss::rr::gbuffer_drawn(&self.targets, self.depth);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(p) = p {
             self.dispatch_dump_at(list, p, None, false);
