@@ -29,6 +29,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_TLAS>` in [`ROOT_CBV_SPACE`] carrying the host
+/// hardware DXR Tier 1.1 top-level acceleration structure (`RaytracingAccelerationStructure`)
+/// bound via `SetComputeRootShaderResourceView(param, tlas_gpu_va)`.
+pub const SLOT_TLAS: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -437,6 +441,32 @@ impl Shader {
         h
     }
 
+    /// The handle of a root `RaytracingAccelerationStructure` SRV at `t<slot>`
+    /// in [`ROOT_CBV_SPACE`] (bound directly via `SetComputeRootShaderResourceView`).
+    pub fn root_rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // ResourceKind::RTAccelerationStructure = 16
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -692,30 +722,50 @@ impl Shader {
             }
             let mut srvs = None;
             if !self.root_srvs.is_empty() {
-                let ty = self
+                let raw_ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+                let raw_p = self.m.ptr(raw_ty);
+                let raw_u = self.m.undef(raw_p);
+                let mut rtas_u = None;
+                let mut rtas_tag = None;
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    let is_rtas = slot == SLOT_TLAS;
+                    let (var_u, shape, extra) = if is_rtas {
+                        let u = *rtas_u.get_or_insert_with(|| {
+                            let ty = self.m.named_struct(
+                                "struct.RaytracingAccelerationStructure",
+                                vec![self.t.i32],
+                            );
+                            let p = self.m.ptr(ty);
+                            self.m.undef(p)
+                        });
+                        let tag = *rtas_tag.get_or_insert_with(|| {
+                            let t = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                            self.m.md_node(t)
+                        });
+                        (u, 16u32, Some(tag))
+                    } else {
+                        (raw_u, 11u32, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(u)),
+                        Some(self.m.md_value(var_u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));

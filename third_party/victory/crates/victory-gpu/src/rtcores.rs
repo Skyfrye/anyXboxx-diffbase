@@ -227,6 +227,17 @@ pub fn host_tlas_gpu_va(title_tlas_va: u64) -> Option<u64> {
     s.scene.as_ref()?.tlas_gpu_va(title_tlas_va)
 }
 
+/// Returns the GPU virtual address of the primary (largest) live host hardware
+/// TLAS, for binding to `victory_shader::emit::SLOT_TLAS`.
+#[cfg(windows)]
+pub fn primary_tlas_gpu_va() -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    s.scene.as_ref()?.primary_tlas_gpu_va()
+}
+
 /// Writes a `RaytracingAccelerationStructure` SRV for the host TLAS matching
 /// `title_tlas_va` into `cpu_dest`, returning `true` if the host TLAS exists.
 #[cfg(windows)]

@@ -80,6 +80,16 @@ impl DxrScene {
         self.tlases.get(&title_tlas_va).map(|t| t.as_buf.gpu_va)
     }
 
+    /// Returns the GPU VA of the largest live host TLAS (most resolved instances),
+    /// used as the primary hardware TLAS bound to `SLOT_TLAS`.
+    pub fn primary_tlas_gpu_va(&self) -> Option<u64> {
+        self.tlases
+            .values()
+            .filter(|t| t.instances > 0)
+            .max_by_key(|t| t.instances)
+            .map(|t| t.as_buf.gpu_va)
+    }
+
     /// Records a BLAS copy/compact alias (`CopyRaytracingAccelerationStructure`)
     /// so TLAS instances referencing `dest_va` resolve to the host BLAS built at `src_va`.
     /// Returns any previously cached BLAS displaced at `dest_va` so callers can retire it safely.
@@ -420,5 +430,151 @@ mod tests {
         assert!((f32::from_bits(out[1][1]) - 6.0).abs() < 1e-4, "ray 1 t=6.0");
         assert_eq!(out[1][2], 0x777, "ray 1 instance_id");
         assert_eq!(out[1][3], 1, "ray 1 prim 1");
+    }
+
+    /// Live RTX 5080 RT-core test verifying `SLOT_TLAS` bound directly via
+    /// `SetComputeRootShaderResourceView` (zero descriptor heap slot for TLAS).
+    #[test]
+    fn root_srv_tlas_hardware_trace_on_rt_cores() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+        let mesh = DecodedMesh {
+            vertices: vec![[-2.0, -2.0, 9.0], [2.0, -2.0, 9.0], [0.0, 2.0, 9.0]],
+            indices: vec![0, 1, 2],
+            opaque: true,
+        };
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let blas_va = 0x4_0000_1000u64;
+        let tlas_va = 0x4_0000_2000u64;
+        let _keep_b = scene.build_blas_from_mesh(&list.list, blas_va, &mesh).expect("blas");
+        let inst = [rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: 0x0000_0321 | (0xFF << 24),
+            hit_flags: 0,
+            structure: blas_va,
+        }];
+        let (resolved, _keep_t, _) = scene.build_tlas(&list.list, tlas_va, &inst).expect("tlas");
+        assert_eq!(resolved, 1);
+        let host_tlas_va = scene.primary_tlas_gpu_va().expect("primary tlas");
+
+        let hit_bytes = 16u64;
+        let hbuf = scene.dxr.create_as_buffer(hit_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("hits");
+        let readback: ID3D12Resource = {
+            let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: hit_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut r = None;
+            unsafe { scene.dxr.device5.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut r) }.expect("rb");
+            r.unwrap()
+        };
+
+        let heap: ID3D12DescriptorHeap = unsafe {
+            scene.dxr.device5.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.expect("heap");
+        let hits_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 4,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        let cpu0 = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe { scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), cpu0) };
+
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(victory_shader::emit::SLOT_TLAS),
+                    RegisterSpace: victory_shader::emit::ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1,
+                    pParameters: &param,
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None) }.expect("serialize rs");
+        let blob = blob.expect("rs blob");
+        let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
+
+        let cs_bytes = victory_shader::emit::rayquery::probe_root_tlas_trace_cs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { scene.dxr.device5.CreateComputePipelineState(&pso_desc) }.expect("pso");
+
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&hbuf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap)]);
+            list.list.SetComputeRootSignature(&rs);
+            list.list.SetComputeRootShaderResourceView(0, host_tlas_va);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &hbuf, 0, hit_bytes);
+        }
+        list.close();
+        host.execute(&[&list]);
+
+        let mut ptr = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut ptr)) }.expect("map");
+        let out = unsafe { *(ptr.cast::<[u32; 4]>()) };
+        unsafe { readback.Unmap(0, None) };
+
+        assert_eq!(out[0], 1, "root SRV RTAS trace must hit");
+        assert!((f32::from_bits(out[1]) - 9.0).abs() < 1e-4, "expected t=9.0, got {}", f32::from_bits(out[1]));
+        assert_eq!(out[2], 0x321, "expected instance_id=0x321");
+        assert_eq!(out[3], 0, "expected prim=0");
     }
 }

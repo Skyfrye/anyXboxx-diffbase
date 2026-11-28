@@ -252,6 +252,58 @@ pub fn probe_trace_cs() -> Vec<u8> {
     s.finish()
 }
 
+/// Emits a minimal SM 6.6 compute shader that binds the TLAS directly via
+/// root SRV `t<SLOT_TLAS>, space<ROOT_CBV_SPACE>` (`root_rtas_handle`) —
+/// zero descriptor heap slots needed for the TLAS — and traces one ray from
+/// `(0, 0, 0)` along `(0, 0, 1)` up to `tMax = 100.0`, storing
+/// `[status, ray_t_bits, inst_id, prim_idx]` into `ResourceDescriptorHeap[0]`.
+pub fn probe_root_tlas_trace_cs() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([1, 1, 1]);
+    let entry = s.entry;
+    let loop_hdr = s.m.new_block();
+    let done = s.m.new_block();
+
+    let c0 = s.m.i32(0);
+    let c255 = s.m.i32(255);
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let f1 = s.m.f32(1.0f32.to_bits());
+    let f100 = s.m.f32(100.0f32.to_bits());
+    let i32t = s.t.i32;
+    let undef_i32 = s.m.undef(i32t);
+    let align4 = s.m.i32(4);
+    let mask_xyzw = s.m.i8(0xf);
+
+    let tlas = s.root_rtas_handle(super::SLOT_TLAS);
+    let hits = s.heap_handle(entry, c0, false, false, (11 | 0x1000, 0));
+
+    let q = s.allocate_ray_query(entry, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
+    s.ray_query_trace_ray_inline(
+        entry,
+        q,
+        tlas,
+        c0,
+        c255,
+        RayDesc { origin: [f0, f0, f0], t_min: f0, direction: [f0, f0, f1], t_max: f100 },
+    );
+    s.m.terminate(entry, Term::Br(loop_hdr));
+
+    let cont = s.ray_query_proceed(loop_hdr, q);
+    s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, done));
+
+    let status = s.ray_query_state_i32(done, op::COMMITTED_STATUS, q);
+    let ray_t_f = s.ray_query_state_f32(done, op::COMMITTED_RAY_T, q);
+    let ray_t = s.m.cast(done, Cast::Bitcast, ray_t_f, i32t);
+    let inst_id = s.ray_query_state_i32(done, op::COMMITTED_INSTANCE_ID, q);
+    let prim_idx = s.ray_query_state_i32(done, op::COMMITTED_PRIMITIVE_INDEX, q);
+
+    let void = s.t.void;
+    s.op(done, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[hits, c0, undef_i32, status, ray_t, inst_id, prim_idx, mask_xyzw, align4]);
+    s.m.terminate(done, Term::Ret);
+
+    s.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +321,22 @@ mod tests {
             let path = std::env::var_os("VICTORY_DXIL").map(std::path::PathBuf::from);
             if let Ok(mut v) = crate::emit::validator::Validator::load(path.as_deref()) {
                 v.validate(&mut bytes).expect("dxil.dll validates RayQuery SM 6.6 shader");
+            }
+        }
+    }
+
+    #[test]
+    fn probe_root_tlas_trace_cs_emits_valid_dxil() {
+        let mut bytes = probe_root_tlas_trace_cs();
+        let container = crate::Container::parse(&bytes).expect("DXBC container parses");
+        let sfi0 = container.part(crate::FourCC::SFI0).expect("SFI0 present").data;
+        let features = u64::from_le_bytes(sfi0.try_into().unwrap());
+        assert_ne!(features & 0x10_0000, 0, "SFI0 missing RAYTRACING_TIER_1_1: {features:#x}");
+        #[cfg(windows)]
+        {
+            let path = std::env::var_os("VICTORY_DXIL").map(std::path::PathBuf::from);
+            if let Ok(mut v) = crate::emit::validator::Validator::load(path.as_deref()) {
+                v.validate(&mut bytes).expect("dxil.dll validates Root SRV RTAS RayQuery shader");
             }
         }
     }
