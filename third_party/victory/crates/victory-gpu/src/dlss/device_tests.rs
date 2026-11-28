@@ -5,6 +5,8 @@
 //! VICTORY_DLSS_DLL=<folder or nvngx_dlss.dll> cargo test -p victory-gpu --lib dlss -- --ignored
 //! ```
 //!
+//! (`VICTORY_DLSS_PRESET` picks the model as in the game.)
+//!
 //! Without the model it says why and passes; with it, NGX must start, make
 //! the feature and upscale.
 
@@ -67,13 +69,27 @@ fn half(bits: u16) -> f32 {
 #[ignore = "needs an NVIDIA RTX card, NGX from its driver and VICTORY_DLSS_DLL"]
 fn dlss_upscales_synthetic_frames_on_the_card() {
     let model = std::env::var_os("VICTORY_DLSS_DLL").map(PathBuf::from);
-    let setup = match check(Some("1"), Some("quality"), model.as_deref(), ngx::core_path) {
+    let preset = std::env::var("VICTORY_DLSS_PRESET").ok();
+    let setup = match check(
+        Some("1"),
+        Some("quality"),
+        preset.as_deref(),
+        model.as_deref(),
+        ngx::file_version,
+        ngx::core_path,
+    ) {
         Readiness::Ready(setup) => setup,
         other => {
             eprintln!("DLSS device test skipped: {other:?}");
             return;
         }
     };
+    eprintln!(
+        "DLSS model {} version {:?}, preset {}",
+        setup.model.display(),
+        setup.version,
+        setup.preset.name()
+    );
     let host = crate::host::host().expect("a host GPU");
     let ngx = ngx_with(&setup).expect("NGX starts on the host device and runs DLSS");
     let (display, mode) = ((1920, 1080), Mode::Quality);
@@ -298,7 +314,15 @@ fn title_texture(
 #[ignore = "needs an NVIDIA RTX card, NGX from its driver and VICTORY_DLSS_DLL"]
 fn dlss_evaluates_title_textures_on_a_host_list() {
     let model = std::env::var_os("VICTORY_DLSS_DLL").map(PathBuf::from);
-    let setup = match check(Some("1"), Some("quality"), model.as_deref(), ngx::core_path) {
+    let preset = std::env::var("VICTORY_DLSS_PRESET").ok();
+    let setup = match check(
+        Some("1"),
+        Some("quality"),
+        preset.as_deref(),
+        model.as_deref(),
+        ngx::file_version,
+        ngx::core_path,
+    ) {
         Readiness::Ready(setup) => setup,
         other => {
             eprintln!("DLSS device test skipped: {other:?}");
@@ -381,6 +405,64 @@ fn dlss_evaluates_title_textures_on_a_host_list() {
     .unwrap_err();
     assert!(why.contains("depth"), "{why}");
     list.close();
+}
+
+/// The preset hint reaches the model: what each feature adds to DLSS's
+/// memory on the card is the model's (the programming guide's table at
+/// 2560x1440 on RTX 40 and 50 cards: 144 MB for K, 201 MB for L, 204 MB for
+/// M), and the DLL's default at Quality is K. Alone in its process, so that
+/// no feature released before it is cached and reused:
+///
+/// ```text
+/// VICTORY_DLSS_DLL=<...> cargo test -p victory-gpu --lib -- --ignored --exact dlss::device_tests::the_preset_hint_picks_the_model
+/// ```
+#[test]
+#[ignore = "needs an NVIDIA RTX card, NGX from its driver and VICTORY_DLSS_DLL"]
+fn the_preset_hint_picks_the_model() {
+    let model = std::env::var_os("VICTORY_DLSS_DLL").map(PathBuf::from);
+    let setup = match check(
+        Some("1"),
+        Some("quality"),
+        None,
+        model.as_deref(),
+        ngx::file_version,
+        ngx::core_path,
+    ) {
+        Readiness::Ready(setup) => setup,
+        other => {
+            eprintln!("DLSS device test skipped: {other:?}");
+            return;
+        }
+    };
+    let ngx = ngx_with(&setup).expect("NGX starts on the host device and runs DLSS");
+    let create = Create {
+        render: (1707, 960),
+        display: (2560, 1440),
+        flags: Flags {
+            hdr: true,
+            depth_inverted: true,
+            auto_exposure: true,
+            ..Flags::default()
+        },
+        mode: Mode::Quality,
+    };
+    // All kept alive: each adds its own.
+    let mut made = Vec::new();
+    for preset in [Preset::K, Preset::M, Preset::Default, Preset::L, Preset::J] {
+        let feature = Feature::made_with(ngx, create, preset).expect("the DLSS feature is made");
+        let mib = feature.vram.expect("DLSS's stats") as f64 / 1048576.0;
+        eprintln!("preset {}: {mib:.1} MiB", preset.name());
+        made.push((preset, mib, feature));
+    }
+    let of = |p: Preset| made.iter().find(|(q, ..)| *q == p).unwrap().1;
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.05 * b;
+    assert!(of(Preset::M) > 1.2 * of(Preset::K), "M is the larger model");
+    assert!(of(Preset::L) > 1.2 * of(Preset::K), "L is the larger model");
+    assert!(near(of(Preset::J), of(Preset::K)), "J is K's size");
+    assert!(
+        near(of(Preset::Default), of(Preset::K)),
+        "the default at Quality is K"
+    );
 }
 
 /// Records a copy of `texture` into a new read-back buffer.
