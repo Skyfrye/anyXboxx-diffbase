@@ -461,7 +461,7 @@ impl<'a> Lower<'a> {
     /// address (the operand's low dword holds the structure's base too).
     /// A slot (node) of the window, by lane: dwords 0-8 the vertices, 9-11
     /// the cached `t`, `u`, `v` (sign-flipped for a back face), 12
-    /// `geometry << 8`, 13 the primitive, 15 the vertex-order byte (`0x09`).
+    /// `geometry << 8 | 1` (opaque), 13 the primitive, 15 the vertex-order byte (`0x09`).
     /// Slots start at 4 (node 0 reads as the structure's header, all zero;
     /// node 2 is the BLAS root; pointer 0 would read as "none").
     fn bvh_hardware_rt_closest_hit(
@@ -572,6 +572,29 @@ impl<'a> Lower<'a> {
         let rooted = self.s.m.cmp(check_end, pred::EQ, words[12], root);
         let ours = self.s.m.bin(check_end, Bin::And, marked, bound);
         let ours = self.s.m.bin(check_end, Bin::And, ours, rooted);
+        // And a ray D3D12 defines a trace for: origin and direction finite,
+        // a direction, an extent above 0 and finite (a NaN or negative
+        // `TMax` is undefined; the console's walk just misses such a ray).
+        self.cur = check_end;
+        let inf = self.s.m.f32(f32::INFINITY.to_bits());
+        let fzero = self.s.m.f32(0.0f32.to_bits());
+        let mut fine = ours;
+        let mut length = fzero;
+        for (n, &x) in ray.origin.iter().chain(ray.direction.iter()).enumerate() {
+            let size = self.unary(6, x);
+            let finite = self.s.m.cmp(check_end, pred::OLT, size, inf);
+            fine = self.s.m.bin(check_end, Bin::And, fine, finite);
+            if n >= 3 {
+                length = self.s.m.bin(check_end, Bin::Add, length, size);
+            }
+        }
+        let some = self.s.m.cmp(check_end, pred::OGT, length, fzero);
+        let ahead = self.s.m.cmp(check_end, pred::OGT, ray.extent, fzero);
+        let bounded = self.s.m.cmp(check_end, pred::OLT, ray.extent, inf);
+        for c in [some, ahead, bounded] {
+            fine = self.s.m.bin(check_end, Bin::And, fine, c);
+        }
+        let ours = fine;
         let count = words[3];
         self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
@@ -608,7 +631,11 @@ impl<'a> Lower<'a> {
         let t_num = self.s.m.bin(b, Bin::Xor, ray_t_bits, flip);
         let u_num = self.s.m.bin(b, Bin::Xor, bary_u_bits, flip);
         let v_num = self.s.m.bin(b, Bin::Xor, bary_v_bits, flip);
+        // Dword 12: the geometry above bit 8, opaque (bit 0): the hardware
+        // trace took the hit as opaque, so the walk must not run its
+        // alpha test on it (a rejection there has no next hit to go on to).
         let geom_shifted = self.s.m.bin(b, Bin::Shl, geom_idx, k8);
+        let geom_shifted = self.s.m.bin(b, Bin::Or, geom_shifted, k1);
         let o36 = at(self, b, 36);
         self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o36, undef_i32, t_num, u_num, v_num, geom_shifted, mask_xyzw, align4]);
         let o52 = at(self, b, 52);
