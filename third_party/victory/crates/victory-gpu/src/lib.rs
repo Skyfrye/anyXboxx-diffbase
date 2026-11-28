@@ -50,6 +50,8 @@ pub mod dlss;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;

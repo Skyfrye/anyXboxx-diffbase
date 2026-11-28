@@ -100,6 +100,7 @@ mod own_bits;
 mod oracle_tests;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+pub mod rayquery;
 mod rect;
 #[cfg(all(test, windows))]
 mod rows_tests;
