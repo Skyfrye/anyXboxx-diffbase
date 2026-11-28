@@ -604,6 +604,9 @@ impl State {
                 None
             };
             let contig = contig.as_deref();
+            // Counted here and added to the maps once (two map updates per
+            // instance, 33,000 instances a frame, before).
+            let (mut masks, mut kinds) = ([0u64; 256], [0u64; 256]);
             for n in 0..count {
                 let i = if let Some(buf) = contig {
                     // SAFETY: `buf` is at least `count * 64` bytes.
@@ -628,14 +631,22 @@ impl State {
                         i.id_mask & 0xff_ffff, i.id_mask >> 24, i.hit_flags & 0xff_ffff, i.hit_flags >> 24, i.structure, i.transform
                     ));
                 }
-                *c.masks.entry(i.id_mask >> 24).or_default() += 1;
-                *c.instance_flags.entry(i.hit_flags >> 24).or_default() += 1;
+                masks[(i.id_mask >> 24) as usize] += 1;
+                kinds[(i.hit_flags >> 24) as usize] += 1;
                 if i.structure != 0 && !self.bottoms.contains_key(&i.structure) {
                     c.unknown += 1;
                 }
                 #[cfg(windows)]
                 if self.scene.is_some() {
                     instances.push(i);
+                }
+            }
+            for (k, (&m, &f)) in masks.iter().zip(&kinds).enumerate() {
+                if m > 0 {
+                    *c.masks.entry(k as u32).or_default() += m;
+                }
+                if f > 0 {
+                    *c.instance_flags.entry(k as u32).or_default() += f;
                 }
             }
             #[cfg(windows)]
@@ -880,6 +891,16 @@ impl State {
 /// # Safety
 /// `descs` is the array the title passed.
 pub unsafe fn built(list: usize, count: u32, descs: u64) {
+    // Diagnostic: `VICTORY_RT_HOOK_SLEEP_MS=n` holds the title's thread n ms
+    // in every call, as the hook's own cost did before it was cut (the
+    // blinking was gone then); under `VICTORY_AB` it alternates.
+    static SLEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *SLEEP.get_or_init(|| std::env::var("VICTORY_RT_HOOK_SLEEP_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    #[cfg(feature = "diagnostics")]
+    let ms = if crate::ab::pick("VICTORY_RT_HOOK_SLEEP_MS") == Some(false) { 0 } else { ms };
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
     let t0 = Instant::now();
     // SAFETY: as the caller's.
     unsafe { built_timed(list, count, descs, t0) };

@@ -37,6 +37,16 @@ fn refit() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_REFIT").is_none_or(|v| v != "0"))
 }
 
+/// Whether this update refits in place: [`refit`], and in a diagnostics
+/// build `VICTORY_RT_REFIT` among `VICTORY_AB`'s switches.
+fn refit_now() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RT_REFIT") {
+        return on && refit();
+    }
+    refit()
+}
+
 /// A built host hardware TLAS and its instance count.
 pub struct HostTlas {
     pub as_buf: AccelerationStructure,
@@ -218,7 +228,7 @@ impl DxrScene {
         }
 
         let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
-        if update && refit() {
+        if update && refit_now() {
             if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape) {
                 let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
                 keep.push(scratch);
@@ -300,17 +310,18 @@ impl DxrScene {
             });
         }
         let resolved = host_instances.len() as u32;
-        let (as_buf, scratch, inst_buf) = self.dxr.build_tlas(
+        let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            Some(&mut self.uploads),
         )?;
         let frame = crate::frame::current();
         let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
         self.tlases.retain(|_, t| t.frame + TLAS_STALE_FRAMES >= frame);
-        Ok((resolved, BuildKeepAlive { buffers: vec![scratch, inst_buf] }, old))
+        Ok((resolved, BuildKeepAlive { buffers: std::iter::once(scratch).chain(inst_buf).collect() }, old))
     }
 }
 

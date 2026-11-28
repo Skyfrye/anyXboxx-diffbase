@@ -404,6 +404,19 @@ impl DxrContext {
         instances: &[Instance],
         flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     ) -> windows::core::Result<(AccelerationStructure, ID3D12Resource, ID3D12Resource)> {
+        let (as_buf, scratch, inst) = self.build_tlas_from(list, instances, flags, None)?;
+        Ok((as_buf, scratch, inst.expect("an instance buffer of its own")))
+    }
+
+    /// [`DxrContext::build_tlas`], the instance descriptions in `uploads`
+    /// when given (then no buffer of their own is returned).
+    pub fn build_tlas_from(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        instances: &[Instance],
+        flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
+        uploads: Option<&mut UploadArena>,
+    ) -> windows::core::Result<(AccelerationStructure, ID3D12Resource, Option<ID3D12Resource>)> {
         let list4: ID3D12GraphicsCommandList4 = list.cast()?;
         let raw: Vec<RawInstanceDesc> = instances
             .iter()
@@ -418,9 +431,15 @@ impl DxrContext {
         let bytes = unsafe {
             std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len() * size_of::<RawInstanceDesc>())
         };
-        let inst_buf = self.create_upload_buffer(bytes)?;
-        // SAFETY: valid upload buffer.
-        let inst_va = if raw.is_empty() { 0 } else { unsafe { inst_buf.GetGPUVirtualAddress() } };
+        let (inst_buf, inst_va) = match uploads {
+            Some(arena) if !raw.is_empty() => (None, arena.put(self, bytes)?),
+            _ => {
+                let buf = self.create_upload_buffer(bytes)?;
+                // SAFETY: valid upload buffer.
+                let va = if raw.is_empty() { 0 } else { unsafe { buf.GetGPUVirtualAddress() } };
+                (Some(buf), va)
+            }
+        };
 
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
