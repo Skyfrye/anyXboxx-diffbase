@@ -132,6 +132,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_GROUP_ROWS",
             "VICTORY_LOOP_ONE_EXIT",
+            // The console's BVH node test lowered to a hardware ray query
+            // against the host's TLAS slot, or emulated: two translations.
+            "VICTORY_RT_CORES_TRACE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
