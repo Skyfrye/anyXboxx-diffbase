@@ -37,6 +37,7 @@ mod manifest;
 mod noconsole;
 mod options;
 mod output;
+mod pc_icons;
 mod picker;
 mod processes;
 mod profile;

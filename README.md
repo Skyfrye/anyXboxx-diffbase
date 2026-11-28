@@ -120,6 +120,7 @@ A card preset (8 GB, 12 GB) and the Advanced panel still win over these values. 
 - **Mouse**: click the picture to take the mouse. It then turns the camera, the left button is the right trigger and the right button is the left trigger. F9 takes the mouse or lets it go, and switching to another window lets it go.
 - **F3**: shows or hides the stats overlay.
 - Confirm: Enter. Back: Backspace. Menu: Esc. A gamepad works too.
+- **PC key icons** (Features card, off by default): the game's controller buttons drawn as keyboard keys and the mouse ([neverresetbr/iconicpink-blue](https://github.com/neverresetbr/iconicpink-blue)). They are made once from your own `data.rpf` (only read) into `%LOCALAPPDATA%\AnyXboxX-diffbase\pc-icons`, and the game reads them in place of the originals; your game folder is never changed. With them on, the keys follow the icons: A Shift, B R, X Space, Y F, bumpers Tab and Q, triggers the mouse buttons, stick clicks Ctrl and C, Menu Esc, View V, the D-pad on the arrows (Enter and Backspace still confirm and go back).
 
 ## What differs from upstream AnyXboxX
 

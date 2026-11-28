@@ -1,6 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`), and the mouse its right stick and
+//! stand-in gamepad (`FALLBACK_BUTTONS`, or `PC_BUTTONS` with `VICTORY_PAD_KEYS=pc`), and the mouse its right stick and
 //! triggers once a click on the picture took it ([`Pointer`]). The keyboard
 //! is a device of its own too. A poll thread turns host state into readings
 //! (a new one per change) and runs device callbacks on connect and
@@ -81,6 +81,39 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'F', LEFT_STICK),
     (b'H', RIGHT_STICK),
 ];
+
+/// The stand-in gamepad with `VICTORY_PAD_KEYS=pc`: the keys the PC key icons show (the
+/// launcher's "PC key icons"): A Shift, B R, X Space, Y F, LB Tab, RB Q, Menu Esc, View V,
+/// L3 Ctrl, R3 C, the D-pad on the arrows; triggers on the mouse buttons only (right: left
+/// trigger, left: right trigger). Enter and Backspace stay A and B, for menus.
+const PC_BUTTONS: [(u8, u32); 18] = [
+    (0x1B, MENU), // Esc
+    (b'V', VIEW),
+    (0xA0, A), // left and right Shift
+    (0xA1, A),
+    (0x0D, A), // Enter
+    (b'R', B),
+    (0x08, B),    // Backspace
+    (0x20, X),    // Space
+    (b'F', Y),
+    (0x26, UP), // arrows
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+    (0x09, LEFT_SHOULDER), // Tab
+    (b'Q', RIGHT_SHOULDER),
+    (0xA2, LEFT_STICK), // left and right Ctrl
+    (0xA3, LEFT_STICK),
+    (b'C', RIGHT_STICK),
+];
+
+/// The stand-in pad's table for `keys`.
+fn buttons_of(keys: super::keymap::PadKeys) -> &'static [(u8, u32)] {
+    match keys {
+        super::keymap::PadKeys::Classic => &FALLBACK_BUTTONS,
+        super::keymap::PadKeys::Pc => &PC_BUTTONS,
+    }
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -234,6 +267,10 @@ fn mouse_scale(value: Option<&str>) -> f32 {
 }
 
 fn fallback(keys: &[KeyState], mouse: Mouse) -> PadState {
+    fallback_with(super::keymap::pad_keys(), keys, mouse)
+}
+
+fn fallback_with(layout: super::keymap::PadKeys, keys: &[KeyState], mouse: Mouse) -> PadState {
     // The controls are written for QWERTY; `keymap` says which key each one is on this keyboard.
     let on = |logical: u8| {
         let vk = super::keymap::resolve(logical);
@@ -243,13 +280,17 @@ fn fallback(keys: &[KeyState], mouse: Mouse) -> PadState {
             0.0
         }
     };
+    // Z and C are the triggers of the classic table; with the PC icons C is R3 and the triggers
+    // are the mouse's.
+    let classic = layout == super::keymap::PadKeys::Classic;
+    let key_trigger = |logical: u8| if classic { on(logical) } else { 0.0 };
     PadState {
-        buttons: FALLBACK_BUTTONS
+        buttons: buttons_of(layout)
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: f32::max(on(b'Z'), f32::from(u8::from(mouse.right))),
-        right_trigger: f32::max(on(b'C'), f32::from(u8::from(mouse.left))),
+        left_trigger: f32::max(key_trigger(b'Z'), f32::from(u8::from(mouse.right))),
+        right_trigger: f32::max(key_trigger(b'C'), f32::from(u8::from(mouse.left))),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: (on(b'L') - on(b'J') + mouse.x).clamp(-1.0, 1.0),
@@ -1329,7 +1370,8 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    let table = super::buttons_of(super::super::keymap::pad_keys());
+                    if let Some(&(_, button)) = table.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
                 }
@@ -1470,7 +1512,8 @@ mod host {
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// `Left`, `Right`, `Shift`, `Ctrl`, `Space` (the stand-in pad's table
+    /// maps them to buttons).
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1485,6 +1528,9 @@ mod host {
                     "Down" => 0x28,
                     "Left" => 0x25,
                     "Right" => 0x27,
+                    "Shift" => 0xA0,
+                    "Ctrl" => 0xA2,
+                    "Space" => 0x20,
                     k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
                         k.as_bytes()[0].to_ascii_uppercase()
                     }
@@ -1773,6 +1819,44 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn the_pc_keys_are_the_icons_keys() {
+        use super::super::keymap::PadKeys::{Classic, Pc};
+        let pad = |layout, vks: &[u8], mouse: Mouse| fallback_with(layout, &vks.iter().map(|&v| key(v)).collect::<Vec<_>>(), mouse);
+        let rest = Mouse::default();
+        // Each icon's key presses its button, and nothing else.
+        for (vk, button) in [
+            (0xA0, A),
+            (0xA1, A),
+            (b'R', B),
+            (0x20, X),
+            (b'F', Y),
+            (0x09, LEFT_SHOULDER),
+            (b'Q', RIGHT_SHOULDER),
+            (0x1B, MENU),
+            (b'V', VIEW),
+            (0xA2, LEFT_STICK),
+            (b'C', RIGHT_STICK),
+            (0x26, UP),
+            (0x0D, A),
+            (0x08, B),
+        ] {
+            assert_eq!(pad(Pc, &[vk], rest), PadState { buttons: button, ..Default::default() }, "{vk:#x}");
+        }
+        // The triggers are the mouse's only: C is R3, Z nothing.
+        assert_eq!(pad(Pc, &[b'Z'], rest), PadState::default());
+        let clicks = Mouse { left: true, right: true, ..Default::default() };
+        let p = pad(Pc, &[], clicks);
+        assert_eq!((p.left_trigger, p.right_trigger), (1.0, 1.0));
+        // The sticks as before.
+        let p = pad(Pc, &[b'W', b'D', b'L'], rest);
+        assert_eq!((p.left_x, p.left_y, p.right_x), (1.0, 1.0, 1.0));
+        // The classic table is as it was: Z/C triggers, E bumper, Tab View.
+        assert_eq!(pad(Classic, &[b'C'], rest).right_trigger, 1.0);
+        assert_eq!(pad(Classic, &[0x09], rest).buttons, VIEW);
+        assert_eq!(pad(Classic, &[0x20, 0xA0, b'R'], rest).buttons, 0);
     }
 
     #[test]

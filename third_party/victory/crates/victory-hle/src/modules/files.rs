@@ -204,6 +204,11 @@ fn wide(path: *const u16) -> Wide {
     };
     let host = translate(path_slice);
     trace(path_slice, host.as_deref());
+    // `VICTORY_FILE_REPLACE`: a file of the game folder seen as another.
+    let host = match host {
+        Some(h) => Some(super::file_overlay::replacement_for(path_slice).unwrap_or(h)),
+        None => None,
+    };
     Wide(path, host)
 }
 
@@ -242,7 +247,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     };
     let host = translate(&wide);
     trace(&wide, host.as_deref());
-    host
+    host.map(|h| super::file_overlay::replacement_for(&wide).unwrap_or(h))
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -270,7 +275,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -278,7 +283,23 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    track(handle, path);
+    handle
+}
+
+/// `VICTORY_FILE_OVERLAY`: a handle to an overlaid file is kept, so its `ReadFile`s see the
+/// overlay ([`super::file_overlay`]). The title's path (NUL-terminated wide) says which file.
+fn track(handle: Handle, path: *const u16) {
+    if path.is_null() || handle as isize == -1 {
+        return;
+    }
+    // SAFETY: the title passes a NUL-terminated path.
+    let text = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
+    };
+    super::file_overlay::opened(handle as usize, &text);
 }
 
 pub extern "system" fn CreateFileA(
@@ -292,7 +313,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -300,7 +321,13 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            if handle as isize != -1 {
+                // SAFETY: the title passes a NUL-terminated path.
+                let text = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+                super::file_overlay::opened(handle as usize, &text);
+            }
+            handle
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -325,13 +352,15 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    track(handle, path);
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -536,12 +565,16 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    let overlay = super::file_overlay::before_read(file as usize, overlapped);
     let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
     );
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
     let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if let Some((overlay, offset)) = overlay {
+        overlay_read(&overlay, offset, done, error, buffer, read);
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
@@ -560,6 +593,30 @@ pub extern "system" fn ReadFile(
     // SAFETY: as above.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done
+}
+
+/// `VICTORY_FILE_OVERLAY` on a finished `ReadFile` at `offset`: the overlay's bytes over what
+/// was read. A read still going on after the call (overlapped) cannot be patched: said once.
+fn overlay_read(
+    overlay: &super::file_overlay::Overlay,
+    offset: u64,
+    done: i32,
+    error: u32,
+    buffer: *mut u8,
+    read: *mut u32,
+) {
+    if done == 0 || read.is_null() {
+        if error == windows_sys::Win32::Foundation::ERROR_IO_PENDING || (done != 0 && read.is_null()) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(file = overlay.name, "file overlay: an overlapped ReadFile is not patched"));
+        }
+        return;
+    }
+    // SAFETY: the host wrote how many bytes it read into `read`, and that many into `buffer`.
+    unsafe {
+        let n = *read as usize;
+        overlay.apply(offset, std::slice::from_raw_parts_mut(buffer, n));
+    }
 }
 
 /// The host CRT reads large requests straight into the caller's buffer

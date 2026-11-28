@@ -119,8 +119,15 @@ fn controls_card(app: &mut App, ui: &mut Ui) {
         ui.add_space(tokens::S);
         ui.label(format!("Move: {}", options.keyboard.move_keys()));
         ui.label("Look: the mouse, or I J K L");
-        ui.label(options.keyboard.shoulder_keys());
-        ui.label("Confirm: Enter. Back: Backspace. Menu: Esc.");
+        if options.features.pc_icons {
+            // `VICTORY_PAD_KEYS=pc`: the keys the icons show.
+            ui.label("The keys the PC icons show: A Shift, B R, X Space, Y F");
+            ui.label("Bumpers Tab Q, triggers the mouse buttons, stick clicks Ctrl C");
+            ui.label("Menu: Esc. View: V. D-pad: the arrows. Enter and Backspace also confirm and go back.");
+        } else {
+            ui.label(options.keyboard.shoulder_keys());
+            ui.label("Confirm: Enter. Back: Backspace. Menu: Esc.");
+        }
         ui.add_space(tokens::S);
         ui.label(tokens::body("Mouse").strong());
         hint(
