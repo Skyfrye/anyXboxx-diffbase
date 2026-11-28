@@ -9900,13 +9900,19 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     r = self.unary(7, r);
                 }
-                // The f16 result goes to one half; the other half stays.
+                // The f16 result goes to one half; the other half stays. A
+                // kept half the host has no value for reads zero, as in
+                // `write_half` and `low_half`: the compiler picks a register
+                // whose value is dead for a 16-bit result, an input the host
+                // lacks among them (a vertex program's v2, the primitive id
+                // the hardware loads only when the pixel program asks for it),
+                // and masks the other half off.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
-                let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
-                    None => self.s.m.i32(0),
+                let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                    Some(Ok(o)) => o,
+                    _ => self.s.m.i32(0),
                 };
                 let h = self.f16_result(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
