@@ -44,6 +44,14 @@ pub struct DxrScene {
     tlases: HashMap<u64, HostTlas>,
 }
 
+// SAFETY: D3D12 devices and resources are free-threaded; `DxrScene` is
+// synchronized by its owning mutex, and retired BLAS/TLAS buffers are dropped
+// once after GPU completion.
+unsafe impl Send for CachedBlas {}
+unsafe impl Sync for CachedBlas {}
+unsafe impl Send for HostTlas {}
+unsafe impl Send for DxrScene {}
+
 impl DxrScene {
     /// Creates a scene manager if `device` supports DXR Tier 1.1.
     pub fn new(device: &ID3D12Device) -> Option<Self> {
@@ -74,13 +82,85 @@ impl DxrScene {
 
     /// Records a BLAS copy/compact alias (`CopyRaytracingAccelerationStructure`)
     /// so TLAS instances referencing `dest_va` resolve to the host BLAS built at `src_va`.
-    pub fn copy_blas(&mut self, dest_va: u64, src_va: u64) -> bool {
+    /// Returns any previously cached BLAS displaced at `dest_va` so callers can retire it safely.
+    pub fn copy_blas(&mut self, dest_va: u64, src_va: u64) -> (bool, Option<Arc<CachedBlas>>) {
         if let Some(blas) = self.blases.get(&src_va).cloned() {
-            self.blases.insert(dest_va, blas);
-            true
+            let old = self.blases.insert(dest_va, blas);
+            (true, old)
         } else {
-            false
+            (false, None)
         }
+    }
+
+    /// Uploads one or more decoded geometries (preserving per-geometry `GeometryIndex`)
+    /// and records a hardware BLAS build onto `list`, caching the resulting BLAS
+    /// under `title_blas_va`. Returns any displaced old BLAS in `BuildKeepAlive`
+    /// (retired safely by caller) along with upload/scratch buffers.
+    pub fn build_blas_from_meshes(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        title_blas_va: u64,
+        meshes: &[DecodedMesh],
+    ) -> windows::core::Result<(BuildKeepAlive, Option<Arc<CachedBlas>>)> {
+        let mut keep = Vec::with_capacity(meshes.len() * 2 + 1);
+        let mut geoms = Vec::with_capacity(meshes.len());
+        let mut total_tris = 0u64;
+        let mut all_opaque = true;
+
+        for mesh in meshes {
+            if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+                continue;
+            }
+            // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
+            let vbytes = unsafe {
+                std::slice::from_raw_parts(
+                    mesh.vertices.as_ptr().cast::<u8>(),
+                    mesh.vertices.len() * size_of::<[f32; 3]>(),
+                )
+            };
+            let ibytes = unsafe {
+                std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), mesh.indices.len() * size_of::<u32>())
+            };
+            let vbuf = self.dxr.create_upload_buffer(vbytes)?;
+            let ibuf = self.dxr.create_upload_buffer(ibytes)?;
+            let (vva, iva) = unsafe { (vbuf.GetGPUVirtualAddress(), ibuf.GetGPUVirtualAddress()) };
+            keep.push(vbuf);
+            keep.push(ibuf);
+
+            total_tris += (mesh.indices.len() / 3) as u64;
+            all_opaque &= mesh.opaque;
+            geoms.push(TriangleGeometry {
+                vertex_gpu_va: vva,
+                vertex_count: mesh.vertices.len() as u32,
+                vertex_stride: 12,
+                vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+                index_gpu_va: iva,
+                index_count: mesh.indices.len() as u32,
+                index_format: DXGI_FORMAT_R32_UINT,
+                transform_gpu_va: 0,
+                flags: if mesh.opaque {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                } else {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                },
+            });
+        }
+
+        if geoms.is_empty() {
+            return Ok((BuildKeepAlive { buffers: keep }, None));
+        }
+
+        let (as_buf, scratch) = self.dxr.build_blas(
+            list,
+            &geoms,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        )?;
+        keep.push(scratch);
+        let old = self.blases.insert(
+            title_blas_va,
+            Arc::new(CachedBlas { as_buf, triangles: total_tris, opaque: all_opaque }),
+        );
+        Ok((BuildKeepAlive { buffers: keep }, old))
     }
 
     /// Uploads `mesh` and records a hardware BLAS build onto `list`, caching
@@ -91,46 +171,8 @@ impl DxrScene {
         title_blas_va: u64,
         mesh: &DecodedMesh,
     ) -> windows::core::Result<BuildKeepAlive> {
-        // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
-        let vbytes = unsafe {
-            std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), mesh.vertices.len() * size_of::<[f32; 3]>())
-        };
-        let ibytes = unsafe {
-            std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), mesh.indices.len() * size_of::<u32>())
-        };
-        let vbuf = self.dxr.create_upload_buffer(vbytes)?;
-        let ibuf = self.dxr.create_upload_buffer(ibytes)?;
-        let (vva, iva) = unsafe { (vbuf.GetGPUVirtualAddress(), ibuf.GetGPUVirtualAddress()) };
-
-        let geom = TriangleGeometry {
-            vertex_gpu_va: vva,
-            vertex_count: mesh.vertices.len() as u32,
-            vertex_stride: 12,
-            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
-            index_gpu_va: iva,
-            index_count: mesh.indices.len() as u32,
-            index_format: DXGI_FORMAT_R32_UINT,
-            transform_gpu_va: 0,
-            flags: if mesh.opaque {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
-            } else {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
-            },
-        };
-        let (as_buf, scratch) = self.dxr.build_blas(
-            list,
-            &[geom],
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-        )?;
-        self.blases.insert(
-            title_blas_va,
-            Arc::new(CachedBlas {
-                as_buf,
-                triangles: (mesh.indices.len() / 3) as u64,
-                opaque: mesh.opaque,
-            }),
-        );
-        Ok(BuildKeepAlive { buffers: vec![vbuf, ibuf, scratch] })
+        let (keep, _old) = self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(mesh))?;
+        Ok(keep)
     }
 
     /// Extracts exact unquantized triangles from an unpacked console BLAS
@@ -140,22 +182,22 @@ impl DxrScene {
         list: &ID3D12GraphicsCommandList,
         title_blas_va: u64,
         bvh_bytes: &[u8],
-    ) -> windows::core::Result<Option<BuildKeepAlive>> {
+    ) -> windows::core::Result<Option<(BuildKeepAlive, Option<Arc<CachedBlas>>)>> {
         let Some(mesh) = dxr_geom::extract_console_bvh_triangles(bvh_bytes) else {
             return Ok(None);
         };
-        self.build_blas_from_mesh(list, title_blas_va, &mesh).map(Some)
+        self.build_blas_from_meshes(list, title_blas_va, std::slice::from_ref(&mesh)).map(Some)
     }
 
     /// Translates `rtcores::Instance` descriptors (resolving each title BLAS VA
     /// via `self.blases`) and records a hardware TLAS build onto `list`, caching
-    /// it under `title_tlas_va`.
+    /// it under `title_tlas_va`. Returns `(resolved_count, keep_alive, displaced_tlas)`.
     pub fn build_tlas(
         &mut self,
         list: &ID3D12GraphicsCommandList,
         title_tlas_va: u64,
         instances: &[rtcores::Instance],
-    ) -> windows::core::Result<(u32, BuildKeepAlive)> {
+    ) -> windows::core::Result<(u32, BuildKeepAlive, Option<HostTlas>)> {
         let mut host_instances = Vec::with_capacity(instances.len());
         for inst in instances {
             let Some(blas_va) = self.blas_gpu_va(inst.structure) else {
@@ -180,8 +222,8 @@ impl DxrScene {
             &host_instances,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
         )?;
-        self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved });
-        Ok((resolved, BuildKeepAlive { buffers: vec![scratch, inst_buf] }))
+        let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved });
+        Ok((resolved, BuildKeepAlive { buffers: vec![scratch, inst_buf] }, old))
     }
 }
 
@@ -234,11 +276,11 @@ mod tests {
         list.close();
         list.reset();
 
-        let _keep_blas = scene
+        let (_keep_blas, _old) = scene
             .build_blas_from_console_bvh(&list.list, raw_blas_va, &bvh)
             .expect("console BLAS build")
             .expect("console BLAS parsed");
-        assert!(scene.copy_blas(compacted_blas_va, raw_blas_va), "compacted alias");
+        assert!(scene.copy_blas(compacted_blas_va, raw_blas_va).0, "compacted alias");
 
         let instances = [rtcores::Instance {
             transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -246,7 +288,7 @@ mod tests {
             hit_flags: 0,
             structure: compacted_blas_va,
         }];
-        let (resolved, _keep_tlas) = scene.build_tlas(&list.list, tlas_va, &instances).expect("TLAS build");
+        let (resolved, _keep_tlas, _old_tlas) = scene.build_tlas(&list.list, tlas_va, &instances).expect("TLAS build");
         assert_eq!(resolved, 1);
         let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
 

@@ -159,6 +159,16 @@ struct Counts {
     rehydrated_unreadable: u64,
     formats: HashMap<(u32, u32, u64), u64>,
     build_flags: HashMap<u32, u64>,
+    // Host hardware DXR Tier 1.1 build telemetry:
+    dxr_blas_built: u64,
+    dxr_blas_rehydrated: u64,
+    dxr_blas_decode_failed: u64,
+    dxr_blas_errors: u64,
+    dxr_copies_aliased: u64,
+    dxr_tlas_built: u64,
+    dxr_tlas_resolved: u64,
+    dxr_tlas_unresolved: u64,
+    dxr_tlas_errors: u64,
 }
 
 struct State {
@@ -171,6 +181,14 @@ struct State {
     bottoms: HashMap<u64, u64>,
     /// Top levels the title built, by address.
     tops: HashSet<u64>,
+    /// Unpacked static BLAS destination addresses queued for console-leaf extraction.
+    #[cfg(windows)]
+    pending_rehydrates: HashSet<u64>,
+    /// Live host DXR Tier 1.1 scene manager (lazily initialized once host GPU is up).
+    #[cfg(windows)]
+    scene: Option<crate::dxr_scene::DxrScene>,
+    #[cfg(windows)]
+    scene_tried: bool,
     said: u32,
 }
 
@@ -187,9 +205,47 @@ fn state() -> &'static Mutex<State> {
             stride: None,
             bottoms: HashMap::new(),
             tops: HashSet::new(),
+            #[cfg(windows)]
+            pending_rehydrates: HashSet::new(),
+            #[cfg(windows)]
+            scene: None,
+            #[cfg(windows)]
+            scene_tried: false,
             said: 0,
         })
     })
+}
+
+/// Returns the live host hardware TLAS GPU virtual address for `title_tlas_va`,
+/// if one has been built on the host GPU.
+#[cfg(windows)]
+pub fn host_tlas_gpu_va(title_tlas_va: u64) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    s.scene.as_ref()?.tlas_gpu_va(title_tlas_va)
+}
+
+/// Writes a `RaytracingAccelerationStructure` SRV for the host TLAS matching
+/// `title_tlas_va` into `cpu_dest`, returning `true` if the host TLAS exists.
+#[cfg(windows)]
+pub fn write_host_tlas_srv(
+    title_tlas_va: u64,
+    cpu_dest: windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let s = state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(scene) = s.scene.as_ref() else {
+        return false;
+    };
+    let Some(gpu_va) = scene.tlas_gpu_va(title_tlas_va) else {
+        return false;
+    };
+    scene.dxr.write_tlas_srv(gpu_va, cpu_dest);
+    true
 }
 
 /// # Safety
@@ -231,9 +287,75 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl State {
+    #[cfg(windows)]
+    fn ensure_scene(&mut self) {
+        if self.scene.is_some() || self.scene_tried {
+            return;
+        }
+        let Some(h) = crate::host::made_host() else {
+            return;
+        };
+        self.scene_tried = true;
+        match crate::dxr_scene::DxrScene::new(&h.device) {
+            Some(scene) => {
+                tracing::info!("host DXR Tier 1.1 RT-core scene manager initialized");
+                self.scene = Some(scene);
+            }
+            None => {
+                tracing::warn!("host GPU does not support DXR Tier 1.1; RT-core building disabled");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn try_extract_rehydrated(
+        &mut self,
+        list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        title_blas_va: u64,
+    ) {
+        let Some(hdr) = (unsafe { bytes(title_blas_va, 64) }) else {
+            return;
+        };
+        let version = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0xffff;
+        let nodes = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if version != 6 || nodes == 0 || nodes > 262_144 {
+            return;
+        }
+        let total = (nodes as usize + 1) * 64;
+        let Some(raw) = (unsafe { bytes(title_blas_va, total) }) else {
+            return;
+        };
+        let Some(scene) = self.scene.as_mut() else {
+            return;
+        };
+        match scene.build_blas_from_console_bvh(list, title_blas_va, raw) {
+            Ok(Some((keep, old))) => {
+                for buf in keep.buffers {
+                    crate::host::retire_resource(buf);
+                }
+                if let Some(old) = old {
+                    crate::host::retire(old);
+                }
+                self.pending_rehydrates.remove(&title_blas_va);
+                self.counts.dxr_blas_rehydrated += 1;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.counts.dxr_blas_errors += 1;
+            }
+        }
+    }
+
     /// # Safety
     /// `build` is a description the title passed.
-    unsafe fn build(&mut self, build: &Build) {
+    unsafe fn build(&mut self, list_ptr: usize, build: &Build) {
+        #[cfg(windows)]
+        self.ensure_scene();
+        #[cfg(windows)]
+        let host_list = crate::list::host_list(list_ptr as crate::object::This);
+        #[cfg(not(windows))]
+        let _ = list_ptr;
+
         let c = &mut self.counts;
         *c.build_flags.entry(build.inputs.kind << 8 | build.inputs.flags).or_default() += 1;
         if build.inputs.kind == TOP_LEVEL {
@@ -246,7 +368,10 @@ impl State {
                 "top {:#x} flags {:#x} instances {} at {:#x} layout {} source {:#x} scratch {:#x}",
                 build.dest, build.inputs.flags, build.inputs.count, build.inputs.descs, build.inputs.layout, build.source, build.scratch
             ));
-            for n in 0..u64::from(build.inputs.count.min(1 << 16)) {
+            let count = build.inputs.count.min(1 << 16) as usize;
+            #[cfg(windows)]
+            let mut instances = Vec::with_capacity(if self.scene.is_some() { count } else { 0 });
+            for n in 0..count as u64 {
                 let at = if build.inputs.layout == 0 {
                     Some(build.inputs.descs + 64 * n)
                 } else {
@@ -269,6 +394,46 @@ impl State {
                 if i.structure != 0 && !self.bottoms.contains_key(&i.structure) {
                     c.unknown += 1;
                 }
+                #[cfg(windows)]
+                if self.scene.is_some() {
+                    instances.push(i);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(hl) = host_list {
+                // Lazily extract up to 64 pending static unpacked BLASes referenced by this TLAS.
+                let mut extracted = 0usize;
+                for inst in &instances {
+                    if extracted >= 64 {
+                        break;
+                    }
+                    if inst.structure != 0
+                        && self.pending_rehydrates.contains(&inst.structure)
+                        && self.scene.as_ref().is_some_and(|sc| sc.blas_gpu_va(inst.structure).is_none())
+                    {
+                        // SAFETY: title memory validated by VirtualQuery inside `bytes`.
+                        unsafe { self.try_extract_rehydrated(&hl.list, inst.structure) };
+                        extracted += 1;
+                    }
+                }
+                if let Some(scene) = self.scene.as_mut() {
+                    match scene.build_tlas(&hl.list, build.dest, &instances) {
+                        Ok((resolved, keep, old)) => {
+                            for buf in keep.buffers {
+                                crate::host::retire_resource(buf);
+                            }
+                            if let Some(old) = old {
+                                crate::host::retire(old);
+                            }
+                            self.counts.dxr_tlas_built += 1;
+                            self.counts.dxr_tlas_resolved += u64::from(resolved);
+                            self.counts.dxr_tlas_unresolved += (instances.len() as u64).saturating_sub(u64::from(resolved));
+                        }
+                        Err(_) => {
+                            self.counts.dxr_tlas_errors += 1;
+                        }
+                    }
+                }
             }
             return;
         }
@@ -277,6 +442,8 @@ impl State {
             c.updates += 1;
         }
         let mut all = 0;
+        #[cfg(windows)]
+        let mut decoded_meshes = Vec::new();
         for n in 0..u64::from(build.inputs.count.min(1 << 12)) {
             let at = if build.inputs.layout == 0 {
                 Some(build.inputs.descs + size_of::<Geometry>() as u64 * n)
@@ -309,6 +476,13 @@ impl State {
                 c.not_opaque += t;
             }
             *c.formats.entry((g.index_format, g.vertex_format, g.vertex_stride)).or_default() += 1;
+            #[cfg(windows)]
+            if self.scene.is_some() && host_list.is_some() && t > 0 {
+                // SAFETY: `decode_geometry_from_title` validates every slice via `VirtualQuery`.
+                if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&g) } {
+                    decoded_meshes.push(mesh);
+                }
+            }
         }
         c.triangles += all;
         #[cfg(feature = "diagnostics")]
@@ -317,6 +491,27 @@ impl State {
             build.dest, build.inputs.flags, build.inputs.count, build.source, build.scratch
         ));
         self.bottoms.insert(build.dest, all);
+        #[cfg(windows)]
+        if let (Some(hl), Some(scene)) = (host_list, self.scene.as_mut()) {
+            if !decoded_meshes.is_empty() {
+                match scene.build_blas_from_meshes(&hl.list, build.dest, &decoded_meshes) {
+                    Ok((keep, old)) => {
+                        for buf in keep.buffers {
+                            crate::host::retire_resource(buf);
+                        }
+                        if let Some(old) = old {
+                            crate::host::retire(old);
+                        }
+                        self.counts.dxr_blas_built += 1;
+                    }
+                    Err(_) => {
+                        self.counts.dxr_blas_errors += 1;
+                    }
+                }
+            } else if all > 0 {
+                self.counts.dxr_blas_decode_failed += 1;
+            }
+        }
     }
 
     fn line(&mut self) {
@@ -340,8 +535,16 @@ impl State {
             .map(|((index, vertex, stride), n)| format!("index {index} vertex {vertex} stride {stride}: {n}"))
             .collect::<Vec<_>>()
             .join(", ");
+        #[cfg(windows)]
+        let (dxr_cached_blas, dxr_cached_tlas, dxr_pending) = (
+            self.scene.as_ref().map_or(0, |sc| sc.blas_count()),
+            self.scene.as_ref().map_or(0, |sc| sc.tlas_count()),
+            self.pending_rehydrates.len(),
+        );
+        #[cfg(not(windows))]
+        let (dxr_cached_blas, dxr_cached_tlas, dxr_pending) = (0usize, 0usize, 0usize);
         tracing::info!(
-            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls, the title naming {:.1} geometries of {:.0} triangles for them ({} unreadable). Known so far: {} bottom levels, {} top levels. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
+            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls, the title naming {:.1} geometries of {:.0} triangles for them ({} unreadable). Known so far: {} bottom levels, {} top levels. Host DXR: {:.1} BLAS/f ({:.1} rehydrated/f, {:.1} decode-failed/f, {} err), {:.1} copies aliased/f, {:.2} TLAS/f ({:.0} resolved / {:.0} unresolved inst/f, {} err); cached {} BLAS, {} TLAS, {} pending unpack. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
             c.calls as f64 / frames,
             c.bottom as f64 / frames,
             c.updates as f64 / frames,
@@ -363,6 +566,18 @@ impl State {
             c.rehydrated_unreadable,
             self.bottoms.len(),
             self.tops.len(),
+            c.dxr_blas_built as f64 / frames,
+            c.dxr_blas_rehydrated as f64 / frames,
+            c.dxr_blas_decode_failed as f64 / frames,
+            c.dxr_blas_errors,
+            c.dxr_copies_aliased as f64 / frames,
+            c.dxr_tlas_built as f64 / frames,
+            c.dxr_tlas_resolved as f64 / frames,
+            c.dxr_tlas_unresolved as f64 / frames,
+            c.dxr_tlas_errors,
+            dxr_cached_blas,
+            dxr_cached_tlas,
+            dxr_pending,
             sorted(&c.build_flags),
             sorted(&c.masks),
             sorted(&c.instance_flags),
@@ -415,7 +630,7 @@ pub unsafe fn built(list: usize, count: u32, descs: u64) {
         };
         if plausible(&build) {
             // SAFETY: the title's description.
-            unsafe { s.build(&build) };
+            unsafe { s.build(list, &build) };
         }
     }
     s.line();
@@ -434,6 +649,21 @@ pub fn copied(_list: usize, dest: u64, source: u64, mode: u32) {
     }
     if s.tops.contains(&source) {
         s.tops.insert(dest);
+    }
+    #[cfg(windows)]
+    {
+        if s.pending_rehydrates.contains(&source) {
+            s.pending_rehydrates.insert(dest);
+        }
+        if let Some(scene) = s.scene.as_mut() {
+            let (aliased, old) = scene.copy_blas(dest, source);
+            if aliased {
+                s.counts.dxr_copies_aliased += 1;
+            }
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        }
     }
     s.line();
 }
@@ -510,6 +740,10 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             }
             s.counts.rehydrated_triangles += all;
             s.bottoms.insert(build.dest, all);
+            #[cfg(windows)]
+            {
+                s.pending_rehydrates.insert(build.dest);
+            }
         }
     }
     s.line();
