@@ -1,0 +1,26 @@
+[package]
+name = "anyxboxx-pc-icons"
+description = "PC keyboard and mouse icons in place of the game's controller icons, made from the player's own data.rpf (a Rust port of neverresetbr/iconicpink-blue)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "anyxboxx_pc_icons"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anyxboxx-pc-icons"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+roxmltree.workspace = true
+resvg = { version = "0.45", default-features = false }
+sha2 = "0.10"
+thiserror.workspace = true
+
+[lints]
+workspace = true
