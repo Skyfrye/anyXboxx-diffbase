@@ -2760,10 +2760,14 @@ fn under_fused() -> bool {
 fn merge_settles(len: u64) -> bool {
     let mode = merge_settle_mode();
     #[cfg(feature = "diagnostics")]
-    let mode = crate::ab::pick("VICTORY_MERGE_SETTLE").map_or(mode, |on| if !on { 0 } else if mode == 4 { 4 } else { 1 });
+    let mode = crate::ab::pick("VICTORY_MERGE_SETTLE").map_or(mode, |on| if !on { 0 } else if mode >= 4 { mode } else { 1 });
     match mode {
         1 | 4 => true,
         2 => len < 4 << 20,
+        // Diagnostics of which copies the blinking comes from: mode 4 for
+        // copies of 4 MiB or more only (5), under 4 MiB only (6).
+        5 => len >= 4 << 20,
+        6 => len < 4 << 20,
         _ => false,
     }
 }
@@ -2773,9 +2777,9 @@ fn settle_when_differs() -> bool {
     let mode = merge_settle_mode();
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_MERGE_SETTLE") == Some(true) {
-        return mode == 4;
+        return mode >= 4;
     }
-    mode == 4
+    mode >= 4
 }
 
 /// Diagnostics: copies in the card's memory merged under flights' writes:
@@ -2809,6 +2813,8 @@ fn merge_settle_mode() -> u8 {
         Ok("2") => 2,
         Ok("3") => 3,
         Ok("4") => 4,
+        Ok("5") => 5,
+        Ok("6") => 6,
         _ => 0,
     })
 }
