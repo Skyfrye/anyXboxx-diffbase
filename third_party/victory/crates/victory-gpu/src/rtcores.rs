@@ -339,9 +339,28 @@ pub fn primary_tlas_gpu_va() -> Option<u64> {
     if !enabled() {
         return None;
     }
+    // Read at every draw that binds the slot, on the submitting thread: from
+    // the atomic, without the lock the title's threads hold while they decode
+    // geometry and build (it was taken per draw).
+    let known = PRIMARY_TLAS.load(std::sync::atomic::Ordering::Acquire);
+    if known != 0 {
+        return Some(known);
+    }
     let mut s = state().lock().unwrap_or_else(|e| e.into_inner());
     s.ensure_scene();
-    s.scene.as_ref()?.primary_tlas_gpu_va()
+    let va = s.scene.as_ref()?.primary_tlas_gpu_va();
+    note_primary(va);
+    va
+}
+
+/// The TLAS bound for the title's traces ([`primary_tlas_gpu_va`]); 0 none yet.
+#[cfg(windows)]
+static PRIMARY_TLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Remembers the scene's primary TLAS after a build changed it.
+#[cfg(windows)]
+fn note_primary(va: Option<u64>) {
+    PRIMARY_TLAS.store(va.unwrap_or(0), std::sync::atomic::Ordering::Release);
 }
 
 /// Writes a `RaytracingAccelerationStructure` SRV for the host TLAS matching
@@ -558,6 +577,7 @@ impl State {
                     if let Some(list) = rec.list(&h.device) {
                         match scene.build_tlas(list, build.dest, &instances) {
                             Ok((resolved, keep, old)) => {
+                                note_primary(scene.primary_tlas_gpu_va());
                                 rec.keep(keep.buffers);
                                 if let Some(old) = old {
                                     crate::host::retire(old);
