@@ -700,57 +700,33 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    if n.checked_mul(PAGE).filter(|&s| s > 0).is_none() {
         return 0;
-    };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
+    }
+    let per = section_pages();
+    let Some(sections) = make_sections(n, per) else {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
+    };
     tracing::debug!(
         n,
+        sections = sections.len(),
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    for (k, section) in sections.into_iter().enumerate() {
+        let start = k * per.min(n);
+        for index in 0..section.pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(first + (start + index) * FRAMES, slice);
+        }
     }
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
@@ -760,6 +736,96 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
     1
+}
+
+/// How many pages one section holds at most: `VICTORY_SECTION_MB` (0: one
+/// section per allocation), 2 MiB by default on Windows, one section per
+/// allocation under Wine.
+///
+/// Windows' large-page rebuild worker trades a section's physical pages one
+/// at a time, and for each it walks the section's views while holding the
+/// section's lock. The title asks for its 6.1 GiB in one call and maps it a
+/// 64 KiB page at a time, so one section ends up with views by the hundred
+/// thousand: every trade is slow and holds every map and unmap of the
+/// title's physical memory meanwhile (a kernel trace, fxceless/victory-fork
+/// #1089 by RyanCase94: 806 map/unmap calls of 1 ms or more in 4 s). Here
+/// (2026-11-28, walks ml1 and ts2) every address-space call slowed 30-100
+/// times in 20-40 s bursts, and the title's frames waited on its page-mapping
+/// copies. In sections of 2 MiB a trade walks a few dozen views and holds
+/// one small section. Under Wine sections are committed whole as sparse
+/// files, and the stall is Windows' own: nothing changes there. From
+/// Marvisak/VIctory #3177 (head 95c854e3; idea and first patch RyanCase94,
+/// fxceless/victory-fork #1274 by CuteBooty), written again for this tree's
+/// sections; DirectStorage's writes across sections go through its buffer.
+fn section_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        let mb = std::env::var("VICTORY_SECTION_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(if on_wine() { 0 } else { 2 });
+        let pages = pages_per_section(mb);
+        tracing::info!(
+            mb,
+            pages_per_section = pages.min(1 << 30),
+            "physical pages in sections of at most VICTORY_SECTION_MB (0: one section per allocation)"
+        );
+        pages
+    });
+    *PAGES
+}
+
+/// `mb` MiB of 64 KiB pages; no limit for 0.
+fn pages_per_section(mb: usize) -> usize {
+    match mb.saturating_mul(MIB / PAGE) {
+        0 => usize::MAX,
+        pages => pages,
+    }
+}
+
+/// Makes `n` physical pages (`n * PAGE` neither 0 nor too large) in
+/// pagefile-backed sections of at most `per` pages each, in order, or `None`
+/// (nothing kept) if the host refuses one.
+fn make_sections(n: usize, per: usize) -> Option<Vec<Arc<Section>>> {
+    let per = per.min(n);
+    let mut sections = Vec::with_capacity(n.div_ceil(per));
+    for start in (0..n).step_by(per) {
+        let pages = (n - start).min(per);
+        let size = pages * PAGE;
+        // A pagefile-backed section of `size` bytes, its pages committed when
+        // first mapped or written (`commit`): the title asks for 6.1 GiB at
+        // once, which a busy host often cannot commit (error 1450).
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                // Under Wine a committed section is a sparse file, free until
+                // touched, and committing a reserved one page by page costs a
+                // wineserver request each that scans every range committed so
+                // far: commit it whole there.
+                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, size, made = sections.len(), %error, "XMemAllocatePhysicalPages failed");
+            // The sections made so far close as `sections` drops.
+            return None;
+        }
+        // For the GPU side's in-place census: only a committed section can
+        // be opened as a host heap.
+        victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+        sections.push(Arc::new(Section {
+            handle,
+            pages,
+            window: std::sync::OnceLock::new(),
+            committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        }));
+    }
+    Some(sections)
 }
 
 /// Page numbers count 4 KiB frames, so a 64 KiB page's is a multiple of
@@ -2678,6 +2744,33 @@ mod tests {
         );
         assert_eq!(given, n);
         pages
+    }
+
+    /// An allocation in sections of at most `per` pages (`section_pages`):
+    /// the sections hold `per` pages each but the last, in order, and every
+    /// page is its section's page at its place; with no limit, one section.
+    #[test]
+    fn an_allocation_is_made_in_sections_of_at_most_so_many_pages() {
+        let sections = make_sections(70, 32).expect("made");
+        assert_eq!(sections.iter().map(|s| s.pages).collect::<Vec<_>>(), [32, 32, 6]);
+        assert_eq!(make_sections(70, usize::MAX).expect("made").len(), 1);
+        assert_eq!(make_sections(32, 32).expect("made").len(), 1);
+        assert_eq!(pages_per_section(0), usize::MAX);
+        assert_eq!(pages_per_section(2), 32);
+        // Whatever this run's section size, consecutive numbers, and each page
+        // its section's page at its place.
+        let pages = allocate(100);
+        let per = section_pages().min(100);
+        let table = page_table();
+        for (k, number) in pages.iter().enumerate() {
+            assert_eq!(*number, pages[0] + k * FRAMES);
+            let slice = table.pages.get(number).expect("known page");
+            assert_eq!(slice.index, k % per);
+            let first = table.pages.get(&pages[k / per * per]).expect("known page");
+            assert!(Arc::ptr_eq(&slice.section, &first.section));
+        }
+        drop(table);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     /// The bytes of one page, through a view of our own.
