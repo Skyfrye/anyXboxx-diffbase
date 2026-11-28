@@ -693,11 +693,48 @@ fn compile(dxc: &Path, dir: &Path, src: &str, entry: &str, profile: &str) -> Vec
     std::fs::read(output).unwrap()
 }
 
+/// Opens the host device and translates for it on this thread: its widest
+/// wave (32 on NVIDIA: the console's wave64 programs then run as wave32
+/// where they can, as in the engine) and whether it is AMD RDNA. Without
+/// them the translation keeps the console's waves of 64, which a GPU of
+/// waves of 32 refuses at pipeline creation.
+fn open_host() -> Result<Host, String> {
+    let host = Host::new(false)?;
+    if let Some((lanes, rdna)) = host.translation_caps() {
+        super::set_thread_max_wave(Some(lanes));
+        super::lower::TEST_RDNA.set(Some(if rdna { super::rdna_float() } else { 0 }));
+    }
+    Ok(host)
+}
+
+/// A user-data dword the host computes (`shader.rs` `USER_*`), as the
+/// engine sets it for these tests' bindings.
+fn host_word(kind: u32, groups_x: u32) -> u32 {
+    match kind {
+        // The root views here are whole host buffers: they begin on 16 bytes.
+        super::USER_VIEW_BIAS => 0,
+        // Every thread of every group runs.
+        super::USER_DISPATCH_THREADS_X => 0,
+        // The groups along X are not laid out in rows (0); the groups asked
+        // for along X.
+        super::USER_GROUP_ROWS => 0,
+        k if k == super::USER_GROUP_ROWS + 1 => groups_x,
+        // Title addresses and the memory copies: none here.
+        other => panic!("a host word these tests have no value for: {other:#x}"),
+    }
+}
+
 /// Root arguments for a translated stage: user data from the root values.
 fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
+    user_data_for(s, k, 1)
+}
+
+/// [`user_data`] for a dispatch of `groups_x` groups along X.
+fn user_data_for(s: &HostShader, k: &[u32; 4], groups_x: u32) -> Vec<u32> {
     let mut data = vec![0; (s.user_data_dwords() as usize).max(1)];
     for u in &s.user_data {
         data[u.index as usize] = match (u.root, u.slot) {
+            (RootType::Other(kind), _) => host_word(kind, groups_x),
             (RootType::Constants, 0) => k[u.dword as usize],
             // The texture and sampler tables start at heap index 1, the UAV
             // table (compute) at 5, in the console's units.
@@ -718,7 +755,7 @@ fn translated_shaders_draw_as_pc_ones() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match open_host() {
         Ok(host) => host,
         Err(e) => {
             eprintln!("no SM 6.6 device ({e}); skipped");
@@ -877,7 +914,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match open_host() {
         Ok(host) => host,
         Err(e) => {
             eprintln!("no SM 6.6 device ({e}); skipped");
@@ -929,7 +966,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
                 &pso_t,
                 &draw(
                     vec![
-                        (0, Root::Constants(user_data(&ms_c, &k))),
+                        (0, Root::Constants(user_data_for(&ms_c, &k, groups))),
                         (1, Root::Constants(user_data(&ps_c, &k))),
                     ],
                     groups,
@@ -997,7 +1034,7 @@ fn float_semantics_are_the_consoles() {
         eprintln!("no console compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match open_host() {
         Ok(host) => host,
         Err(e) => {
             eprintln!("no SM 6.6 device ({e}); skipped");
@@ -1089,7 +1126,7 @@ fn translated_compute_matches_pc() {
         eprintln!("no console or PC compiler; skipped");
         return;
     };
-    let host = match Host::new(false) {
+    let host = match open_host() {
         Ok(host) => host,
         Err(e) => {
             eprintln!("no SM 6.6 device ({e}); skipped");
@@ -1178,9 +1215,26 @@ fn translated_compute_matches_pc() {
         MaxLOD: f32::MAX,
         ..Default::default()
     }; 2];
-    let dispatch = |roots| Dispatch {
+    // The translation reads structured buffers as raw bytes at the element
+    // times the stride, as the engine binds them (raw views: a raw read
+    // through a structured view gives zeros on NVIDIA); the PC code reads
+    // them through structured views.
+    let raw_views: Vec<View> = views
+        .iter()
+        .map(|v| match *v {
+            View::Buffer {
+                data,
+                stride: Stride::Structured(_),
+            } => View::Buffer {
+                data,
+                stride: Stride::Raw,
+            },
+            v => v,
+        })
+        .collect();
+    let dispatch = |roots, views| Dispatch {
         roots,
-        views: &views,
+        views,
         samplers: &samplers,
         groups: [2, 2, 1],
     };
@@ -1224,7 +1278,7 @@ fn translated_compute_matches_pc() {
             Err(e) => panic!("{name}: {e}"),
         };
         // Our root views follow the user data in root parameter order.
-        let mut roots = vec![(0, Root::Constants(user_data(&cs_c, &k)))];
+        let mut roots = vec![(0, Root::Constants(user_data_for(&cs_c, &k, 2)))];
         let mut root_views: Vec<(u8, bool)> = cs_c.root_cbvs.iter().map(|&s| (s, false)).collect();
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
         root_views.sort_unstable();
@@ -1268,7 +1322,7 @@ fn translated_compute_matches_pc() {
             };
             roots.push((1 + n as u32, Root::View { srv, data }));
         }
-        let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots));
+        let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots, &raw_views));
         if name.starts_with("terminates") {
             match ours {
                 Ok(_) => eprintln!("{name}: finished"),
@@ -1287,27 +1341,30 @@ fn translated_compute_matches_pc() {
             .dispatch(
                 &root_p,
                 &pso_p,
-                &dispatch(vec![
-                    (0, Root::Constants(k.to_vec())),
-                    (1, table(false, 1)),
-                    (2, table(true, 1)),
-                    (3, table(false, 5)),
-                    (
-                        4,
-                        Root::View {
-                            srv: false,
-                            data: root_cbv.clone(),
-                        },
-                    ),
-                    (
-                        5,
-                        Root::View {
-                            srv: true,
-                            data: root_srv.clone(),
-                        },
-                    ),
-                    (6, table(false, 9)),
-                ]),
+                &dispatch(
+                    vec![
+                        (0, Root::Constants(k.to_vec())),
+                        (1, table(false, 1)),
+                        (2, table(true, 1)),
+                        (3, table(false, 5)),
+                        (
+                            4,
+                            Root::View {
+                                srv: false,
+                                data: root_cbv.clone(),
+                            },
+                        ),
+                        (
+                            5,
+                            Root::View {
+                                srv: true,
+                                data: root_srv.clone(),
+                            },
+                        ),
+                        (6, table(false, 9)),
+                    ],
+                    &views,
+                ),
             )
             .unwrap();
         let mismatch = ours
