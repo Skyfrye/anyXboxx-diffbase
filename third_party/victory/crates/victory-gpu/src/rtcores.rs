@@ -153,6 +153,10 @@ struct Counts {
     copies: [u64; 5],
     rehydrated: u64,
     rehydrate_calls: u64,
+    /// The geometry the title names for the pre-built structures it unpacks.
+    rehydrated_geometries: u64,
+    rehydrated_triangles: u64,
+    rehydrated_unreadable: u64,
     formats: HashMap<(u32, u32, u64), u64>,
     build_flags: HashMap<u32, u64>,
 }
@@ -292,8 +296,13 @@ impl State {
             let t = triangles(&g);
             #[cfg(feature = "diagnostics")]
             dump::line(format_args!(
-                "  geometry {n} of {:#x} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x}",
-                build.dest, g.flags, g.index_format, g.index_count, g.index_buffer, g.vertex_format, g.vertex_count, g.vertex_buffer, g.vertex_stride, g.transform
+                "  geometry {n} of {:#x} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x} ; description {} ; indices {} ; vertices {} ; transform {}",
+                build.dest, g.flags, g.index_format, g.index_count, g.index_buffer, g.vertex_format, g.vertex_count, g.vertex_buffer, g.vertex_stride, g.transform,
+                // SAFETY: title memory.
+                unsafe { dump::raw(at.unwrap_or(0), 56) },
+                unsafe { dump::raw(g.index_buffer, 24) },
+                unsafe { dump::raw(g.vertex_buffer, 48) },
+                unsafe { dump::raw(g.transform, 48) },
             ));
             all += t;
             if g.flags & OPAQUE == 0 {
@@ -332,7 +341,7 @@ impl State {
             .collect::<Vec<_>>()
             .join(", ");
         tracing::info!(
-            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls. Known so far: {} bottom levels, {} top levels. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
+            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls, the title naming {:.1} geometries of {:.0} triangles for them ({} unreadable). Known so far: {} bottom levels, {} top levels. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
             c.calls as f64 / frames,
             c.bottom as f64 / frames,
             c.updates as f64 / frames,
@@ -349,6 +358,9 @@ impl State {
             (c.copies[2] + c.copies[3] + c.copies[4]) as f64 / frames,
             c.rehydrated as f64 / frames,
             c.rehydrate_calls as f64 / frames,
+            c.rehydrated_geometries as f64 / frames,
+            c.rehydrated_triangles as f64 / frames,
+            c.rehydrated_unreadable,
             self.bottoms.len(),
             self.tops.len(),
             sorted(&c.build_flags),
@@ -464,7 +476,40 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                 // SAFETY: title memory.
                 unsafe { dump::packed(if build.source != 0 { build.source } else { build.dest }) };
             }
-            s.bottoms.entry(build.dest).or_insert(0);
+            // The geometry it names for the structure.
+            let mut all = 0;
+            for g in 0..u64::from(build.inputs.count.min(1 << 12)) {
+                let at = if build.inputs.layout == 0 {
+                    Some(build.inputs.descs + size_of::<Geometry>() as u64 * g)
+                } else {
+                    // SAFETY: the title's array of pointers.
+                    unsafe { read::<u64>(build.inputs.descs + 8 * g) }
+                };
+                // SAFETY: the title's geometry description.
+                let Some(geometry) = at.and_then(|at| unsafe { read::<Geometry>(at) }) else {
+                    s.counts.rehydrated_unreadable += 1;
+                    continue;
+                };
+                s.counts.rehydrated_geometries += 1;
+                let t = triangles(&geometry);
+                all += t;
+                *s.counts
+                    .formats
+                    .entry((geometry.index_format, geometry.vertex_format, geometry.vertex_stride))
+                    .or_default() += 1;
+                #[cfg(feature = "diagnostics")]
+                dump::line(format_args!(
+                    "  geometry {g} of {:#x} kind {} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x} ; description {} ; indices {} ; vertices {} ; transform {}",
+                    build.dest, geometry.kind, geometry.flags, geometry.index_format, geometry.index_count, geometry.index_buffer, geometry.vertex_format, geometry.vertex_count, geometry.vertex_buffer, geometry.vertex_stride, geometry.transform,
+                    // SAFETY: title memory.
+                    unsafe { dump::raw(at.unwrap_or(0), 56) },
+                    unsafe { dump::raw(geometry.index_buffer, 24) },
+                    unsafe { dump::raw(geometry.vertex_buffer, 48) },
+                    unsafe { dump::raw(geometry.transform, 48) },
+                ));
+            }
+            s.counts.rehydrated_triangles += all;
+            s.bottoms.insert(build.dest, all);
         }
     }
     s.line();
@@ -491,6 +536,16 @@ mod dump {
     }
 
     static WRITTEN: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+    /// `len` bytes of title memory at `at`, as dwords in hex ("-" if they
+    /// cannot be read).
+    ///
+    /// # Safety
+    /// Title memory.
+    pub(super) unsafe fn raw(at: u64, len: usize) -> String {
+        // SAFETY: the caller's.
+        unsafe { super::bytes(at, len) }.map_or_else(|| "-".to_owned(), super::hex)
+    }
 
     pub(super) fn line(text: std::fmt::Arguments) {
         let Some(folder) = folder() else { return };
