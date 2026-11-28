@@ -529,6 +529,9 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            // The host's TLAS: bound as a root SRV
+                            // (`draw.rs`), never as a one-view table.
+                            || slot == victory_shader::emit::SLOT_TLAS
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

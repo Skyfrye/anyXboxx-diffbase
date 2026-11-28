@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bvhbuilder;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -69,6 +70,12 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     if fidelityfx::enabled() {
         all.push(fidelityfx::module());
+    }
+    // Only when ray tracing on the host's hardware is asked for
+    // (`VICTORY_RT_CORES=1`): the title's builder library is mapped either
+    // way, and answers for itself otherwise.
+    if bvhbuilder::enabled() {
+        all.push(bvhbuilder::module());
     }
     #[cfg(windows)]
     all.push(files::module());

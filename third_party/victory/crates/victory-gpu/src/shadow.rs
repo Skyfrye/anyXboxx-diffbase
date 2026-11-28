@@ -5706,6 +5706,9 @@ impl Shadow {
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                if crate::host::watch_per_release() {
+                    crate::watch::wrote(self.start as usize + lo, hi - lo);
+                }
             }
             put += merged;
         }
@@ -5735,7 +5738,11 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if put > 0 && crate::host::watch_per_release() {
+            crate::watch::wrote(self.start as usize + at, n);
+        }
+        put
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this

@@ -110,6 +110,13 @@ fn build() -> [u8; 32] {
         if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
             bytes.extend_from_slice(b"scrub colours only;");
         }
+        // The console's BVH node test lowered to a hardware ray query against
+        // the host's TLAS slot (`VICTORY_RT_CORES_TRACE=1`) or emulated: two
+        // translations of one container. Only runs with the switch get keys
+        // of their own, so no other cache is translated again.
+        if victory_shader::emit::ray_query_switches() {
+            bytes.extend_from_slice(b"rt cores trace shadows;");
+        }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
@@ -178,6 +185,20 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// The title's ray-traced shadow programs (by name in the container): rays
+/// that only ask hit or miss, which the hardware ray query lowering answers.
+const SHADOW_TRACES: [&[u8]; 4] = [b"RaytraceShadows", b"RTShadowTrace", b"RTDistantShadowTrace", b"TraceShadowRays"];
+
+/// Translates `container`; with `VICTORY_RT_CORES_TRACE` only the shadow
+/// traces ([`SHADOW_TRACES`]) take the ray-query lowering.
+fn translate_container(container: &[u8]) -> Result<HostShader, String> {
+    let shadow = SHADOW_TRACES.iter().any(|name| container.windows(name.len()).any(|w| w == *name));
+    victory_shader::emit::ray_query_here(shadow);
+    let done = victory_shader::emit::translate(container).map_err(|e| e.to_string());
+    victory_shader::emit::ray_query_here(true);
+    done
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -185,7 +206,7 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| translate_container(c);
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -220,7 +241,7 @@ fn forced_paired(container: &[u8]) -> bool {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| translate_container(c);
     // `VICTORY_WAVE_PAIRED=<hash>,...`: these programs (by the 16 hex digits the log names
     // shaders by) take the paired form on a host of 32-lane waves, translated here each run and
     // never from or into the cache, whose entries keep the form the rules give.

@@ -2004,6 +2004,20 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                        // Ours: the host hardware DXR Tier 1.1 TLAS GPU VA.
+                        if let Some(gpu) = crate::rtcores::primary_tlas_gpu_va() {
+                            // SAFETY: an open list; live TLAS stays alive via retirement.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {

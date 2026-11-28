@@ -191,6 +191,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        victory_gpu::title_reservation(at as usize, size, asked);
+    }
     at
 }
 
@@ -782,6 +785,21 @@ fn pages_per_section(mb: usize) -> usize {
     }
 }
 
+/// `VICTORY_SECTION_COMMIT=1` (off by default): the title's physical pages
+/// are made in committed sections (`SEC_COMMIT`), as under Wine, instead of
+/// reserved ones committed page by page when first mapped. Only a committed
+/// section can be opened as a Direct3D heap (`OpenExistingHeapFromFileMapping`,
+/// which, unlike opening by address, locks nothing and leaves the views free
+/// to be protected and remapped): the way for the card's copy engine to read
+/// title memory itself. One 6.1 GiB committed section failed on busy hosts
+/// (error 1450); with 2 MiB sections (`VICTORY_SECTION_MB`) the charge is the
+/// same in total but taken in small pieces. The whole pool counts against the
+/// host's commit limit (memory plus page file) from the start.
+fn section_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_COMMIT").is_some_and(|v| v == "1"))
+}
+
 /// Makes `n` physical pages (`n * PAGE` neither 0 nor too large) in
 /// pagefile-backed sections of at most `per` pages each, in order, or `None`
 /// (nothing kept) if the host refuses one.
@@ -803,7 +821,7 @@ fn make_sections(n: usize, per: usize) -> Option<Vec<Arc<Section>>> {
                 // touched, and committing a reserved one page by page costs a
                 // wineserver request each that scans every range committed so
                 // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                PAGE_READWRITE | if on_wine() || section_commit() { SEC_COMMIT } else { SEC_RESERVE },
                 (size as u64 >> 32) as u32,
                 size as u32,
                 std::ptr::null(),
@@ -817,7 +835,7 @@ fn make_sections(n: usize, per: usize) -> Option<Vec<Arc<Section>>> {
         }
         // For the GPU side's in-place census: only a committed section can
         // be opened as a host heap.
-        victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+        victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || section_commit());
         sections.push(Arc::new(Section {
             handle,
             pages,

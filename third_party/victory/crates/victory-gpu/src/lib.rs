@@ -50,6 +50,12 @@ pub mod dlss;
 mod draw;
 pub mod dxgi;
 #[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
+pub mod dxr_geom;
+#[cfg(windows)]
+pub mod dxr_scene;
+#[cfg(windows)]
 pub mod external;
 pub mod fence;
 pub mod frame;
@@ -94,6 +100,7 @@ mod ram;
 mod residency;
 pub mod resource;
 pub mod root;
+pub mod rtcores;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
@@ -152,7 +159,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use pagegen::title_physical_written;
 #[cfg(windows)]
-pub use ram::{title_allocation, title_from_ours};
+pub use ram::{title_allocation, title_from_ours, title_reservation};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

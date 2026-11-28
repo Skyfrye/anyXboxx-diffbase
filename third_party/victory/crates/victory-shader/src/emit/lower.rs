@@ -2239,7 +2239,17 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
-            s.threads = Some([ms.threads, 1, 1]);
+            // The console runs a mesh group as whole waves with every lane
+            // on (the program starts with EXEC all ones), lane n exporting
+            // vertex n and primitive n: as many lanes as the largest of the
+            // three, in whole waves. The container's thread count is the
+            // HLSL group's (the 2020 compiler rounded it up to waves; newer
+            // ones do not), fewer when the maxima are larger: a host group
+            // of that many threads lost the vertices and primitives of the
+            // lanes past it.
+            let lanes = ms.threads.max(ms.max_vertices).max(ms.max_primitives);
+            let wave = if x.native.wave64 { 64 } else { 32 };
+            s.threads = Some([lanes.next_multiple_of(wave), 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
@@ -9900,13 +9910,19 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     r = self.unary(7, r);
                 }
-                // The f16 result goes to one half; the other half stays.
+                // The f16 result goes to one half; the other half stays. A
+                // kept half the host has no value for reads zero, as in
+                // `write_half` and `low_half`: the compiler picks a register
+                // whose value is dead for a 16-bit result, an input the host
+                // lacks among them (a vertex program's v2, the primitive id
+                // the hardware loads only when the pixel program asks for it),
+                // and masks the other half off.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
-                let old = match inst.read(Reg::V(reg)) {
-                    Some(o) => self.i32_of(o)?,
-                    None => self.s.m.i32(0),
+                let old = match inst.read(Reg::V(reg)).map(|o| self.i32_of(o)) {
+                    Some(Ok(o)) => o,
+                    _ => self.s.m.i32(0),
                 };
                 let h = self.f16_result(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {

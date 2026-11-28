@@ -529,6 +529,8 @@ enum Job {
     Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, Option<Vec<(usize, usize)>>),
     /// A signal of the queue's.
     Signal(usize, u64),
+    /// Page mappings of the queue's, in its order (`VICTORY_REMAP_IN_LINE`).
+    Remap(Box<dyn FnOnce() + Send>),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in;
     /// and when the title asked for it (`crate::framebook`).
     Present(
@@ -701,7 +703,8 @@ impl Work for Job {
                 }
                 written = Some(crate::host::written_by(&runs, before));
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(refused(NOT_OTHER, next)),
+            // (Page mappings come between parts, never inside a joined one.)
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Remap(..) => return Err(refused(NOT_OTHER, next)),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals, known) = match taken {
@@ -740,6 +743,7 @@ impl Work for Job {
             Job::Joined(..) => "the line: submissions joined",
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
+            Job::Remap(..) => "the line: page mappings",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -786,6 +790,10 @@ impl Work for Job {
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
+            }
+            Job::Remap(apply) => {
+                REMAPS[1].fetch_add(1, Relaxed);
+                apply();
             }
             Job::Present(texture, overlay, shown, asked) => {
                 called = Some(asked);
@@ -1050,6 +1058,37 @@ pub(super) fn signal(this: This, fence: This, value: u64) {
             crate::fence::set(fence as This, value);
         }
     });
+}
+
+/// Since the start: page-mapping calls put in the line ([`remap`]): [0]
+/// mapped at once (nothing of the queue's waited), [1] mapped in the line.
+static REMAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The title's page mappings on queue `this` (`VICTORY_REMAP_IN_LINE`):
+/// behind what the queue has in the line; if that is nothing, now.
+pub(super) fn remap(this: This, apply: Box<dyn FnOnce() + Send>) {
+    let apply = std::sync::Arc::new(Mutex::new(Some(apply)));
+    let now = apply.clone();
+    let line = std::sync::Arc::clone(&apply);
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        if let Some(f) = line.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
+        }
+    });
+    LANE.push_behind(this as usize, false, Job::Remap(job), || {
+        REMAPS[0].fetch_add(1, Relaxed);
+        if let Some(f) = now.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            f();
+        }
+    });
+    let all = REMAPS[0].load(Relaxed) + REMAPS[1].load(Relaxed);
+    if all.is_power_of_two() && all > 0 {
+        tracing::info!(
+            at_once = REMAPS[0].load(Relaxed),
+            in_line = REMAPS[1].load(Relaxed),
+            "the title's page mappings (VICTORY_REMAP_IN_LINE): at once where their queue had nothing waiting, else in the line"
+        );
+    }
 }
 
 /// Queue `this` waits for `fence`: nothing if it has nothing in the line and

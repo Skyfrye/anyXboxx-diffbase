@@ -106,6 +106,12 @@ fn set() -> Set {
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
+    // (Diagnostics builds: `VICTORY_AB=<s>,VICTORY_AMBIENT` turns the stand-in
+    // off in the phases where the switch is off, as set where it is on.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_AMBIENT") == Some(false) {
+        return false;
+    }
     set() != Set::Off && !crate::pipeline::builder_runs()
 }
 

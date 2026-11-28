@@ -179,6 +179,71 @@ pub fn title_from_ours(bytes: i64) {
 static TITLE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// The title committed private memory at `at`, in an allocation of its own.
+/// The title's reservations and the console protection each was asked for
+/// (sorted by address): which kind of memory a landing writes
+/// ([`land_kind`]).
+static RESERVED: std::sync::RwLock<Vec<(usize, usize, u32)>> = std::sync::RwLock::new(Vec::new());
+
+/// The title reserved `[at, at + size)` with console protection `protect`.
+pub fn title_reservation(at: usize, size: usize, protect: u32) {
+    if at == 0 || size == 0 {
+        return;
+    }
+    let mut r = RESERVED.write().unwrap_or_else(|e| e.into_inner());
+    let i = r.partition_point(|&(a, _, _)| a < at);
+    r.insert(i, (at, size, protect));
+}
+
+/// The kind of console memory at `at`, by the protection it was reserved
+/// with: 0 GPU-coherent (`PAGE_GRAPHICS_COHERENT`, the title's way to read
+/// what shaders wrote), 1 GPU-noncoherent write-combined, 2 GPU-noncoherent
+/// cached, 3 other or not known. On the console the CPU sees shaders'
+/// writes to noncoherent memory only after flushing its own cache lines.
+pub(crate) fn land_kind(at: usize) -> usize {
+    const COHERENT: u32 = 0x20000;
+    const GRAPHICS_RW: u32 = 0x2000;
+    const WRITECOMBINE: u32 = 0x400;
+    let r = RESERVED.read().unwrap_or_else(|e| e.into_inner());
+    let i = r.partition_point(|&(a, _, _)| a <= at);
+    let Some(&(a, size, protect)) = i.checked_sub(1).map(|i| &r[i]) else { return 3 };
+    if at >= a + size {
+        return 3;
+    }
+    if protect & COHERENT != 0 {
+        0
+    } else if protect & GRAPHICS_RW == 0 {
+        3
+    } else if protect & WRITECOMBINE != 0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Bytes shaders' writes put into title memory (landings), by [`land_kind`],
+/// and the frame the counts started at: logged every 128 frames.
+static LANDED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static LANDED_FROM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A landing put `bytes` into title memory at `at`.
+pub(crate) fn landed(at: usize, bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if bytes == 0 {
+        return;
+    }
+    LANDED[land_kind(at)].fetch_add(bytes, Relaxed);
+    let frame = crate::frame::current();
+    let from = LANDED_FROM.load(Relaxed);
+    if frame >= from + 128 && LANDED_FROM.compare_exchange(from, frame, Relaxed, Relaxed).is_ok() {
+        let frames = (frame - from).max(1) as f64;
+        let mb = |k: usize| LANDED[k].swap(0, Relaxed) as f64 / frames / (1 << 20) as f64;
+        let (c, wc, nc, other) = (mb(0), mb(1), mb(2), mb(3));
+        tracing::info!(
+            "shaders' writes landed in title memory per frame (last {frames} frames): coherent {c:.2} MB, noncoherent write-combined {wc:.2} MB, noncoherent cached {nc:.2} MB, other {other:.2} MB"
+        );
+    }
+}
+
 pub fn title_allocation(at: usize) {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
