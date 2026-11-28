@@ -191,7 +191,7 @@ pub(crate) fn translation() -> [u8; 32] {
 }
 
 /// The title's ray-traced shadow programs (by name in the container): rays
-/// that only ask hit or miss, which the hardware ray query lowering answers.
+/// that only ask hit or miss, which take the fast 1-hop ray-query lowering.
 const SHADOW_TRACES: [&[u8]; 4] = [b"RaytraceShadows", b"RTShadowTrace", b"RTDistantShadowTrace", b"TraceShadowRays"];
 
 /// The instance mask each shadow trace's own walk tests instance nodes
@@ -208,16 +208,35 @@ fn trace_masks() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TRACE_MASKS").is_some_and(|v| v == "1"))
 }
 
-/// Translates `container`; with `VICTORY_RT_CORES_TRACE` only the shadow
-/// traces ([`SHADOW_TRACES`]) take the ray-query lowering.
+/// The title's closest-hit ray-tracing programs (reflections & GI, by name in
+/// the container): take the 2-hop closest-hit hardware ray-query lowering that
+/// returns real console instance nodes (`kind == 6`) and triangle metadata (`SLOT_RT_HITS`).
+const CLOSEST_HIT_TRACES: [&[u8]; 5] = [
+    b"RaytraceVBuffer",
+    b"ScreenProbes_TraceRays",
+    b"IrradianceCache_GatherVBuffer",
+    b"GatherAlphaVBuffer",
+    b"Primary_GatherVBuffer",
+];
+
+/// Translates `container`; with `VICTORY_RT_CORES_TRACE=1`, shadow traces take
+/// `ShadowsOnly` and reflection/GI traces take `ClosestHit` hardware ray queries.
 fn translate_container(container: &[u8]) -> Result<HostShader, String> {
+    use victory_shader::emit::RayQueryMode;
     let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     let shadow = SHADOW_TRACES.iter().position(|name| named(name));
-    victory_shader::emit::ray_query_here(shadow.is_some());
+    let mode = if shadow.is_some() {
+        RayQueryMode::ShadowsOnly
+    } else if CLOSEST_HIT_TRACES.iter().any(|name| named(name)) {
+        RayQueryMode::ClosestHit
+    } else {
+        RayQueryMode::Off
+    };
+    victory_shader::emit::ray_query_mode(mode);
     let mask = shadow.filter(|_| trace_masks()).map_or(0xff, |k| SHADOW_TRACE_MASKS[k]);
     victory_shader::emit::ray_query_mask(mask);
     let done = victory_shader::emit::translate(container).map_err(|e| e.to_string());
-    victory_shader::emit::ray_query_here(true);
+    victory_shader::emit::ray_query_mode(RayQueryMode::ShadowsOnly);
     victory_shader::emit::ray_query_mask(0xff);
     done
 }

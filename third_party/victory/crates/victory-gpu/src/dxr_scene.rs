@@ -403,7 +403,8 @@ impl DxrScene {
         } else {
             0
         };
-        for inst in instances {
+        let mut resolved_src: Vec<(u32, rtcores::Instance)> = Vec::with_capacity(instances.len());
+        for (orig_idx, inst) in instances.iter().enumerate() {
             let Some(blas) = self.blases.get(&inst.structure) else {
                 if keep_order {
                     host_instances.push(inactive_instance(stand_in));
@@ -416,6 +417,7 @@ impl DxrScene {
                 blas.used.store(now, std::sync::atomic::Ordering::Relaxed);
                 used.push(blas.clone());
             }
+            resolved_src.push((orig_idx as u32, *inst));
             host_instances.push(dxr::Instance {
                 transform: [
                     [inst.transform[0], inst.transform[1], inst.transform[2], inst.transform[3]],
@@ -429,6 +431,10 @@ impl DxrScene {
                 blas_gpu_va: blas_va,
             });
         }
+        // Populate the console 64B TLAS header + 128B instance nodes at `title_tlas_va`
+        // so closest-hit hardware RayQuery shaders (reflections & GI) read real
+        // InstanceID, InstanceIndex, HitGroup, WorldToObject, and SYNTH_HIT_BASE_VA.
+        write_console_tlas_metadata(title_tlas_va, &resolved_src);
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
@@ -497,6 +503,98 @@ impl DxrScene {
         let va = as_buf.gpu_va;
         self.inactive_blas = Some(as_buf);
         Ok(va)
+    }
+}
+
+/// Inverts a row-major 3×4 affine transform `m = [r00,r01,r02,tx, r10,r11,r12,ty, r20,r21,r22,tz]`,
+/// returning `(inv_translation, inv_3x3_row_major)`. Falls back to identity if singular.
+fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
+    let (a, b, c, tx) = (m[0], m[1], m[2], m[3]);
+    let (d, e, f, ty) = (m[4], m[5], m[6], m[7]);
+    let (g, h, i, tz) = (m[8], m[9], m[10], m[11]);
+
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1e-20 {
+        return ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    let inv = 1.0 / det;
+    let r00 = c00 * inv;
+    let r01 = -(b * i - c * h) * inv;
+    let r02 = (b * f - c * e) * inv;
+    let r10 = c01 * inv;
+    let r11 = (a * i - c * g) * inv;
+    let r12 = -(a * f - c * d) * inv;
+    let r20 = c02 * inv;
+    let r21 = -(a * h - b * g) * inv;
+    let r22 = (a * e - b * d) * inv;
+
+    let itx = -(r00 * tx + r01 * ty + r02 * tz);
+    let ity = -(r10 * tx + r11 * ty + r12 * tz);
+    let itz = -(r20 * tx + r21 * ty + r22 * tz);
+    ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22])
+}
+
+/// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
+/// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
+/// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
+fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)]) {
+    if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
+        return;
+    }
+    let needed = 128usize.saturating_add(resolved.len().saturating_mul(128));
+    // Verify the target title TLAS buffer is committed and writable before writing.
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: queries virtual memory state of `title_tlas_va`.
+    let got = unsafe { VirtualQuery(title_tlas_va as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = info.BaseAddress as u64 + info.RegionSize as u64;
+    let prot = info.Protect & 0xff;
+    let writable = prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE;
+    if got == 0 || info.State != MEM_COMMIT || !writable || title_tlas_va.saturating_add(needed as u64) > end {
+        return;
+    }
+
+    let synth_base_shifted = (crate::memory::SYNTH_HIT_BASE_VA >> 8) as u32;
+    let dst = title_tlas_va as *mut u8;
+
+    // 64-byte TLAS header (only fields read by traversal).
+    let mut hdr = [0u32; 16];
+    hdr[0] = 6; // version 6 TLAS
+    hdr[1] = (2 + resolved.len() * 2) as u32; // size in 64B nodes
+    hdr[3] = resolved.len() as u32; // element count
+    hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
+    hdr[13] = 128; // offset +52: elements/instances start at byte 128
+    // SAFETY: `dst..dst+needed` verified committed and writable above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(hdr.as_ptr().cast::<u8>(), dst, 64);
+    }
+
+    for (i, &(orig_idx, inst)) in resolved.iter().enumerate() {
+        let mut node = [0u32; 32]; // 128 bytes
+        for k in 0..12 {
+            node[k] = inst.transform[k].to_bits();
+        }
+        node[12] = inst.id_mask; // +48: (mask << 24) | instance_id
+        node[13] = inst.hit_flags; // +52: (flags << 24) | hit_group_contribution
+        node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
+        node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8
+        let (inv_t, inv_r) = invert_3x4(&inst.transform);
+        node[16] = inv_t[0].to_bits(); // +64: WorldToObject translation
+        node[17] = inv_t[1].to_bits();
+        node[18] = inv_t[2].to_bits();
+        for k in 0..9 {
+            node[19 + k] = inv_r[k].to_bits(); // +76..111: WorldToObject 3x3
+        }
+        node[28] = orig_idx & 0xffff; // +112 (0x70): CommittedInstanceIndex
+        // SAFETY: `128 + i * 128 + 128 <= needed`, verified committed & writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(node.as_ptr().cast::<u8>(), dst.add(128 + i * 128), 128);
+        }
     }
 }
 

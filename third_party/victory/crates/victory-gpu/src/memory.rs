@@ -90,6 +90,12 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
+/// Fixed title-space base VA for the 16 MiB synthetic triangle-hit scratch
+/// buffer (`SLOT_RT_HITS`, 256 × 64 KiB pages) used by closest-hit hardware
+/// `RayQuery` lowering for reflections & GI.
+pub(crate) const SYNTH_HIT_BASE_VA: u64 = 0x1F_F000_0000;
+const SYNTH_HIT_PAGES: u64 = 256;
+const SYNTH_HIT_BYTES: u64 = SYNTH_HIT_PAGES * PAGE;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
 /// What is compared at a time.
@@ -166,6 +172,9 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
+    /// 16 MiB synthetic triangle-hit scratch buffer registered at `SYNTH_HIT_BASE_VA`
+    /// for closest-hit hardware `RayQuery` (`SLOT_RT_HITS`), lazily created when `VICTORY_RT_CORES=1`.
+    rt_hits: Option<(Arc<Shadow>, u64)>,
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -240,6 +249,8 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
+    /// GPU VA of the 16 MiB synthetic triangle-hit scratch buffer (`SLOT_RT_HITS`).
+    pub(crate) rt_hits: Option<u64>,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
 }
@@ -262,6 +273,7 @@ impl Memory {
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
+            rt_hits: None,
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -287,6 +299,39 @@ impl Memory {
             #[cfg(feature = "diagnostics")]
             trace: Default::default(),
         })
+    }
+
+    /// Lazily allocates and registers the 16 MiB synthetic triangle-hit scratch
+    /// buffer at `SYNTH_HIT_BASE_VA` so closest-hit hardware `RayQuery` shaders
+    /// can write `[geom_idx << 8, prim_idx]` via `SLOT_RT_HITS` and read them
+    /// back through `SLOT_MEMORY` (`global_load_dword`).
+    fn ensure_rt_hits(&mut self) -> Option<u64> {
+        if let Some((_, gpu)) = &self.rt_hits {
+            return Some(*gpu);
+        }
+        let ptr = crate::upload::reserve(SYNTH_HIT_BYTES as usize)?;
+        let shadow = crate::shadow::by_address(ptr as u64, SYNTH_HIT_BYTES)?;
+        crate::host::name(&shadow.buffer, || "rt cores: synthetic closest-hit metadata".into());
+        let copy_idx = self.number(shadow.clone())?;
+        let base_page = SYNTH_HIT_BASE_VA / PAGE;
+        for p in 0..SYNTH_HIT_PAGES {
+            let e = self.entry(base_page + p);
+            // SAFETY: `base_page + p < MEMORY_PAGES` (0x1FF000 + 256 <= 0x200000).
+            unsafe {
+                e.write((copy_idx as u32) + 1);
+                e.add(1).write((p * PAGE) as u32);
+            }
+        }
+        // SAFETY: live D3D12 buffer.
+        let gpu = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+        tracing::info!(
+            va = format_args!("{SYNTH_HIT_BASE_VA:#x}"),
+            gpu = format_args!("{gpu:#x}"),
+            mb = SYNTH_HIT_BYTES >> 20,
+            "rt cores: registered synthetic closest-hit metadata buffer"
+        );
+        self.rt_hits = Some((shadow, gpu));
+        Some(gpu)
     }
 
     /// The directory's entry of `page`.
@@ -1114,6 +1159,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
+    let rt_hits = if crate::rtcores::enabled() { m.ensure_rt_hits() } else { None };
     let key = std::ptr::from_ref(heap) as usize;
     let (base, made) = match m.heaps.get(&key) {
         Some(&run) => run,
@@ -1155,6 +1201,7 @@ pub(crate) fn ready(
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
+        rt_hits,
         base,
     })
 }

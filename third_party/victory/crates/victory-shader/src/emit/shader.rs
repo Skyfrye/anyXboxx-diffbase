@@ -33,6 +33,11 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// hardware DXR Tier 1.1 top-level acceleration structure (`RaytracingAccelerationStructure`)
 /// bound via `SetComputeRootShaderResourceView(param, tlas_gpu_va)`.
 pub const SLOT_TLAS: u8 = 251;
+/// The root UAV `u<SLOT_RT_HITS>` in [`ROOT_CBV_SPACE`] carrying the 16 MiB
+/// per-thread synthetic triangle-hit metadata scratch buffer (262,144 × 64B slots)
+/// written by hardware `RayQuery` closest-hit lowering and read by the shader's
+/// console BVH metadata loads through `SLOT_MEMORY` at `SYNTH_HIT_BASE_VA`.
+pub const SLOT_RT_HITS: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

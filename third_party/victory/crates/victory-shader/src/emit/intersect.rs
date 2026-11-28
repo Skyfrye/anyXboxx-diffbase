@@ -27,10 +27,24 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::emit::SLOT_TLAS;
+use crate::emit::{SLOT_RT_HITS, SLOT_TLAS};
 use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
+
+/// How `image_bvh64_intersect_ray` is lowered on the current thread when
+/// [`ray_query_switches`] is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RayQueryMode {
+    /// Emulated software BVH node test.
+    Off,
+    /// Fast 1-hop occlusion-only hardware `RayQuery` for shadow traces.
+    ShadowsOnly,
+    /// Full 2-hop closest-hit hardware `RayQuery` returning real console
+    /// instance nodes (`kind == 6`) and per-thread synthetic triangle metadata
+    /// (`SLOT_RT_HITS`) for reflections & GI.
+    ClosestHit,
+}
 
 /// The host takes DXR Tier 1.1 ray queries ([`set_host_ray_query`]).
 static HOST_RAY_QUERY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -53,9 +67,9 @@ pub fn ray_query_switches() -> bool {
 }
 
 thread_local! {
-    /// Whether the program being translated on this thread may take the
-    /// ray-query lowering ([`ray_query_here`]).
-    static RAY_QUERY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Which hardware ray-query lowering the program being translated on this
+    /// thread uses ([`ray_query_mode`]).
+    static RAY_QUERY_MODE: std::cell::Cell<RayQueryMode> = const { std::cell::Cell::new(RayQueryMode::ShadowsOnly) };
     /// The instance inclusion mask the ray-query lowering traces with
     /// ([`ray_query_mask`]).
     static RAY_QUERY_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0xff) };
@@ -70,19 +84,28 @@ pub fn ray_query_mask(mask: u8) {
     RAY_QUERY_MASK.set(mask);
 }
 
-/// For the next translations on this thread: whether the program may take the
-/// ray-query lowering. The lowering answers hit or miss well, but hands the
-/// program a made-up node pointer on a hit: right for occlusion (shadow) rays,
-/// wrong for programs that read the hit's instance, triangle or material
-/// (closest-hit GI, reflections), which keep the emulated test.
-pub fn ray_query_here(on: bool) {
-    RAY_QUERY_HERE.set(on);
+/// Sets the hardware ray-query lowering mode for the next translations on this thread.
+pub fn ray_query_mode(mode: RayQueryMode) {
+    RAY_QUERY_MODE.set(mode);
 }
 
-/// Whether this translation lowers the BVH node test to a ray query: the
-/// switches ([`ray_query_switches`]) and the program ([`ray_query_here`]).
+/// Convenience wrapper for [`ray_query_mode`]: `true` selects `ShadowsOnly`,
+/// `false` selects `Off`.
+pub fn ray_query_here(on: bool) {
+    RAY_QUERY_MODE.set(if on { RayQueryMode::ShadowsOnly } else { RayQueryMode::Off });
+}
+
+/// Active hardware ray-query mode for this translation.
+pub fn active_ray_query_mode() -> RayQueryMode {
+    if !ray_query_switches() {
+        return RayQueryMode::Off;
+    }
+    RAY_QUERY_MODE.get()
+}
+
+/// Whether this translation lowers the BVH node test to a ray query.
 pub fn hardware_rt_trace() -> bool {
-    ray_query_switches() && RAY_QUERY_HERE.get()
+    active_ray_query_mode() != RayQueryMode::Off
 }
 
 #[cfg(test)]
@@ -190,8 +213,10 @@ impl<'a> Lower<'a> {
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],
         };
-        if hardware_rt_trace() {
-            return self.bvh_hardware_rt(inst, dst, pointer, &ray, guard);
+        match active_ray_query_mode() {
+            RayQueryMode::ShadowsOnly => return self.bvh_hardware_rt(inst, dst, pointer, &ray, guard),
+            RayQueryMode::ClosestHit => return self.bvh_hardware_rt_closest_hit(inst, dst, pointer, &ray, guard),
+            RayQueryMode::Off => {}
         }
         let c = self.cur;
         let at = match nodes {
@@ -382,6 +407,209 @@ impl<'a> Lower<'a> {
         for k in 0..4 {
             let phi = self.s.m.phi(join, i32t);
             self.s.m.set_phi(phi, vec![(out_trace[k], after_trace), (miss[k], head)]);
+            results.push((phi, zero));
+        }
+        let results = self.end_guarded(gate, &results);
+        for (k, &r) in results.iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), r, guard);
+        }
+        Ok(())
+    }
+
+    /// 2-hop closest-hit hardware DXR Tier 1.1 `RayQuery` lowering for
+    /// reflections & GI (`RayQueryMode::ClosestHit`).
+    ///
+    /// - **TLAS box (`is_box && pointer != 0x15`)**: runs ONE hardware
+    ///   `TraceRayInline` against `SLOT_TLAS`. On hit, writes `[t_num, t_den, u_num, v_num]`
+    ///   to `SLOT_RT_HITS[slot*64 + 0]` and `[geom_idx << 8, prim_idx]` to
+    ///   `SLOT_RT_HITS[slot*64 + 48]`, then returns the real `kind == 6` console
+    ///   instance node pointer `((inst_idx * 2 + 2) << 3) | 6` so the shader
+    ///   reads real `InstanceID`, `InstanceIndex`, `HitGroup`, `WorldToObject`,
+    ///   and pushes `blas_root_ptr = 0x15`.
+    /// - **BLAS root box (`is_box && pointer == 0x15`)**: returns the per-thread
+    ///   synthetic triangle node pointer `(slot << 3) | 0` (`kind == 0`).
+    /// - **Triangle node (`kind < 4`)**: loads `[t_num, t_den, u_num, v_num]`
+    ///   from `SLOT_RT_HITS[slot*64 + 0]` (zero second `TraceRayInline`), after
+    ///   which the shader reads `geom_idx` and `prim_idx` from `SYNTH_HIT_BASE_VA + slot*64 + 48/52`.
+    fn bvh_hardware_rt_closest_hit(
+        &mut self,
+        inst: &Inst,
+        dst: u8,
+        pointer: V,
+        ray: &Ray,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let tlas = self.s.root_rtas_handle(SLOT_TLAS);
+        let rt_hits = self.s.root_uav_handle(SLOT_RT_HITS);
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let head = self.cur;
+
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k2 = self.s.m.i32(2);
+        let k3 = self.s.m.i32(3);
+        let k4 = self.s.m.i32(4);
+        let k6 = self.s.m.i32(6);
+        let k7 = self.s.m.i32(7);
+        let k8 = self.s.m.i32(8);
+        let k22 = self.s.m.i32(22);
+        let k48 = self.s.m.i32(48);
+        let k255 = self.s.m.i32(255);
+        let k2048 = self.s.m.i32(2048);
+        let k65536 = self.s.m.i32(65536);
+        let slot_mask = self.s.m.i32(0x3_ffff); // 262,144 slots * 64B = 16 MiB
+        let blas_root = self.s.m.i32(0x15); // (128 >> 3) | 5
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let f0 = self.s.m.f32(0.0f32.to_bits());
+        let f1_bits = self.s.m.i32(1.0f32.to_bits());
+        let invalid = self.s.m.i32(0xffff_ffff);
+        let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let undef_i32 = self.s.m.undef(i32t);
+        let align4 = self.s.m.i32(4);
+        let mask_xyzw = self.s.m.i8(0xf);
+        let mask_xy = self.s.m.i8(0x3);
+
+        // Compute per-thread 64-byte slot in SLOT_RT_HITS (0..262,144).
+        let tid_x = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let tid_y = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+        let tid_z = self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[k2]);
+        let y_off = self.s.m.bin(head, Bin::Mul, tid_y, k2048);
+        let z_off = self.s.m.bin(head, Bin::Mul, tid_z, k65536);
+        let xy = self.s.m.bin(head, Bin::Add, tid_x, y_off);
+        let xyz = self.s.m.bin(head, Bin::Add, xy, z_off);
+        let slot = self.s.m.bin(head, Bin::And, xyz, slot_mask);
+        let slot_byte = self.s.m.bin(head, Bin::Shl, slot, k6);
+
+        let kind = self.s.m.bin(head, Bin::And, pointer, k7);
+        let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+        let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+        let is_tri = self.s.m.cmp(head, pred::IULT, kind, k4);
+        let is_blas_root = self.s.m.cmp(head, pred::EQ, pointer, blas_root);
+
+        let box_dispatch = self.s.m.new_block();
+        let non_box = self.s.m.new_block();
+        let tlas_blk = self.s.m.new_block();
+        let loop_hdr = self.s.m.new_block();
+        let after_trace = self.s.m.new_block();
+        let store_hit = self.s.m.new_block();
+        let blas_blk = self.s.m.new_block();
+        let tri_blk = self.s.m.new_block();
+        let join = self.s.m.new_block();
+
+        self.s.m.terminate(head, Term::CondBr(is_box, box_dispatch, non_box));
+        self.s.m.terminate(box_dispatch, Term::CondBr(is_blas_root, blas_blk, tlas_blk));
+        self.s.m.terminate(non_box, Term::CondBr(is_tri, tri_blk, join));
+
+        // 1) TLAS root box: execute hardware RayQuery on RT cores.
+        let q = self.s.allocate_ray_query(
+            tlas_blk,
+            ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES,
+        );
+        self.s.ray_query_trace_ray_inline(
+            tlas_blk,
+            q,
+            tlas,
+            k0,
+            k255,
+            RayDesc {
+                origin: ray.origin,
+                t_min: f0,
+                direction: ray.direction,
+                t_max: ray.extent,
+            },
+        );
+        self.s.m.terminate(tlas_blk, Term::Br(loop_hdr));
+
+        let cont = self.s.ray_query_proceed(loop_hdr, q);
+        self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
+
+        let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
+        let hit = self.s.m.cmp(after_trace, pred::EQ, status, k1);
+        self.s.m.terminate(after_trace, Term::CondBr(hit, store_hit, join));
+
+        // On hit: store real [t_num, t_den, u_num, v_num] and [geom_idx << 8, prim_idx] into SLOT_RT_HITS.
+        let inst_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_INSTANCE_INDEX, q);
+        let geom_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_GEOMETRY_INDEX, q);
+        let prim_idx = self.s.ray_query_state_i32(store_hit, rq_op::COMMITTED_PRIMITIVE_INDEX, q);
+        let ray_t_f = self.s.ray_query_state_f32(store_hit, rq_op::COMMITTED_RAY_T, q);
+        let bary_u_f = self.s.ray_query_barycentric(store_hit, q, 0);
+        let bary_v_f = self.s.ray_query_barycentric(store_hit, q, 1);
+        let front = self.s.ray_query_state_i1(store_hit, rq_op::COMMITTED_TRIANGLE_FRONT_FACE, q);
+
+        let ray_t_bits = self.s.m.cast(store_hit, Cast::Bitcast, ray_t_f, i32t);
+        let bary_u_bits = self.s.m.cast(store_hit, Cast::Bitcast, bary_u_f, i32t);
+        let bary_v_bits = self.s.m.cast(store_hit, Cast::Bitcast, bary_v_f, i32t);
+        let flip = self.s.m.select(store_hit, front, k0, sign_bit);
+        let t_num = self.s.m.bin(store_hit, Bin::Xor, ray_t_bits, flip);
+        let t_den = self.s.m.bin(store_hit, Bin::Xor, f1_bits, flip);
+        let u_num = self.s.m.bin(store_hit, Bin::Xor, bary_u_bits, flip);
+        let v_num = self.s.m.bin(store_hit, Bin::Xor, bary_v_bits, flip);
+
+        self.s.op(
+            store_hit,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[rt_hits, slot_byte, undef_i32, t_num, t_den, u_num, v_num, mask_xyzw, align4],
+        );
+        let geom_shifted = self.s.m.bin(store_hit, Bin::Shl, geom_idx, k8);
+        let meta_off = self.s.m.bin(store_hit, Bin::Add, slot_byte, k48);
+        self.s.op(
+            store_hit,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[rt_hits, meta_off, undef_i32, geom_shifted, prim_idx, undef_i32, undef_i32, mask_xy, align4],
+        );
+        // inst_ptr = ((inst_idx * 2 + 2) << 3) | 6 = (inst_idx << 4) + 22
+        let inst_shl = self.s.m.bin(store_hit, Bin::Shl, inst_idx, k4);
+        let inst_ptr = self.s.m.bin(store_hit, Bin::Add, inst_shl, k22);
+        self.s.m.terminate(store_hit, Term::Br(join));
+
+        // 2) BLAS root box (pointer == 0x15): return per-thread triangle node ptr `(slot << 3) | 0`.
+        let tri_ptr = self.s.m.bin(blas_blk, Bin::Shl, slot, k3);
+        self.s.m.terminate(blas_blk, Term::Br(join));
+
+        // 3) Triangle node (kind < 4): load cached [t_num, t_den, u_num, v_num] from SLOT_RT_HITS.
+        let ret_ty = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let loaded = self.s.op(
+            tri_blk,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            ret_ty,
+            139,
+            &[rt_hits, slot_byte, undef_i32, mask_xyzw, align4],
+        );
+        let tri_out = [
+            self.s.m.extract(tri_blk, loaded, 0),
+            self.s.m.extract(tri_blk, loaded, 1),
+            self.s.m.extract(tri_blk, loaded, 2),
+            self.s.m.extract(tri_blk, loaded, 3),
+        ];
+        self.s.m.terminate(tri_blk, Term::Br(join));
+
+        self.cur = join;
+        let tlas_hit_out = [inst_ptr, invalid, invalid, invalid];
+        let tlas_miss_out = [invalid, invalid, invalid, invalid];
+        let blas_out = [tri_ptr, invalid, invalid, invalid];
+        let mut results = Vec::with_capacity(4);
+        for k in 0..4 {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(
+                phi,
+                vec![
+                    (tlas_hit_out[k], store_hit),
+                    (tlas_miss_out[k], after_trace),
+                    (blas_out[k], blas_blk),
+                    (tri_out[k], tri_blk),
+                    (miss[k], non_box),
+                ],
+            );
             results.push((phi, zero));
         }
         let results = self.end_guarded(gate, &results);

@@ -2079,6 +2079,21 @@ impl State {
                     }
                     continue;
                 }
+                if slot == victory_shader::emit::SLOT_RT_HITS {
+                    // Ours: 16 MiB synthetic triangle-hit metadata scratch buffer
+                    // for closest-hit hardware RayQuery (reflections & GI).
+                    if let Some(gpu) = memory.as_ref().and_then(|m| m.rt_hits) {
+                        // SAFETY: an open list; the buffer lives for the process.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let address = match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
                     _ => {
