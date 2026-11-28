@@ -33,6 +33,13 @@ impl HleModule {
                 None => dll == *pattern,
             })
     }
+
+    /// Whether the title's own DLL of that name stays mapped beside this
+    /// module: the module answers some of its exports and passes them on,
+    /// and the DLL answers the rest (`modules::bvhbuilder`).
+    pub fn wraps(&self) -> bool {
+        self.name == crate::modules::bvhbuilder::NAME
+    }
 }
 
 /// Declares an export whose Rust name equals the imported name.

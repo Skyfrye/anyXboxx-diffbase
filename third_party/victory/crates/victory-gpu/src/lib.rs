@@ -96,6 +96,7 @@ mod ram;
 mod residency;
 pub mod resource;
 pub mod root;
+pub mod rtcores;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
