@@ -206,6 +206,14 @@ fn retry_frames() -> u64 {
     *N.get_or_init(|| std::env::var("VICTORY_RT_RETRY_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(30))
 }
 
+/// Frames a replaced top level is kept before its retirement
+/// (`VICTORY_RT_OLD_TLAS_FRAMES`, default 10).
+#[cfg(windows)]
+fn old_tlas_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_RT_OLD_TLAS_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
+}
+
 fn add_time(slot: usize, since: Instant) {
     TIMES[slot].fetch_add(since.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 }
@@ -334,6 +342,14 @@ struct State {
     /// Unpacked static BLAS destination addresses queued for console-leaf extraction.
     #[cfg(windows)]
     pending_rehydrates: HashSet<u64>,
+    /// Top levels a newer build replaced, by the frame of that build: kept
+    /// [`OLD_TLAS_FRAMES`] frames before they go to the host's retirement.
+    /// Lists the title recorded but has not submitted yet bound them; the
+    /// retirement counts only submissions, so a trace of such a list read a
+    /// freed structure (the card hung in the reflection and GI traces, which
+    /// run before the frame's own top-level builds).
+    #[cfg(windows)]
+    old_tlases: std::collections::VecDeque<(u64, crate::dxr_scene::HostTlas)>,
     /// Pending unpacked structures tried and not unpacked yet (their bytes
     /// may not be there yet): the frame from which to try each again. Every
     /// top level tried them all again before, up to 64 a top level, five top
@@ -366,6 +382,8 @@ fn state() -> &'static Mutex<State> {
             tops: HashSet::new(),
             #[cfg(windows)]
             pending_rehydrates: HashSet::new(),
+            #[cfg(windows)]
+            old_tlases: std::collections::VecDeque::new(),
             #[cfg(windows)]
             rehydrate_retry: HashMap::new(),
             #[cfg(windows)]
@@ -757,8 +775,13 @@ impl State {
                             Ok((resolved, keep, old)) => {
                                 note_primary(scene.primary_tlas_gpu_va());
                                 rec.keep(keep.buffers);
+                                let now = crate::frame::current();
                                 if let Some(old) = old {
-                                    crate::host::retire(old);
+                                    self.old_tlases.push_back((now, old));
+                                }
+                                while self.old_tlases.front().is_some_and(|(at, _)| at + old_tlas_frames() < now) {
+                                    let (_, gone) = self.old_tlases.pop_front().expect("an old top level");
+                                    crate::host::retire(gone);
                                 }
                                 self.counts.dxr_tlas_built += 1;
                                 self.counts.dxr_tlas_resolved += u64::from(resolved);

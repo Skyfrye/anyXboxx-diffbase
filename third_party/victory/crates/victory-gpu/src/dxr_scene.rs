@@ -70,6 +70,40 @@ pub fn mesh_fingerprint(meshes: &[DecodedMesh]) -> u64 {
     h
 }
 
+/// The largest coordinate a vertex the hardware is handed may have: past it
+/// (or not finite) the vertex comes from memory that holds no mesh.
+const SANE: f32 = 1.0e6;
+
+/// `mesh` as the hardware may take it: D3D12 defines a triangle with a NaN in
+/// a vertex's x as inactive, and nothing for other NaNs, infinities, indices
+/// past the vertices or absurd coordinates; a nearest-hit walk over such a
+/// structure hung the card (closest-hit traces, 2026-11-29: a hang with the
+/// hits thrown away too). A bad vertex becomes `[NaN, 0, 0]` (its triangles
+/// inactive), a triangle naming a vertex past the end names vertex 0 three
+/// times (degenerate, never hit). `None` when nothing needed it.
+pub fn sanitized(mesh: &DecodedMesh) -> Option<DecodedMesh> {
+    let bad = |v: &[f32; 3]| v.iter().any(|c| !c.is_finite() || c.abs() > SANE);
+    let n = mesh.vertices.len() as u32;
+    let bad_vertex = mesh.vertices.iter().any(bad);
+    let bad_index = mesh.indices.iter().any(|&i| i >= n);
+    if !bad_vertex && !bad_index {
+        return None;
+    }
+    let vertices = mesh.vertices.iter().map(|v| if bad(v) { [f32::NAN, 0.0, 0.0] } else { *v }).collect();
+    let mut indices = mesh.indices.clone();
+    for tri in indices.chunks_mut(3) {
+        if tri.iter().any(|&i| i >= n) {
+            tri.fill(0);
+        }
+    }
+    Some(DecodedMesh { vertices, indices, opaque: mesh.opaque })
+}
+
+/// Whether an instance's object-to-world transform is one the hardware may take.
+fn transform_sane(t: &[f32; 12]) -> bool {
+    t.iter().all(|c| c.is_finite() && c.abs() <= 1.0e7)
+}
+
 fn blas_keep_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_RT_BLAS_KEEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
@@ -359,6 +393,8 @@ impl DxrScene {
                 continue;
             }
             let mesh = if empty { &stand_in } else { mesh };
+            let clean = sanitized(mesh);
+            let mesh = clean.as_ref().unwrap_or(mesh);
             real += usize::from(!inactive);
             // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
             let vbytes = unsafe {
@@ -494,14 +530,14 @@ impl DxrScene {
                 used.push(blas.clone());
             }
             resolved_src.push((orig_idx as u32, *inst));
+            // A transform the hardware may not take: the identity, never hit
+            // (a non-finite one would poison the structure's bounds).
+            let sane = transform_sane(&inst.transform);
+            let t = if sane { inst.transform } else { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] };
             host_instances.push(dxr::Instance {
-                transform: [
-                    [inst.transform[0], inst.transform[1], inst.transform[2], inst.transform[3]],
-                    [inst.transform[4], inst.transform[5], inst.transform[6], inst.transform[7]],
-                    [inst.transform[8], inst.transform[9], inst.transform[10], inst.transform[11]],
-                ],
+                transform: [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]],
                 instance_id: inst.id_mask & 0x00ff_ffff,
-                instance_mask: (inst.id_mask >> 24) as u8,
+                instance_mask: if sane { (inst.id_mask >> 24) as u8 } else { 0 },
                 hit_group_offset: inst.hit_flags & 0x00ff_ffff,
                 flags: (inst.hit_flags >> 24) as u8,
                 blas_gpu_va: blas_va,

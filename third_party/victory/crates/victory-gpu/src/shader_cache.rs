@@ -205,6 +205,7 @@ fn key(container: &[u8]) -> [u8; 32] {
             salt.extend_from_slice(b"rt cores closest hit 3;");
             salt.extend_from_slice(SOURCE.as_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_traces().to_le_bytes());
+            salt.extend_from_slice(&victory_shader::emit::hit_diag_key());
         }
     }
     if salt.is_empty() {

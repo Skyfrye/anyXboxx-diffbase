@@ -99,6 +99,31 @@ thread_local! {
 /// The hardware traces a lane may make in one invocation in the closest-hit
 /// lowering: `VICTORY_RT_CORES_HIT_TRACES` (diagnostics: 0 traces nothing),
 /// else [`RT_HITS_TRACES`].
+/// Diagnostics (`VICTORY_RT_CORES_HIT_DISCARD=1`): the closest-hit lowering
+/// traces on the hardware as usual but reports every trace as a miss, to tell
+/// a card hang in the traversal itself from one in what the title does with a hit.
+pub fn hit_discard() -> bool {
+    std::env::var_os("VICTORY_RT_CORES_HIT_DISCARD").is_some_and(|v| v == "1")
+}
+
+/// Diagnostics: `VICTORY_RT_CORES_HIT_FIRST=1` makes the closest-hit traces
+/// end at the first hit (as the shadow traces); `VICTORY_RT_CORES_HIT_TMAX=<f>`
+/// caps their length. Both in the cache key ([`hit_diag_key`]).
+pub fn hit_first() -> bool {
+    std::env::var_os("VICTORY_RT_CORES_HIT_FIRST").is_some_and(|v| v == "1")
+}
+
+pub fn hit_tmax() -> Option<f32> {
+    std::env::var("VICTORY_RT_CORES_HIT_TMAX").ok().and_then(|v| v.parse().ok())
+}
+
+/// The diagnostics switches of the closest-hit lowering, for the cache key.
+pub fn hit_diag_key() -> Vec<u8> {
+    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first())];
+    k.extend_from_slice(&hit_tmax().unwrap_or(-1.0).to_le_bytes());
+    k
+}
+
 pub fn hit_traces() -> u32 {
     std::env::var("VICTORY_RT_CORES_HIT_TRACES").ok().and_then(|v| v.parse().ok()).unwrap_or(RT_HITS_TRACES)
 }
@@ -655,7 +680,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
         // 1) The TLAS: one hardware trace with the world ray.
-        let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
+        let first = if hit_first() { ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH } else { 0 };
+        let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES | first);
         let program_mask = k(self, u32::from(RAY_QUERY_MASK.get()));
         // A hit at the extent itself is one the walk already committed (it
         // takes only `t < extent`): traced to just short of it, a second
@@ -663,6 +689,14 @@ impl<'a> Lower<'a> {
         // visit sequence repeats.
         let shy = self.s.m.f32((1.0f32 - 1.0 / 65536.0).to_bits());
         let t_max = self.s.m.bin(tlas_blk, Bin::Mul, ray.extent, shy);
+        let t_max = match hit_tmax() {
+            Some(cap) => {
+                let cap = self.s.m.f32(cap.to_bits());
+                let shorter = self.s.m.cmp(tlas_blk, pred::OLT, cap, t_max);
+                self.s.m.select(tlas_blk, shorter, cap, t_max)
+            }
+            None => t_max,
+        };
         self.s.ray_query_trace_ray_inline(
             tlas_blk,
             q,
@@ -676,6 +710,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
         let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
         let hit = self.s.m.cmp(after_trace, pred::EQ, status, k1);
+        let hit = if hit_discard() { self.s.m.cmp(after_trace, pred::EQ, k0, k1) } else { hit };
         self.s.m.terminate(after_trace, Term::CondBr(hit, store_hit, join));
 
         // On a hit: cache it in the slot, and name the hit's instance node.
