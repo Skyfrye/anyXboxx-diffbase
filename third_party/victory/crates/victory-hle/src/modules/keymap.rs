@@ -11,6 +11,45 @@
 //! * `azerty`: the letters moved to where an AZERTY keyboard has them (Z up, Q left, A bumper...).
 //! * `qwertz`: Y and Z swapped.
 
+/// Which keys the stand-in pad's buttons are on (`VICTORY_PAD_KEYS`):
+///
+/// * `classic` (default): Enter A, Backspace B, X X, Y Y, Q/E bumpers, Z/C triggers, F/H stick
+///   clicks, Esc Menu, Tab View.
+/// * `pc`: the keys the launcher's PC key icons show: Shift A, R B, Space X, F Y, Tab/Q bumpers,
+///   the mouse buttons the triggers, Ctrl/C stick clicks, Esc Menu, V View (Enter and Backspace
+///   stay A and B).
+///
+/// Both: W/A/S/D the left stick, the mouse and I/J/K/L the right one, the arrows the D-pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadKeys {
+    Classic,
+    Pc,
+}
+
+impl PadKeys {
+    /// Reads `VICTORY_PAD_KEYS`; anything but `pc` is `classic`.
+    pub fn parse(text: &str) -> PadKeys {
+        if text.trim().eq_ignore_ascii_case("pc") { PadKeys::Pc } else { PadKeys::Classic }
+    }
+}
+
+/// The stand-in pad's keys for this process. Tests see `classic` unless they ask.
+pub fn pad_keys() -> PadKeys {
+    #[cfg(test)]
+    {
+        PadKeys::Classic
+    }
+    #[cfg(not(test))]
+    {
+        static KEYS: std::sync::OnceLock<PadKeys> = std::sync::OnceLock::new();
+        *KEYS.get_or_init(|| {
+            let keys = std::env::var("VICTORY_PAD_KEYS").map(|v| PadKeys::parse(&v)).unwrap_or(PadKeys::Classic);
+            tracing::info!(?keys, "keys of the stand-in pad (VICTORY_PAD_KEYS)");
+            keys
+        })
+    }
+}
+
 /// The keyboard mapping of the stand-in pad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
@@ -152,6 +191,14 @@ mod tests {
                 .find(|(_, c)| *c == other)
                 .map(|(l, _)| *l),
         }
+    }
+
+    #[test]
+    fn pad_keys_are_classic_unless_pc() {
+        assert_eq!(PadKeys::parse("pc"), PadKeys::Pc);
+        assert_eq!(PadKeys::parse(" PC "), PadKeys::Pc);
+        assert_eq!(PadKeys::parse("classic"), PadKeys::Classic);
+        assert_eq!(PadKeys::parse(""), PadKeys::Classic);
     }
 
     #[test]

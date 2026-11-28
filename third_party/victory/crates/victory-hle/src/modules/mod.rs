@@ -19,6 +19,7 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
+pub mod file_overlay;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;

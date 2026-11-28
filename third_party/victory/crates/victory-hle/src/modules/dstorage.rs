@@ -149,7 +149,12 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
+    let mut files = Files::new(file, Io::chosen());
+    // `VICTORY_FILE_OVERLAY`: some bytes of this file read from elsewhere.
+    files.overlay = super::file_overlay::overlay_for(&name);
+    if let Some(overlay) = &files.overlay {
+        tracing::info!(path = name, patches = overlay.patches.len(), "dstorage: reads of this file see the overlay");
+    }
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
@@ -348,6 +353,8 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// Bytes read from elsewhere (`VICTORY_FILE_OVERLAY`).
+    overlay: Option<std::sync::Arc<super::file_overlay::Overlay>>,
 }
 
 impl Files {
@@ -358,7 +365,7 @@ impl Files {
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, overlay: None }
     }
 
     #[cfg(test)]
@@ -366,8 +373,17 @@ impl Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
     }
 
-    /// Reads at `offset`; as [`FileExt::seek_read`].
+    /// Reads at `offset`; as [`FileExt::seek_read`], with the overlay's bytes over what was read.
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let n = self.read_file_at(out, offset)?;
+        if let Some(overlay) = &self.overlay {
+            overlay.apply(offset, &mut out[..n]);
+        }
+        Ok(n)
+    }
+
+    /// Reads at `offset` from the file on disk.
+    fn read_file_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles => 0,
@@ -2235,6 +2251,32 @@ mod tests {
             assert_eq!(file.read_at(&mut out, 299_999).unwrap(), 2, "{mode:?}");
             assert_eq!(file.read_at(&mut out, 300_001).unwrap(), 0, "{mode:?}");
             assert_eq!(file.read_at(&mut out, 400_000).unwrap(), 0, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn reads_of_an_overlaid_file_see_its_bytes_in_every_way_of_reading() {
+        let plain = pattern(200_000);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, &plain).unwrap();
+        let patch: Vec<u8> = (0..5000u32).map(|i| (i % 7) as u8 + 200).collect();
+        let mut patched = plain.clone();
+        patched[100_000..105_000].copy_from_slice(&patch);
+        for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            let mut file = Files::open_for_test(path.to_str().unwrap(), mode);
+            file.overlay = Some(std::sync::Arc::new(super::super::file_overlay::Overlay {
+                name: "data.bin".into(),
+                patches: vec![super::super::file_overlay::Patch { offset: 100_000, bytes: patch.clone().into() }],
+            }));
+            for (at, len) in [(0, 4096), (98_304, 8192), (104_999, 2), (99_999, 5002), (0, 200_000)] {
+                let mut out = vec![0u8; len];
+                let mut done = 0;
+                while done < len {
+                    done += file.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                }
+                assert!(out == patched[at..at + len], "{mode:?} {at} {len}");
+            }
         }
     }
 
