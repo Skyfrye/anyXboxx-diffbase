@@ -84,6 +84,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     // the builder the rays find nothing and every traced tile comes out lit
     // (blocks of light along shadow edges, run f2). `VICTORY_RT_SHADOW_TRACE=0`:
     // left out then, so the shadow maps' mask stands.
+    // In the open world the tiles are traced by `CS_TraceShadowRays_Checkerboard`
+    // (the checkerboard form of the same pass), which the three names above do
+    // not match: with the switch at 0 a shaded railing still had a lit patch
+    // with a stair-step edge of whole tiles, standing still and worse while the
+    // camera turns (run ta1, frame recorded at 72 s; ta0 at 80.5 s). It is left
+    // out with the others.
     static SKIP_SHADOW_TRACE: OnceLock<bool> = OnceLock::new();
     let skip_shadow = *SKIP_SHADOW_TRACE.get_or_init(|| {
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
@@ -92,6 +98,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_shadow
         && (named(shaders, b"CS_RTShadowTrace")
             || named(shaders, b"CS_RaytraceShadows_")
+            || named(shaders, b"CS_TraceShadowRays")
             || named(shaders, b"CS_RTDistantShadowTrace"))
     {
         return Some("ray-traced sun shadow trace without BVH, left out");
