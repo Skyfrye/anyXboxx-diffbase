@@ -144,15 +144,26 @@ pub fn decode_meshlet53_indices(bytes: &[u8], vertex_count: u32) -> Option<Vec<u
     let total_verts = u32_at(8)?;
     let meshlet_count = (d0 & 0x7fff_ffff) as usize;
 
-    // Live GTA 6 format-53 header: d0 has meshlet count (bit 31 set for direct-indexed),
-    // d1 == total triangles, d2 == total vertices.
-    if meshlet_count > 0 && meshlet_count <= (1 << 16) && total_tris > 0 && total_tris <= (1 << 22) && total_verts <= vertex_count {
+    // Live GTA 6 format-53 header:
+    // - d0 = meshlet_count | 0x8000_0000
+    // - d1 = total_tris (== index_count / 3)
+    // - d2 = total_vert_entries (u16 remap table length, or vertex_count for single-meshlet direct)
+    // - Meshlet m (0..meshlet_count) at byte 12 + m*16:
+    //     dword at offset 16 + m*16 holds `(prim_start << 16) | vert_start`
+    // - Packed triangles at `16 + meshlet_count * 16` (`total_tris * 4` bytes)
+    // - Optional u16 local-to-global vertex remap table at `prim_offset + total_tris * 4`
+    if meshlet_count > 0 && meshlet_count <= (1 << 16) && total_tris > 0 && total_tris <= (1 << 22) {
         let prim_offset = 16usize.checked_add(meshlet_count.checked_mul(16)?)?;
         let prim_bytes = total_tris.checked_mul(4)?;
-        if bytes.len() >= prim_offset.checked_add(prim_bytes)? {
-            // Single-meshlet or direct-indexed (bit 31 set and vertex_count <= 128):
-            // 7-bit indices directly reference global vertices 0..vertex_count.
-            if meshlet_count == 1 || ((d0 & 0x8000_0000) != 0 && vertex_count <= 128) {
+        let vert_offset = prim_offset.checked_add(prim_bytes)?;
+        if bytes.len() >= vert_offset {
+            let u16_at = |off: usize| -> Option<u16> {
+                Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+            };
+            let has_remap = meshlet_count > 1
+                && bytes.len() >= vert_offset.saturating_add((total_verts as usize).saturating_mul(2));
+
+            if meshlet_count == 1 && !has_remap {
                 let mut indices = Vec::with_capacity(total_tris * 3);
                 let mut ok = true;
                 for t in 0..total_tris {
@@ -167,6 +178,48 @@ pub fn decode_meshlet53_indices(bytes: &[u8], vertex_count: u32) -> Option<Vec<u
                     indices.push(i0);
                     indices.push(i1);
                     indices.push(i2);
+                }
+                if ok && !indices.is_empty() {
+                    return Some(indices);
+                }
+            } else if has_remap {
+                let mut indices = Vec::with_capacity(total_tris * 3);
+                let mut ok = true;
+                for m in 0..meshlet_count {
+                    let w = u32_at(16 + m * 16)?;
+                    let vert_start = (w & 0xffff) as usize;
+                    let prim_start = (w >> 16) as usize;
+                    let prim_end = if m + 1 < meshlet_count {
+                        (u32_at(16 + (m + 1) * 16)? >> 16) as usize
+                    } else {
+                        total_tris
+                    };
+                    if prim_start > prim_end || prim_end > total_tris {
+                        ok = false;
+                        break;
+                    }
+                    for t in prim_start..prim_end {
+                        let pw = u32_at(prim_offset + t * 4)?;
+                        let local = [(pw & 0x7f) as usize, ((pw >> 7) & 0x7f) as usize, ((pw >> 14) & 0x7f) as usize];
+                        for &l in &local {
+                            let Some(g) = u16_at(vert_offset + (vert_start + l) * 2) else {
+                                ok = false;
+                                break;
+                            };
+                            let g = u32::from(g);
+                            if g >= vertex_count {
+                                ok = false;
+                                break;
+                            }
+                            indices.push(g);
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
                 }
                 if ok && !indices.is_empty() {
                     return Some(indices);
