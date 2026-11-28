@@ -26,6 +26,11 @@ pub struct CachedBlas {
     /// Vertex and index counts of each geometry it was built from: an update
     /// of the same shape refits it in place (`VICTORY_RT_REFIT`).
     pub shape: Vec<(u32, u32)>,
+    /// A fingerprint of its geometries' index data and opacity: D3D12 allows
+    /// an in-place update only of the same triangles (same indices, same
+    /// flags); with equal counts but other indices the result is undefined,
+    /// and walking such a structure for the nearest hit hung the card.
+    pub topology: u64,
     /// The last frame a top level named it or it was built or refit.
     pub used: std::sync::atomic::AtomicU64,
 }
@@ -344,8 +349,20 @@ impl DxrScene {
         }
 
         let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
+        let topology = {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for mesh in meshes.iter().filter(|m| !m.vertices.is_empty() && m.indices.len() >= 3) {
+                h ^= u64::from(mesh.opaque);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                for &i in &mesh.indices {
+                    h ^= u64::from(i);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            h
+        };
         if update && refit_now() {
-            if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape) {
+            if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape && b.topology == topology) {
                 cached.used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
                 let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
                 keep.push(scratch);
@@ -367,6 +384,7 @@ impl DxrScene {
                 triangles: total_tris,
                 opaque: all_opaque,
                 shape,
+                topology,
                 used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
             }),
         );
