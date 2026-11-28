@@ -563,6 +563,7 @@ impl State {
                     crate::host::retire(old);
                 }
                 self.pending_rehydrates.remove(&title_blas_va);
+                scene.mark_static(title_blas_va);
                 self.rehydrate_retry.remove(&title_blas_va);
                 self.counts.dxr_blas_rehydrated += 1;
             }
@@ -865,6 +866,16 @@ impl State {
             sorted(&c.masks),
             sorted(&c.instance_flags),
         );
+        #[cfg(windows)]
+        if let Some(scene) = self.scene.as_ref() {
+            let (all, statics, evicted) = scene.blas_bytes();
+            tracing::info!(
+                "host BLASes: {} cached, {} MB ({} MB of pre-built ones kept for good), {evicted} let go so far",
+                scene.blas_count(),
+                all >> 20,
+                statics >> 20
+            );
+        }
         let ms = |slot: usize| TIMES[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames;
         tracing::info!(
             "the title's structure builder, CPU a frame: {:.2} ms in calls ({:.2} waiting for the lock), {:.2} ms decoding geometry, {:.2} ms recording host BLAS builds, {:.2} ms in top levels ({:.2} of it unpacking pre-built structures), {:.2} ms submitting; {:.2} ms in bottom levels ({:.2} opening our list, {:.2} keeping and retiring), {:.2} ms in all build descriptions",
@@ -1117,6 +1128,7 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                                         crate::host::retire(old);
                                     }
                                     st.counts.dxr_blas_rehydrated += 1;
+                                    scene.mark_static(build.dest);
                                     built_static = true;
                                 }
                                 Err(_) => {
