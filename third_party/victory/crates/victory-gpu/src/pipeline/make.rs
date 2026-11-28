@@ -88,17 +88,28 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     // (the checkerboard form of the same pass), which the three names above do
     // not match: with the switch at 0 a shaded railing still had a lit patch
     // with a stair-step edge of whole tiles, standing still and worse while the
-    // camera turns (run ta1, frame recorded at 72 s; ta0 at 80.5 s). It is left
-    // out with the others.
+    // camera turns (run ta1, frame recorded at 72 s; ta0 at 80.5 s); the same
+    // boxes on a shirt in the first scene's diner.
+    // It is left out only with `VICTORY_SHADOW_CHECKERBOARD=0` as well: left
+    // out, the open world stutters while walking. Walks of 2026-11-28 with it
+    // left out: frames of 150 ms or more 116, 82, 92, 65, 29, 40 (runs ig1w,
+    // ig1n, ig2w, bs1, bs3, ml1; the longest 0.6-1.1 s, in the walk's first
+    // 40 s); with it run: 0 and 0 (bs2, ml2), as the line before it (0-18).
+    // The title's own mapping calls (`XMemMapPhysicalPages`) are as many
+    // either way but take longer and hold title memory's mapping lock longer
+    // with it left out; why is not known yet.
     static SKIP_SHADOW_TRACE: OnceLock<bool> = OnceLock::new();
     let skip_shadow = *SKIP_SHADOW_TRACE.get_or_init(|| {
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
             && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
     });
+    static SKIP_CHECKERBOARD: OnceLock<bool> = OnceLock::new();
+    let skip_checkerboard = skip_shadow
+        && *SKIP_CHECKERBOARD.get_or_init(|| std::env::var_os("VICTORY_SHADOW_CHECKERBOARD").is_some_and(|v| v == "0"));
     if skip_shadow
         && (named(shaders, b"CS_RTShadowTrace")
             || named(shaders, b"CS_RaytraceShadows_")
-            || named(shaders, b"CS_TraceShadowRays")
+            || skip_checkerboard && named(shaders, b"CS_TraceShadowRays")
             || named(shaders, b"CS_RTDistantShadowTrace"))
     {
         return Some("ray-traced sun shadow trace without BVH, left out");

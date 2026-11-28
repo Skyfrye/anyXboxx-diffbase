@@ -4392,6 +4392,15 @@ pub(crate) fn walls_trace() -> bool {
 /// After `list` has run: the texels its read-backs copied into host
 /// buffers of ours go to the title's memory (`HostList::defer_read_back`).
 ///
+/// Counts the time from its start to its drop into a landing stat.
+struct Spent(usize, std::time::Instant);
+
+impl Drop for Spent {
+    fn drop(&mut self) {
+        crate::land::spent(self.0, self.1);
+    }
+}
+
 /// A submission that is waited for did this itself. One sent ahead
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
@@ -4399,9 +4408,12 @@ pub(crate) fn walls_trace() -> bool {
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
-    for back in &list.deferred().texture_backs {
-        crate::texback::land(back);
+    let textures = std::time::Instant::now();
+    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    for back in texture_backs {
+        crate::texback::land_soon(back);
     }
+    let _buffers = Spent(crate::land::stat::RB_BUFFERS, crate::land::spent(crate::land::stat::RB_TEXTURES, textures));
     for (buffer, at, layout) in &list.deferred().backs {
         let dst = *at + layout.title_start;
         let (row, rows) = (layout.row_bytes, layout.rows * layout.depth);
@@ -5573,15 +5585,19 @@ impl Host {
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
+                    let mut part = std::time::Instant::now();
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
+                    part = crate::land::spent(crate::land::stat::RB_CARD, part);
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    part = crate::land::spent(crate::land::stat::RB_OWN, part);
                     for detached in &mut flight.lists {
                         detached.release_tables();
                     }
+                    crate::land::spent(crate::land::stat::RB_TABLES, part);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
