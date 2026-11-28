@@ -5811,6 +5811,24 @@ impl Host {
         let _ = self.submit(&[list], &[], false);
     }
 
+    /// Submits a closed DXR BLAS/TLAS build command list directly onto the
+    /// host direct queue without blocking, and signals `fence` with `value`
+    /// so the caller can safely recycle its command allocator once complete.
+    pub(crate) fn submit_dxr_list(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<()> {
+        let cmd: ID3D12CommandList = list.cast()?;
+        // SAFETY: `list` is closed; D3D12 command queues are thread-safe.
+        unsafe {
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.queue.Signal(fence, value)?;
+        }
+        Ok(())
+    }
+
     /// A queue's submission with [`late`]: the host lists `lists`, taken
     /// from the title's, go to the card in `order` and are not waited for.
     /// They join the line of flights and are settled, with the others in

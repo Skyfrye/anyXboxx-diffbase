@@ -171,6 +171,90 @@ struct Counts {
     dxr_tlas_errors: u64,
 }
 
+/// Dedicated non-blocking D3D12 command recorder for host DXR BLAS/TLAS builds.
+/// Works identically under `VICTORY_THIN=1` (where title command lists do not
+/// own a `HostList` during recording) and `VICTORY_THIN=0`, recycling command
+/// allocators via a private GPU fence without stalling the CPU.
+#[cfg(windows)]
+struct DxrRecorder {
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    next_fence: u64,
+    /// Currently open `(allocator, list)` and whether any commands were recorded.
+    active: Option<(
+        windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+        windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        bool,
+    )>,
+    /// In-flight `(fence_value, allocator, list)` waiting for GPU completion.
+    in_flight: std::collections::VecDeque<(
+        u64,
+        windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator,
+        windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    )>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for DxrRecorder {}
+
+#[cfg(windows)]
+impl DxrRecorder {
+    fn new(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<Self> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(Self {
+            fence,
+            next_fence: 1,
+            active: None,
+            in_flight: std::collections::VecDeque::new(),
+        })
+    }
+
+    fn list(
+        &mut self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> Option<&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        if self.active.is_none() {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            let pair = if self.in_flight.front().is_some_and(|e| e.0 <= completed) {
+                let (_, alloc, list) = self.in_flight.pop_front().unwrap();
+                unsafe {
+                    alloc.Reset().ok()?;
+                    list.Reset(&alloc, None).ok()?;
+                }
+                (alloc, list)
+            } else {
+                let alloc: ID3D12CommandAllocator =
+                    unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.ok()?;
+                let list: ID3D12GraphicsCommandList =
+                    unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.ok()?;
+                (alloc, list)
+            };
+            self.active = Some((pair.0, pair.1, false));
+        }
+        let (_, list, dirty) = self.active.as_mut()?;
+        *dirty = true;
+        Some(list)
+    }
+
+    fn flush(&mut self, host: &crate::host::Host) {
+        let Some((alloc, list, dirty)) = self.active.take() else {
+            return;
+        };
+        if !dirty {
+            self.active = Some((alloc, list, false));
+            return;
+        }
+        if unsafe { list.Close() }.is_ok() {
+            let val = self.next_fence;
+            self.next_fence += 1;
+            if host.submit_dxr_list(&list, &self.fence, val).is_ok() {
+                self.in_flight.push_back((val, alloc, list));
+            }
+        }
+    }
+}
+
 struct State {
     since: Instant,
     frame: u64,
@@ -187,6 +271,9 @@ struct State {
     /// Live host DXR Tier 1.1 scene manager (lazily initialized once host GPU is up).
     #[cfg(windows)]
     scene: Option<crate::dxr_scene::DxrScene>,
+    /// Dedicated non-blocking DXR command list recorder.
+    #[cfg(windows)]
+    recorder: Option<DxrRecorder>,
     #[cfg(windows)]
     scene_tried: bool,
     said: u32,
@@ -209,6 +296,8 @@ fn state() -> &'static Mutex<State> {
             pending_rehydrates: HashSet::new(),
             #[cfg(windows)]
             scene: None,
+            #[cfg(windows)]
+            recorder: None,
             #[cfg(windows)]
             scene_tried: false,
             said: 0,
@@ -310,6 +399,7 @@ impl State {
         match crate::dxr_scene::DxrScene::new(&h.device) {
             Some(scene) => {
                 tracing::info!("host DXR Tier 1.1 RT-core scene manager initialized");
+                self.recorder = DxrRecorder::new(&h.device);
                 self.scene = Some(scene);
             }
             None => {
@@ -319,11 +409,7 @@ impl State {
     }
 
     #[cfg(windows)]
-    unsafe fn try_extract_rehydrated(
-        &mut self,
-        list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
-        title_blas_va: u64,
-    ) {
+    unsafe fn try_extract_rehydrated(&mut self, title_blas_va: u64) {
         let Some(hdr) = (unsafe { bytes(title_blas_va, 64) }) else {
             return;
         };
@@ -336,7 +422,13 @@ impl State {
         let Some(raw) = (unsafe { bytes(title_blas_va, total) }) else {
             return;
         };
-        let Some(scene) = self.scene.as_mut() else {
+        let Some(h) = crate::host::made_host() else {
+            return;
+        };
+        let (Some(scene), Some(rec)) = (self.scene.as_mut(), self.recorder.as_mut()) else {
+            return;
+        };
+        let Some(list) = rec.list(&h.device) else {
             return;
         };
         match scene.build_blas_from_console_bvh(list, title_blas_va, raw) {
@@ -359,13 +451,9 @@ impl State {
 
     /// # Safety
     /// `build` is a description the title passed.
-    unsafe fn build(&mut self, list_ptr: usize, build: &Build) {
+    unsafe fn build(&mut self, _list_ptr: usize, build: &Build) {
         #[cfg(windows)]
         self.ensure_scene();
-        #[cfg(windows)]
-        let host_list = crate::list::host_list(list_ptr as crate::object::This);
-        #[cfg(not(windows))]
-        let _ = list_ptr;
 
         let c = &mut self.counts;
         *c.build_flags.entry(build.inputs.kind << 8 | build.inputs.flags).or_default() += 1;
@@ -382,16 +470,31 @@ impl State {
             let count = build.inputs.count.min(1 << 16) as usize;
             #[cfg(windows)]
             let mut instances = Vec::with_capacity(if self.scene.is_some() { count } else { 0 });
-            for n in 0..count as u64 {
-                let at = if build.inputs.layout == 0 {
-                    Some(build.inputs.descs + 64 * n)
+            // Batch-read contiguous instance arrays with a single VirtualQuery
+            // instead of one syscall per instance (4,900+ VirtualQuery/frame
+            // contended on the kernel VAD lock with GetWriteWatch).
+            let contig = if build.inputs.layout == 0 && count > 0 {
+                // SAFETY: validated for `count * 64` bytes by a single VirtualQuery.
+                unsafe { bytes(build.inputs.descs, count * size_of::<Instance>()) }
+            } else {
+                None
+            };
+            for n in 0..count {
+                let i = if let Some(buf) = contig {
+                    // SAFETY: `buf` is at least `count * 64` bytes.
+                    unsafe { std::ptr::read_unaligned(buf.as_ptr().add(n * size_of::<Instance>()).cast::<Instance>()) }
                 } else {
-                    // SAFETY: the title's array of pointers.
-                    unsafe { read::<u64>(build.inputs.descs + 8 * n) }
-                };
-                // SAFETY: the title's instance.
-                let Some(i) = at.and_then(|at| unsafe { read::<Instance>(at) }) else {
-                    continue;
+                    let at = if build.inputs.layout == 0 {
+                        Some(build.inputs.descs + 64 * n as u64)
+                    } else {
+                        // SAFETY: the title's array of pointers.
+                        unsafe { read::<u64>(build.inputs.descs + 8 * n as u64) }
+                    };
+                    // SAFETY: the title's instance.
+                    let Some(inst) = at.and_then(|at| unsafe { read::<Instance>(at) }) else {
+                        continue;
+                    };
+                    inst
                 };
                 #[cfg(feature = "diagnostics")]
                 if n < 6 {
@@ -411,7 +514,7 @@ impl State {
                 }
             }
             #[cfg(windows)]
-            if let Some(hl) = host_list {
+            if self.scene.is_some() && self.recorder.is_some() {
                 // Lazily extract up to 64 pending static unpacked BLASes referenced by this TLAS.
                 let mut extracted = 0usize;
                 for inst in &instances {
@@ -423,25 +526,27 @@ impl State {
                         && self.scene.as_ref().is_some_and(|sc| sc.blas_gpu_va(inst.structure).is_none())
                     {
                         // SAFETY: title memory validated by VirtualQuery inside `bytes`.
-                        unsafe { self.try_extract_rehydrated(&hl.list, inst.structure) };
+                        unsafe { self.try_extract_rehydrated(inst.structure) };
                         extracted += 1;
                     }
                 }
-                if let Some(scene) = self.scene.as_mut() {
-                    match scene.build_tlas(&hl.list, build.dest, &instances) {
-                        Ok((resolved, keep, old)) => {
-                            for buf in keep.buffers {
-                                crate::host::retire_resource(buf);
+                if let (Some(h), Some(scene), Some(rec)) = (crate::host::made_host(), self.scene.as_mut(), self.recorder.as_mut()) {
+                    if let Some(list) = rec.list(&h.device) {
+                        match scene.build_tlas(list, build.dest, &instances) {
+                            Ok((resolved, keep, old)) => {
+                                for buf in keep.buffers {
+                                    crate::host::retire_resource(buf);
+                                }
+                                if let Some(old) = old {
+                                    crate::host::retire(old);
+                                }
+                                self.counts.dxr_tlas_built += 1;
+                                self.counts.dxr_tlas_resolved += u64::from(resolved);
+                                self.counts.dxr_tlas_unresolved += (instances.len() as u64).saturating_sub(u64::from(resolved));
                             }
-                            if let Some(old) = old {
-                                crate::host::retire(old);
+                            Err(_) => {
+                                self.counts.dxr_tlas_errors += 1;
                             }
-                            self.counts.dxr_tlas_built += 1;
-                            self.counts.dxr_tlas_resolved += u64::from(resolved);
-                            self.counts.dxr_tlas_unresolved += (instances.len() as u64).saturating_sub(u64::from(resolved));
-                        }
-                        Err(_) => {
-                            self.counts.dxr_tlas_errors += 1;
                         }
                     }
                 }
@@ -455,16 +560,29 @@ impl State {
         let mut all = 0;
         #[cfg(windows)]
         let mut decoded_meshes = Vec::new();
-        for n in 0..u64::from(build.inputs.count.min(1 << 12)) {
-            let at = if build.inputs.layout == 0 {
-                Some(build.inputs.descs + size_of::<Geometry>() as u64 * n)
+        let gcount = build.inputs.count.min(1 << 12) as usize;
+        let gcontig = if build.inputs.layout == 0 && gcount > 0 {
+            // SAFETY: single VirtualQuery for the contiguous geometry array.
+            unsafe { bytes(build.inputs.descs, gcount * size_of::<Geometry>()) }
+        } else {
+            None
+        };
+        for n in 0..gcount {
+            let g = if let Some(buf) = gcontig {
+                // SAFETY: `buf` covers `gcount * 56` bytes.
+                unsafe { std::ptr::read_unaligned(buf.as_ptr().add(n * size_of::<Geometry>()).cast::<Geometry>()) }
             } else {
-                // SAFETY: the title's array of pointers.
-                unsafe { read::<u64>(build.inputs.descs + 8 * n) }
-            };
-            // SAFETY: the title's geometry description.
-            let Some(g) = at.and_then(|at| unsafe { read::<Geometry>(at) }) else {
-                continue;
+                let at = if build.inputs.layout == 0 {
+                    Some(build.inputs.descs + size_of::<Geometry>() as u64 * n as u64)
+                } else {
+                    // SAFETY: the title's array of pointers.
+                    unsafe { read::<u64>(build.inputs.descs + 8 * n as u64) }
+                };
+                // SAFETY: the title's geometry description.
+                let Some(geom) = at.and_then(|at| unsafe { read::<Geometry>(at) }) else {
+                    continue;
+                };
+                geom
             };
             c.geometries += 1;
             if g.kind != 0 {
@@ -474,10 +592,9 @@ impl State {
             let t = triangles(&g);
             #[cfg(feature = "diagnostics")]
             dump::line(format_args!(
-                "  geometry {n} of {:#x} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x} ; description {} ; indices {} ; vertices {} ; transform {}",
+                "  geometry {n} of {:#x} flags {:#x} triangles {t} index format {} count {} at {:#x} vertex format {} count {} at {:#x} stride {} transform {:#x} ; indices {} ; vertices {} ; transform {}",
                 build.dest, g.flags, g.index_format, g.index_count, g.index_buffer, g.vertex_format, g.vertex_count, g.vertex_buffer, g.vertex_stride, g.transform,
                 // SAFETY: title memory.
-                unsafe { dump::raw(at.unwrap_or(0), 56) },
                 unsafe { dump::raw(g.index_buffer, 24) },
                 unsafe { dump::raw(g.vertex_buffer, 48) },
                 unsafe { dump::raw(g.transform, 48) },
@@ -488,7 +605,7 @@ impl State {
             }
             *c.formats.entry((g.index_format, g.vertex_format, g.vertex_stride)).or_default() += 1;
             #[cfg(windows)]
-            if self.scene.is_some() && host_list.is_some() && t > 0 {
+            if self.scene.is_some() && self.recorder.is_some() && t > 0 {
                 // SAFETY: `decode_geometry_from_title` validates every slice via `VirtualQuery`.
                 if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&g) } {
                     decoded_meshes.push(mesh);
@@ -503,20 +620,22 @@ impl State {
         ));
         self.bottoms.insert(build.dest, all);
         #[cfg(windows)]
-        if let (Some(hl), Some(scene)) = (host_list, self.scene.as_mut()) {
+        if let (Some(h), Some(scene), Some(rec)) = (crate::host::made_host(), self.scene.as_mut(), self.recorder.as_mut()) {
             if !decoded_meshes.is_empty() {
-                match scene.build_blas_from_meshes(&hl.list, build.dest, &decoded_meshes) {
-                    Ok((keep, old)) => {
-                        for buf in keep.buffers {
-                            crate::host::retire_resource(buf);
+                if let Some(list) = rec.list(&h.device) {
+                    match scene.build_blas_from_meshes(list, build.dest, &decoded_meshes) {
+                        Ok((keep, old)) => {
+                            for buf in keep.buffers {
+                                crate::host::retire_resource(buf);
+                            }
+                            if let Some(old) = old {
+                                crate::host::retire(old);
+                            }
+                            self.counts.dxr_blas_built += 1;
                         }
-                        if let Some(old) = old {
-                            crate::host::retire(old);
+                        Err(_) => {
+                            self.counts.dxr_blas_errors += 1;
                         }
-                        self.counts.dxr_blas_built += 1;
-                    }
-                    Err(_) => {
-                        self.counts.dxr_blas_errors += 1;
                     }
                 }
             } else if all > 0 {
@@ -643,6 +762,10 @@ pub unsafe fn built(list: usize, count: u32, descs: u64) {
             // SAFETY: the title's description.
             unsafe { s.build(list, &build) };
         }
+    }
+    #[cfg(windows)]
+    if let (Some(h), Some(rec)) = (crate::host::made_host(), s.recorder.as_mut()) {
+        rec.flush(h);
     }
     s.line();
 }
