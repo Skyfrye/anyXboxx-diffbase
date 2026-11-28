@@ -15,7 +15,9 @@ pub fn card(app: &mut App, ui: &mut Ui) {
         let nvidia = app.gpu == GpuVendor::Nvidia;
         let hw = app.hardware;
         let mut pick_model = false;
+        pc_icons(app, ui);
         let features = &mut app.settings.options.features;
+        ui.add_space(tokens::S);
         toggle_row(ui, "Stats overlay (F3 in game)", &mut features.overlay);
         hint(
             ui,
@@ -111,4 +113,51 @@ pub fn card(app: &mut App, ui: &mut Ui) {
             app.pick_dlss_model();
         }
     });
+}
+
+/// The PC key icons: the switch, what is made, and a button to make them now.
+fn pc_icons(app: &mut App, ui: &mut Ui) {
+    use crate::pc_icons::State;
+    let before = app.settings.options.features.pc_icons;
+    toggle_row(
+        ui,
+        "PC key icons: keyboard and mouse in place of the controller's buttons",
+        &mut app.settings.options.features.pc_icons,
+    );
+    if app.settings.options.features.pc_icons != before {
+        app.refresh_pc_icons();
+    }
+    hint(
+        ui,
+        "Made once from your own data.rpf (read only, never changed) into the launcher's folder; the game reads them in place of the originals. The keys follow the icons (Controls card). Icons from neverresetbr/iconicpink-blue.",
+    );
+    if !app.settings.options.features.pc_icons {
+        return;
+    }
+    let mut make = false;
+    match &app.pc_icons {
+        State::Making => hint(ui, "Making the icons from data.rpf..."),
+        State::Ready(made) => {
+            hint(
+                ui,
+                &format!(
+                    "Made for this copy of the game: 38 icons{}{}.",
+                    if made.approved == 38 { "" } else { " (some differ from the approved drawings)" },
+                    if made.ttpf.is_some() { " and the controls screen's keyboard" } else { "" }
+                ),
+            );
+        }
+        State::Failed(_, why) => {
+            ui.label(tokens::caption(format!("The icons could not be made: {why}")).color(theme::WARN));
+            make = widgets::secondary_button(ui, true, "Try again").clicked();
+        }
+        State::Idle if app.settings.game_path().is_none() => hint(ui, "Choose the game folder first."),
+        State::Idle => {
+            hint(ui, "Made at the next Play (a few seconds).");
+            make = widgets::secondary_button(ui, !app.is_busy(), "Make them now").clicked();
+        }
+    }
+    if make {
+        app.make_pc_icons();
+    }
 }

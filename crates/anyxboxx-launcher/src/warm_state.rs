@@ -12,8 +12,15 @@ use std::time::UNIX_EPOCH;
 use anyxboxx::run::Env;
 
 pub const MARKER_FILE: &str = "warm-state.txt";
-/// Variables that do not change the shader cache: the game folder and the log level.
-const NOT_IN_KEY: [&str; 2] = ["VICTORY_GAME_DIR", "VICTORY_LOG"];
+/// Variables that do not change the shader cache: the game folder, the log level, and the PC key
+/// icons' files and keys.
+const NOT_IN_KEY: [&str; 5] = [
+    "VICTORY_GAME_DIR",
+    "VICTORY_LOG",
+    "VICTORY_FILE_OVERLAY",
+    "VICTORY_FILE_REPLACE",
+    "VICTORY_PAD_KEYS",
+];
 
 /// `%LOCALAPPDATA%\AnyXboxX\launcher\warm-state.txt`, `None` when LOCALAPPDATA is not set or empty.
 pub fn marker_path(local_app_data: Option<&std::ffi::OsStr>) -> Option<PathBuf> {

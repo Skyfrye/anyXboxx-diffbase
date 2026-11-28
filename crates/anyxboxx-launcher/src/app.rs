@@ -72,6 +72,11 @@ pub struct App {
     /// The first start's search for a DLSS model, on a thread of its own (it takes some seconds):
     /// what it found, once it is done ([`App::poll_dlss`]).
     dlss_search: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    /// The PC key icons being made ([`App::make_pc_icons`]), and what the card says of them.
+    pc_icons_rx: Option<Receiver<Result<crate::pc_icons::Made, String>>>,
+    pub pc_icons: crate::pc_icons::State,
+    /// Play waits for the icons: started once they are made (or failed).
+    start_after_icons: bool,
     adapters: Option<Vec<Adapter>>,
     pub setup: Vec<Item>,
     pub settings: Settings,
@@ -167,6 +172,9 @@ impl App {
             screen: crate::screen::primary_size(),
             hardware: crate::hardware::Hardware::current(),
             dlss_search: None,
+            pc_icons_rx: None,
+            pc_icons: crate::pc_icons::State::Idle,
+            start_after_icons: false,
             setup: read_setup(adapters.as_deref()),
             adapters,
             settings,
@@ -201,6 +209,7 @@ impl App {
             settings_path,
         };
         app.find_game_folder();
+        app.refresh_pc_icons();
         // DLSS without anyone looking for its model: on an NVIDIA card, the first time, the newest
         // nvngx_dlss.dll a game installed turns DLSS on in DLAA (what was measured on this line).
         // The search walks the game folders of every drive (about 7 s on an RTX 5080 PC with many
@@ -264,6 +273,7 @@ impl App {
                 self.manifest = ManifestState::NotRun;
                 self.notice = Some(format!("Game folder saved: {}", dir.display()));
                 self.start_verify();
+                self.refresh_pc_icons();
             }
             Err(reason) => self.notice = Some(format!("Cannot use this folder: {reason}")),
         }
@@ -338,7 +348,87 @@ impl App {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.running.is_some() || matches!(self.verify, Verify::Running)
+        self.running.is_some() || matches!(self.verify, Verify::Running) || self.pc_icons_rx.is_some()
+    }
+
+    /// The key of the game folder's copy, for the icons (`None` without a folder or data.rpf).
+    pub fn pc_icons_key(&self) -> Option<String> {
+        anyxboxx_pc_icons::copy_key(&self.settings.game_path()?)
+    }
+
+    /// The icons' state for the game folder now: made already, or as last seen.
+    pub fn refresh_pc_icons(&mut self) {
+        if self.pc_icons_rx.is_some() {
+            return;
+        }
+        let made = self.settings.game_path().and_then(|g| crate::pc_icons::ready(&g));
+        self.pc_icons = match (made, &self.pc_icons) {
+            (Some(made), _) => crate::pc_icons::State::Ready(made),
+            (None, crate::pc_icons::State::Failed(key, why)) if Some(key) == self.pc_icons_key().as_ref() => {
+                crate::pc_icons::State::Failed(key.clone(), why.clone())
+            }
+            (None, _) => crate::pc_icons::State::Idle,
+        };
+    }
+
+    /// Starts making the PC key icons from the game folder's data.rpf (only read), on a thread.
+    pub fn make_pc_icons(&mut self) {
+        if self.pc_icons_rx.is_some() {
+            return;
+        }
+        let Some(game) = self.settings.game_path() else {
+            self.notice = Some("Choose the game folder first: the icons are made from its data.rpf.".to_string());
+            return;
+        };
+        match crate::pc_icons::spawn(game) {
+            Some(rx) => {
+                self.pc_icons_rx = Some(rx);
+                self.pc_icons = crate::pc_icons::State::Making;
+                self.log_line("== making the PC key icons from data.rpf (read only) ==".to_string());
+            }
+            None => self.notice = Some("Could not start making the PC key icons.".to_string()),
+        }
+    }
+
+    /// The icons, once made: the card's state, and Play if it waited for them.
+    fn poll_pc_icons(&mut self) {
+        let Some(rx) = &self.pc_icons_rx else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("the icons' thread stopped".to_string()),
+        };
+        self.pc_icons_rx = None;
+        match result {
+            Ok(made) => {
+                self.log_line(format!(
+                    "== PC key icons made in {} ({} of 38 drawings as approved; controls screen: {}) ==",
+                    made.dir.display(),
+                    made.approved,
+                    if made.ttpf.is_some() { "yes" } else { "no" }
+                ));
+                self.pc_icons = crate::pc_icons::State::Ready(made);
+            }
+            Err(why) => {
+                self.log_line(format!("!! PC key icons: {why}"));
+                self.notice = Some(format!("The PC key icons could not be made ({why}): the game shows the controller's."));
+                self.pc_icons = crate::pc_icons::State::Failed(self.pc_icons_key().unwrap_or_default(), why);
+            }
+        }
+        if std::mem::take(&mut self.start_after_icons) {
+            self.start(false);
+        }
+    }
+
+    /// Whether Play must make the icons first: on, a game folder, not made, not failed for it.
+    fn icons_to_make(&mut self) -> bool {
+        if !self.settings.options.features.pc_icons || self.settings.game_path().is_none() {
+            return false;
+        }
+        self.refresh_pc_icons();
+        matches!(self.pc_icons, crate::pc_icons::State::Idle)
     }
 
     /// The last progress report of the translate, for the bar.
@@ -353,6 +443,12 @@ impl App {
         }
         if let Err(error) = session::guard(&self.settings, &Tasklist) {
             self.notice = Some(error.to_string());
+            return;
+        }
+        // The PC key icons are made before the game's first start with them (a few seconds).
+        if !precompile_only && self.icons_to_make() {
+            self.start_after_icons = true;
+            self.make_pc_icons();
             return;
         }
         let profile = self.profile().clone();
@@ -464,6 +560,7 @@ impl App {
     /// Drains the results of the threads started earlier.
     pub fn poll(&mut self) {
         self.poll_dlss();
+        self.poll_pc_icons();
         self.poll_dialog();
         self.poll_verify();
         self.poll_manifest();
@@ -518,6 +615,21 @@ impl App {
         if let Some(from) = self.dlss_search.take() {
             self.take_dlss_found(from.recv().ok().flatten());
         }
+        // The PC key icons, made now when they are on and missing (as Play would).
+        let mut icons_line = "# pc key icons: off".to_string();
+        if self.settings.options.features.pc_icons {
+            if self.icons_to_make()
+                && let Some(game) = self.settings.game_path()
+            {
+                if let Err(why) = crate::pc_icons::make(&game) {
+                    icons_line = format!("# pc key icons: could not be made: {why}");
+                }
+            }
+            self.refresh_pc_icons();
+            if let crate::pc_icons::State::Ready(made) = &self.pc_icons {
+                icons_line = format!("# pc key icons: {} ({} of 38 as approved)", made.dir.display(), made.approved);
+            }
+        }
         let profile = self.profile().clone();
         let repo = self.repo_or_empty();
         let plan = session::make_plan(&self.settings, &repo, self.victory_exe.as_deref(), &profile)
@@ -545,6 +657,7 @@ impl App {
                 "# smooth motion: {}",
                 self.settings.options.smooth_motion && self.gpu == GpuVendor::Nvidia
             ),
+            icons_line,
         ];
         if self.gpu == GpuVendor::Nvidia {
             // Read only: what the driver's profile holds now (Play writes the choice above).

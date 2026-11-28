@@ -1,8 +1,9 @@
 //! The optional features of this line, each one VIctory switch (or a few), off unless said:
 //! the stats overlay (on by default), NVIDIA DLSS, the lighting (ray tracing on the card's RT cores
 //! by default where the card has DXR 1.1, the title's own compute builder, or none), the reflection
-//! bound that gives natural eyes, and the skin confetti fix. `FEATURE_NAMES` lists every variable
-//! this module may set; a test checks each against VIctory's sources.
+//! bound that gives natural eyes, the skin confetti fix, and the PC key icons (`pc_icons`, whose
+//! variables the plan adds once the icons are made for the game folder). `FEATURE_NAMES` lists
+//! every variable this module may set; a test checks each against VIctory's sources.
 
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +39,10 @@ pub const FIRST_UPLOAD_FRONT: &str = "VICTORY_FIRST_UPLOAD_FRONT";
 pub const DLSS_MODEL_FILE: &str = "nvngx_dlss.dll";
 
 #[cfg(test)]
-pub const FEATURE_NAMES: [&str; 11] = [
+pub const FEATURE_NAMES: [&str; 14] = [
+    crate::pc_icons::FILE_OVERLAY,
+    crate::pc_icons::FILE_REPLACE,
+    crate::pc_icons::PAD_KEYS,
     PANEL,
     DLSS,
     DLSS_DLL,
@@ -184,6 +188,10 @@ pub struct Features {
     /// The reflection bound; not applied with the title's builder (whose rays answer them).
     pub natural_eyes: bool,
     pub confetti_fix: bool,
+    /// Keyboard and mouse icons in place of the controller's buttons, and the keys to match
+    /// (`pc_icons`); off by default.
+    #[serde(default)]
+    pub pc_icons: bool,
     /// What these settings were written as: 0 (missing) in files from before 2026-11-28, whose eyes
     /// and confetti boxes were saved off while the NVIDIA profile ran both on ([`Self::migrate`]).
     #[serde(default)]
@@ -217,6 +225,7 @@ impl Default for Features {
             // the UI shows what runs.
             natural_eyes: true,
             confetti_fix: true,
+            pc_icons: false,
             version: FEATURES_VERSION,
             dlss_searched: false,
         }

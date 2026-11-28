@@ -90,6 +90,12 @@ pub fn make_plan_on(
     // overrides come after them and win.
     let mut overrides = hardware::scaled(&profile.env, &host.hw);
     overrides.extend(settings.options.env_pairs(host.screen, &host.hw));
+    // The PC key icons, once made for this game folder (`App::start` makes them first).
+    if settings.options.features.pc_icons
+        && let Some(made) = crate::pc_icons::ready(&game_dir)
+    {
+        overrides.extend(crate::pc_icons::env_pairs(&made));
+    }
     overrides.extend(env::parse_overrides(&settings.overrides)?);
     let env = env::build_env(&game_dir, profile, &overrides)?;
     let victory = match victory_exe {

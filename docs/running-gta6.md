@@ -429,6 +429,8 @@ Keyboard or pad. With no XInput pad connected, the keyboard acts as a pad while 
 | Tab | View |
 | Mouse (click the picture or F9 to take it, F9 to let go) | right stick; left / right button: right / left trigger (`VICTORY_MOUSE` scales it) |
 
+With `VICTORY_PAD_KEYS=pc` (the launcher's PC key icons) the buttons follow the icons instead: Shift A, R B, Space X, F Y, Tab / Q shoulders, the mouse buttons the triggers, Ctrl / C stick clicks, V View; Escape, the arrows and the sticks as above, and Enter / Backspace still A / B.
+
 Hold each key for a moment: the game reads its input at 30 Hz, so a very short tap can be missed. Later launches resume directly from the save.
 
 ## Scripted runs and diagnostics
