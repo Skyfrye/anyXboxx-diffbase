@@ -44,6 +44,9 @@ pub const SLOT_RT_HITS: u8 = 250;
 pub const RT_HITS_BASE: u64 = 0x1F_F000_0000;
 /// The window's 64-byte nodes (16 MiB).
 pub const RT_HITS_SLOTS: u32 = 1 << 18;
+/// TLAS header dword 2 as the host writes it for the closest-hit lowering:
+/// the lowering traces from a TLAS root only under a header with it.
+pub const RT_HITS_TLAS_MARK: u32 = 0x5254_4853;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

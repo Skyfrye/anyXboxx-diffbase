@@ -439,9 +439,6 @@ impl DxrScene {
         // (Only for the closest-hit lowering: otherwise title memory is left
         // alone, as before.) Node `n` is the host's instance `n`, which is the
         // title's instance `n` with `instance_order`.
-        if crate::rtcores::closest_hit() {
-            write_console_tlas_metadata(title_tlas_va, &resolved_src);
-        }
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
@@ -449,7 +446,16 @@ impl DxrScene {
             Some(&mut self.uploads),
         )?;
         let frame = crate::frame::current();
+        let host_va = as_buf.gpu_va;
         let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
+        if crate::rtcores::closest_hit() {
+            // Whether the traces' bound TLAS (the largest recent one) is this
+            // one: the header says so, and the lowering traces only from a
+            // header that does (another TLAS's instance indices would name
+            // nodes of this one that are other instances, or none).
+            let primary = self.primary_tlas_gpu_va() == Some(host_va);
+            write_console_tlas_metadata(title_tlas_va, &resolved_src, primary);
+        }
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
         self.tlases.retain(|_, t| t.frame + TLAS_STALE_FRAMES >= frame);
@@ -547,7 +553,7 @@ fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
 /// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
 /// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
 /// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
-fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)]) {
+fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], primary: bool) {
     if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
         return;
     }
@@ -578,7 +584,11 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
     let mut hdr = [0u32; 16];
     hdr[0] = 6; // version 6 TLAS
     hdr[1] = (2 + resolved.len() * 2) as u32; // size in 64B nodes
+    // Ours: the lowering traces only from a header with the mark, of the
+    // bound TLAS, and only takes instance indices below the count.
+    hdr[2] = victory_shader::emit::RT_HITS_TLAS_MARK;
     hdr[3] = resolved.len() as u32; // element count
+    hdr[5] = u32::from(primary);
     hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
     hdr[13] = 128; // offset +52: elements/instances start at byte 128
     // SAFETY: `dst..dst+needed` verified committed and writable above.

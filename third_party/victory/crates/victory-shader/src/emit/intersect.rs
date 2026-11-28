@@ -27,7 +27,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::emit::{RT_HITS_BASE, RT_HITS_SLOTS, SLOT_RT_HITS, SLOT_TLAS};
+use crate::emit::{RT_HITS_BASE, RT_HITS_SLOTS, RT_HITS_TLAS_MARK, SLOT_RT_HITS, SLOT_TLAS};
 use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
@@ -61,6 +61,10 @@ pub fn set_host_ray_query(on: bool) {
 /// takes ray queries. Otherwise the slot would be read unbound. (Tests take
 /// the trace switch alone.)
 pub fn ray_query_switches() -> bool {
+    #[cfg(test)]
+    if FORCE_SWITCHES.get() {
+        return true;
+    }
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
     on("VICTORY_RT_CORES_TRACE")
         && (cfg!(test) || (on("VICTORY_RT_CORES") && HOST_RAY_QUERY.load(std::sync::atomic::Ordering::Relaxed)))
@@ -106,6 +110,14 @@ pub fn active_ray_query_mode() -> RayQueryMode {
 /// Whether this translation lowers the BVH node test to a ray query.
 pub fn hardware_rt_trace() -> bool {
     active_ray_query_mode() != RayQueryMode::Off
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' stand-in for the switches ([`ray_query_switches`]), on
+    /// this thread only (an environment variable would reach the other
+    /// tests' threads).
+    pub(in crate::emit) static FORCE_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -464,6 +476,19 @@ impl<'a> Lower<'a> {
         let tlas = self.s.root_rtas_handle(SLOT_TLAS);
         let rt_hits = self.s.root_uav_handle(SLOT_RT_HITS);
         let zero = self.s.m.i32(0);
+        // The header of the structure a box node outside the window would be
+        // the root of (node address - 64; a TLAS is 256-byte aligned, so it
+        // lies in the root's page): one look in title memory's directory,
+        // before the branches, as the emulated test does.
+        let c = self.cur;
+        let (k3c, k7c, k29c, k64c) = (self.s.m.i32(3), self.s.m.i32(!7), self.s.m.i32(29), self.s.m.i32(64));
+        let node_lo = self.s.m.bin(c, Bin::And, pointer, k7c);
+        let node_lo = self.s.m.bin(c, Bin::Shl, node_lo, k3c);
+        let carry = self.s.m.bin(c, Bin::LShr, pointer, k29c);
+        let node_hi = self.s.m.bin(c, Bin::Shl, pointer_high, k3c);
+        let node_hi = self.s.m.bin(c, Bin::Or, node_hi, carry);
+        let header_lo = self.s.m.bin(c, Bin::Sub, node_lo, k64c);
+        let header = self.bvh_memory(header_lo, node_hi, guard);
         let gate = self.begin_guarded(guard);
         let head = self.cur;
 
@@ -520,6 +545,7 @@ impl<'a> Lower<'a> {
         let win_blk = self.s.m.new_block();
         let win_leaf = self.s.m.new_block();
         let out_blk = self.s.m.new_block();
+        let check_blk = self.s.m.new_block();
         let tlas_blk = self.s.m.new_block();
         let loop_hdr = self.s.m.new_block();
         let after_trace = self.s.m.new_block();
@@ -531,7 +557,23 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(head, Term::CondBr(in_window, win_blk, out_blk));
         self.s.m.terminate(win_blk, Term::CondBr(is_box, root_blk, win_leaf));
         self.s.m.terminate(win_leaf, Term::CondBr(is_tri, tri_blk, join));
-        self.s.m.terminate(out_blk, Term::CondBr(is_box, tlas_blk, join));
+        self.s.m.terminate(out_blk, Term::CondBr(is_box, check_blk, join));
+
+        // 0) Only the root of a TLAS whose header the host wrote, of the bound
+        // TLAS, is traced; any other box outside the window is passed by.
+        self.cur = check_blk;
+        let (handle, byte, _) = header;
+        let words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 16);
+        let check_end = self.cur;
+        let mark = k(self, RT_HITS_TLAS_MARK);
+        let root = k(self, 0x0d);
+        let marked = self.s.m.cmp(check_end, pred::EQ, words[2], mark);
+        let bound = self.s.m.cmp(check_end, pred::EQ, words[5], k1);
+        let rooted = self.s.m.cmp(check_end, pred::EQ, words[12], root);
+        let ours = self.s.m.bin(check_end, Bin::And, marked, bound);
+        let ours = self.s.m.bin(check_end, Bin::And, ours, rooted);
+        let count = words[3];
+        self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
         // 1) The TLAS: one hardware trace with the world ray.
         let q = self.s.allocate_ray_query(tlas_blk, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
@@ -573,6 +615,9 @@ impl<'a> Lower<'a> {
         self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o52, undef_i32, prim_idx, k0, vertex_order, undef_i32, mask_xyz, align4]);
         let inst_shl = self.s.m.bin(b, Bin::Shl, inst_idx, k4);
         let inst_ptr = self.s.m.bin(b, Bin::Add, inst_shl, k22);
+        // (An index past the nodes the host wrote: nothing.)
+        let known = self.s.m.cmp(b, pred::IULT, inst_idx, count);
+        let inst_ptr = self.s.m.select(b, known, inst_ptr, invalid);
         self.s.m.terminate(b, Term::Br(join));
 
         // 2) The window's BLAS root: this lane's triangle.
@@ -600,13 +645,14 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(tri_end, Term::Br(join));
 
         self.cur = join;
-        let outs: [(usize, [V; 4]); 6] = [
+        let outs: [(usize, [V; 4]); 7] = [
             (store_hit, [inst_ptr, invalid, invalid, invalid]),
             (after_trace, [invalid; 4]),
             (root_blk, [tri_ptr, invalid, invalid, invalid]),
             (tri_end, [t_num_l, den, u_num_l, v_num_l]),
             (win_leaf, miss),
             (out_blk, miss),
+            (check_end, [invalid; 4]),
         ];
         let mut results = Vec::with_capacity(4);
         for n in 0..4 {
