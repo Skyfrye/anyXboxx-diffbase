@@ -75,6 +75,40 @@ pub fn mesh_fingerprint(meshes: &[DecodedMesh]) -> u64 {
     h
 }
 
+/// The largest coordinate a vertex the hardware is handed may have: past it
+/// (or not finite) the vertex comes from memory that holds no mesh.
+const SANE: f32 = 1.0e6;
+
+/// `mesh` as the hardware may take it: D3D12 defines a triangle with a NaN in
+/// a vertex's x as inactive, and nothing for other NaNs, infinities, indices
+/// past the vertices or absurd coordinates; a nearest-hit walk over such a
+/// structure hung the card (closest-hit traces, 2026-11-29: a hang with the
+/// hits thrown away too). A bad vertex becomes `[NaN, 0, 0]` (its triangles
+/// inactive), a triangle naming a vertex past the end names vertex 0 three
+/// times (degenerate, never hit). `None` when nothing needed it.
+pub fn sanitized(mesh: &DecodedMesh) -> Option<DecodedMesh> {
+    let bad = |v: &[f32; 3]| v.iter().any(|c| !c.is_finite() || c.abs() > SANE);
+    let n = mesh.vertices.len() as u32;
+    let bad_vertex = mesh.vertices.iter().any(bad);
+    let bad_index = mesh.indices.iter().any(|&i| i >= n);
+    if !bad_vertex && !bad_index {
+        return None;
+    }
+    let vertices = mesh.vertices.iter().map(|v| if bad(v) { [f32::NAN, 0.0, 0.0] } else { *v }).collect();
+    let mut indices = mesh.indices.clone();
+    for tri in indices.chunks_mut(3) {
+        if tri.iter().any(|&i| i >= n) {
+            tri.fill(0);
+        }
+    }
+    Some(DecodedMesh { vertices, indices, opaque: mesh.opaque })
+}
+
+/// Whether an instance's object-to-world transform is one the hardware may take.
+fn transform_sane(t: &[f32; 12]) -> bool {
+    t.iter().all(|c| c.is_finite() && c.abs() <= 1.0e7)
+}
+
 fn blas_keep_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_RT_BLAS_KEEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
@@ -97,6 +131,47 @@ fn refit_now() -> bool {
         return on && refit();
     }
     refit()
+}
+
+/// `VICTORY_RT_INSTANCE_ORDER` (on by default; `0` as before): a top level's
+/// instances whose BLAS the host does not have (about 290 of 6,100 a frame in
+/// the open world) and descriptions it could not read stay in the host TLAS
+/// as inactive instances (no BLAS, mask 0: D3D12 never reports a hit on
+/// them), so that `InstanceIndex` is the title's index. Dropped, as before,
+/// every instance after one shifted down. Rays see the same either way.
+pub fn instance_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_INSTANCE_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_RT_GEOMETRY_ORDER` (on by default; `0` as before): a bottom
+/// level's geometries the host cannot make (procedural boxes, failed
+/// decodes, unreadable descriptions, none with triangles) stay in the host
+/// BLAS as one inactive triangle each ([`DecodedMesh::inactive`]), so that
+/// `GeometryIndex` is the title's index. Rays see the same either way.
+pub fn geometry_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// The shape [`CachedBlas::shape`] records for an inactive stand-in: no real
+/// geometry has it, so an update never refits a stand-in into a real
+/// geometry or back (D3D12 does not let an update change whether a primitive
+/// is active).
+const INACTIVE_SHAPE: (u32, u32) = (u32::MAX, u32::MAX);
+
+/// The instance [`DxrScene::build_tlas`] keeps in the place of one it cannot
+/// resolve: mask 0, which no ray's inclusion mask selects, over `blas_gpu_va`
+/// (a structure of one inactive triangle): never hit.
+fn inactive_instance(blas_gpu_va: u64) -> dxr::Instance {
+    dxr::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        instance_id: 0,
+        instance_mask: 0,
+        hit_group_offset: 0,
+        flags: 0,
+        blas_gpu_va,
+    }
 }
 
 /// A built host hardware TLAS and its instance count.
@@ -141,6 +216,9 @@ pub struct DxrScene {
     tlases: HashMap<u64, HostTlas>,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
+    /// A BLAS of one inactive triangle: the structure the inactive
+    /// instances name ([`instance_order`]), a valid one rather than address 0.
+    inactive_blas: Option<AccelerationStructure>,
     /// Geometry uploads of the builds recorded into the open list.
     uploads: crate::dxr::UploadArena,
 }
@@ -166,6 +244,7 @@ impl DxrScene {
             remade: 0,
             tlases: HashMap::new(),
             empty_tlas: None,
+            inactive_blas: None,
             uploads: crate::dxr::UploadArena::default(),
         })
     }
@@ -307,11 +386,21 @@ impl DxrScene {
         let mut geoms = Vec::with_capacity(meshes.len());
         let mut total_tris = 0u64;
         let mut all_opaque = true;
+        let keep_order = geometry_order();
+        let mut shape: Vec<(u32, u32)> = Vec::with_capacity(meshes.len());
+        let mut real = 0usize;
+        let stand_in = DecodedMesh::inactive();
 
         for mesh in meshes {
-            if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+            let empty = mesh.vertices.is_empty() || mesh.indices.len() < 3;
+            let inactive = empty || mesh.is_inactive();
+            if inactive && !keep_order {
                 continue;
             }
+            let mesh = if empty { &stand_in } else { mesh };
+            let clean = sanitized(mesh);
+            let mesh = clean.as_ref().unwrap_or(mesh);
+            real += usize::from(!inactive);
             // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
             let vbytes = unsafe {
                 std::slice::from_raw_parts(
@@ -325,8 +414,11 @@ impl DxrScene {
             let vva = self.uploads.put(&self.dxr, vbytes)?;
             let iva = self.uploads.put(&self.dxr, ibytes)?;
 
-            total_tris += (mesh.indices.len() / 3) as u64;
-            all_opaque &= mesh.opaque;
+            if !inactive {
+                total_tris += (mesh.indices.len() / 3) as u64;
+                all_opaque &= mesh.opaque;
+            }
+            shape.push(if inactive { INACTIVE_SHAPE } else { (mesh.vertices.len() as u32, mesh.indices.len() as u32) });
             geoms.push(TriangleGeometry {
                 vertex_gpu_va: vva,
                 vertex_count: mesh.vertices.len() as u32,
@@ -344,11 +436,12 @@ impl DxrScene {
             });
         }
 
-        if geoms.is_empty() {
+        // Nothing a ray could hit: no structure, as before (its instances
+        // stay unresolved, inactive).
+        if real == 0 {
             return Ok((BuildKeepAlive { buffers: keep }, None));
         }
 
-        let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
         let topology = {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for mesh in meshes.iter().filter(|m| !m.vertices.is_empty() && m.indices.len() >= 3) {
@@ -430,29 +523,50 @@ impl DxrScene {
         let mut used: Vec<Arc<CachedBlas>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let now = crate::frame::current();
-        for inst in instances {
+        let keep_order = instance_order();
+        let mut resolved = 0u32;
+        let mut extra = Vec::new();
+        let stand_in = if keep_order && instances.iter().any(|i| !self.blases.contains_key(&i.structure)) {
+            self.inactive_blas_va(list, &mut extra)?
+        } else {
+            0
+        };
+        let mut resolved_src: Vec<(u32, rtcores::Instance)> = Vec::with_capacity(instances.len());
+        for (orig_idx, inst) in instances.iter().enumerate() {
             let Some(blas) = self.blases.get(&inst.structure) else {
+                if keep_order {
+                    host_instances.push(inactive_instance(stand_in));
+                    // Its node too: node `n` must be the host's instance `n`.
+                    resolved_src.push((orig_idx as u32, *inst));
+                }
                 continue;
             };
+            resolved += 1;
             let blas_va = blas.as_buf.gpu_va;
             if seen.insert(Arc::as_ptr(blas) as usize) {
                 blas.used.store(now, std::sync::atomic::Ordering::Relaxed);
                 used.push(blas.clone());
             }
+            resolved_src.push((orig_idx as u32, *inst));
+            // A transform the hardware may not take: the identity, never hit
+            // (a non-finite one would poison the structure's bounds).
+            let sane = transform_sane(&inst.transform);
+            let t = if sane { inst.transform } else { [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] };
             host_instances.push(dxr::Instance {
-                transform: [
-                    [inst.transform[0], inst.transform[1], inst.transform[2], inst.transform[3]],
-                    [inst.transform[4], inst.transform[5], inst.transform[6], inst.transform[7]],
-                    [inst.transform[8], inst.transform[9], inst.transform[10], inst.transform[11]],
-                ],
+                transform: [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]],
                 instance_id: inst.id_mask & 0x00ff_ffff,
-                instance_mask: (inst.id_mask >> 24) as u8,
+                instance_mask: if sane { (inst.id_mask >> 24) as u8 } else { 0 },
                 hit_group_offset: inst.hit_flags & 0x00ff_ffff,
                 flags: (inst.hit_flags >> 24) as u8,
                 blas_gpu_va: blas_va,
             });
         }
-        let resolved = host_instances.len() as u32;
+        // Populate the console 64B TLAS header + 128B instance nodes at `title_tlas_va`
+        // so closest-hit hardware RayQuery shaders (reflections & GI) read real
+        // InstanceID, InstanceIndex, HitGroup, WorldToObject, and SYNTH_HIT_BASE_VA.
+        // (Only for the closest-hit lowering: otherwise title memory is left
+        // alone, as before.) Node `n` is the host's instance `n`, which is the
+        // title's instance `n` with `instance_order`.
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
@@ -460,7 +574,16 @@ impl DxrScene {
             Some(&mut self.uploads),
         )?;
         let frame = crate::frame::current();
+        let host_va = as_buf.gpu_va;
         let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
+        if crate::rtcores::closest_hit() {
+            // Whether the traces' bound TLAS (the largest recent one) is this
+            // one: the header says so, and the lowering traces only from a
+            // header that does (another TLAS's instance indices would name
+            // nodes of this one that are other instances, or none).
+            let primary = self.primary_tlas_gpu_va() == Some(host_va);
+            write_console_tlas_metadata(title_tlas_va, &resolved_src, primary);
+        }
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
         self.tlases.retain(|_, t| t.frame + TLAS_STALE_FRAMES >= frame);
@@ -522,7 +645,167 @@ impl DxrScene {
                 crate::host::retire(gone);
             }
         }
-        Ok((resolved, BuildKeepAlive { buffers: std::iter::once(scratch).chain(inst_buf).collect() }, old))
+        extra.push(scratch);
+        extra.extend(inst_buf);
+        Ok((resolved, BuildKeepAlive { buffers: extra }, old))
+    }
+
+    /// The GPU address of the BLAS of one inactive triangle, recorded onto
+    /// `list` the first time (its scratch into `keep`).
+    fn inactive_blas_va(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> windows::core::Result<u64> {
+        if let Some(b) = &self.inactive_blas {
+            return Ok(b.gpu_va);
+        }
+        let mesh = DecodedMesh::inactive();
+        // SAFETY: plain floats and integers.
+        let vbytes = unsafe { std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), 36) };
+        let ibytes = unsafe { std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), 12) };
+        let vertex_gpu_va = self.uploads.put(&self.dxr, vbytes)?;
+        let index_gpu_va = self.uploads.put(&self.dxr, ibytes)?;
+        let geom = TriangleGeometry {
+            vertex_gpu_va,
+            vertex_count: 3,
+            vertex_stride: 12,
+            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+            index_gpu_va,
+            index_count: 3,
+            index_format: DXGI_FORMAT_R32_UINT,
+            transform_gpu_va: 0,
+            flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        };
+        let (as_buf, scratch) =
+            self.dxr.build_blas(list, &[geom], D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE)?;
+        keep.push(scratch);
+        let va = as_buf.gpu_va;
+        self.inactive_blas = Some(as_buf);
+        Ok(va)
+    }
+}
+
+/// Inverts a row-major 3×4 affine transform `m = [r00,r01,r02,tx, r10,r11,r12,ty, r20,r21,r22,tz]`,
+/// returning `(inv_translation, inv_3x3_row_major)`. Falls back to identity if singular.
+fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
+    let (a, b, c, tx) = (m[0], m[1], m[2], m[3]);
+    let (d, e, f, ty) = (m[4], m[5], m[6], m[7]);
+    let (g, h, i, tz) = (m[8], m[9], m[10], m[11]);
+
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1e-20 {
+        return ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    let inv = 1.0 / det;
+    let r00 = c00 * inv;
+    let r01 = -(b * i - c * h) * inv;
+    let r02 = (b * f - c * e) * inv;
+    let r10 = c01 * inv;
+    let r11 = (a * i - c * g) * inv;
+    let r12 = -(a * f - c * d) * inv;
+    let r20 = c02 * inv;
+    let r21 = -(a * h - b * g) * inv;
+    let r22 = (a * e - b * d) * inv;
+
+    let itx = -(r00 * tx + r01 * ty + r02 * tz);
+    let ity = -(r10 * tx + r11 * ty + r12 * tz);
+    let itz = -(r20 * tx + r21 * ty + r22 * tz);
+    ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22])
+}
+
+/// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
+/// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
+/// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
+fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], primary: bool) {
+    if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
+        return;
+    }
+    // Header, root (zeros), the nodes, then zeros where the walk's
+    // parent-pointer restart looks (4 bytes per 8-byte pointer unit, the
+    // nodes' pointers reaching `2 * n + 2`): it finds no parent, so it ends.
+    let nodes_end = 128usize.saturating_add(resolved.len().saturating_mul(128));
+    let parents = 4 * (2 * resolved.len() + 4);
+    let needed = nodes_end + parents;
+    // The whole range must be committed and writable, and not guarded (it may
+    // span several regions).
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, VirtualQuery,
+    };
+    let end = title_tlas_va.saturating_add(needed as u64);
+    let mut at = title_tlas_va;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: asks about an address.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let prot = info.Protect & 0xff;
+        let writable = prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE;
+        if got == 0 || info.State != MEM_COMMIT || !writable || info.Protect & PAGE_GUARD != 0 || info.RegionSize == 0 {
+            return;
+        }
+        at = info.BaseAddress as u64 + info.RegionSize as u64;
+    }
+
+    let synth_base_shifted = (crate::memory::SYNTH_HIT_BASE_VA >> 8) as u32;
+    let dst = title_tlas_va as *mut u8;
+
+    // 64-byte TLAS header (only fields read by traversal).
+    let mut hdr = [0u32; 16];
+    hdr[0] = 6; // version 6 TLAS
+    hdr[1] = (2 + resolved.len() * 2) as u32; // size in 64B nodes
+    // Ours: the lowering traces only from a header with the mark, of the
+    // bound TLAS, and only takes instance indices below the count.
+    hdr[2] = victory_shader::emit::RT_HITS_TLAS_MARK;
+    hdr[3] = resolved.len() as u32; // element count
+    hdr[5] = u32::from(primary);
+    hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
+    // +52, +56: where the parent-pointer array lies, as the walk computes it:
+    // `base + 4 * ((pointer >> 3) - (d13 >> 6) + (d14 >> 2))`, here the zeros
+    // after the nodes.
+    hdr[13] = 0;
+    hdr[14] = nodes_end as u32;
+    // SAFETY: `dst..dst+needed` verified committed and writable above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(hdr.as_ptr().cast::<u8>(), dst, 64);
+    }
+
+    for (i, &(orig_idx, inst)) in resolved.iter().enumerate() {
+        let mut node = [0u32; 32]; // 128 bytes
+        for k in 0..12 {
+            node[k] = inst.transform[k].to_bits();
+        }
+        node[12] = inst.id_mask; // +48: (mask << 24) | instance_id
+        // +52: (flags << 24) | hit-group contribution. The hardware trace took
+        // every hit as opaque (no any-hit pass of the title's); the walk must
+        // too: force-opaque set, force-non-opaque cleared, or it hands the
+        // hit to the program's own any-hit loop (alpha test, commit) as a
+        // candidate.
+        let flags = ((inst.hit_flags >> 24) & !0x08) | 0x04;
+        node[13] = (inst.hit_flags & 0x00ff_ffff) | flags << 24;
+        node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
+        node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8
+        let (inv_t, inv_r) = invert_3x4(&inst.transform);
+        node[16] = inv_t[0].to_bits(); // +64: WorldToObject translation
+        node[17] = inv_t[1].to_bits();
+        node[18] = inv_t[2].to_bits();
+        for k in 0..9 {
+            node[19 + k] = inv_r[k].to_bits(); // +76..111: WorldToObject 3x3
+        }
+        node[28] = orig_idx & 0xffff; // +112 (0x70): CommittedInstanceIndex
+        // SAFETY: `128 + i * 128 + 128 <= needed`, verified committed & writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(node.as_ptr().cast::<u8>(), dst.add(128 + i * 128), 128);
+        }
+    }
+    // SAFETY: `nodes_end + parents == needed`, verified committed & writable;
+    // the root box at +64 reads as zeros too (no children: the walk takes
+    // what the lowering returns, never these bytes).
+    unsafe {
+        std::ptr::write_bytes(dst.add(nodes_end), 0, parents);
+        std::ptr::write_bytes(dst.add(64), 0, 64);
     }
 }
 
@@ -865,5 +1148,182 @@ mod tests {
         assert!((f32::from_bits(out[1]) - 9.0).abs() < 1e-4, "expected t=9.0, got {}", f32::from_bits(out[1]));
         assert_eq!(out[2], 0x321, "expected instance_id=0x321");
         assert_eq!(out[3], 0, "expected prim=0");
+    }
+
+    /// Stage 1 host id fixes on the card: a top level naming two structures the
+    /// host does not have before two it has keeps them as inactive instances,
+    /// and a bottom level whose first geometries the host could not make keeps
+    /// stand-ins for them, so the hardware's `InstanceIndex` and
+    /// `GeometryIndex` are the title's (2 and 3; 2), and nothing hits the
+    /// stand-ins.
+    #[test]
+    fn unresolved_instances_and_dropped_geometries_keep_their_indices() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+        assert!(instance_order() && geometry_order(), "the id fixes are on by default");
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let blas_va = 0x5_0000_1000u64;
+        let tlas_va = 0x5_0000_9000u64;
+        let quad = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 5.0]],
+            indices: vec![0, 1, 2, 1, 3, 2],
+            opaque: true,
+        };
+        // Geometry 0: nothing the host could decode; geometry 1: a failed
+        // decode's stand-in; geometry 2: the quad.
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), quad];
+        let (_keep_b, _) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, false).expect("blas");
+        let unknown = rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: 0x11 | (0xFF << 24),
+            hit_flags: 0,
+            structure: 0x6_0000_0000,
+        };
+        let at = |x: f32, id: u32| rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: id | (0xFF << 24),
+            hit_flags: 0,
+            structure: blas_va,
+        };
+        let instances = [unknown, rtcores::Instance::NONE, at(0.0, 0x222), at(10.0, 0x333)];
+        let (resolved, _keep_t, _) = scene.build_tlas(&list.list, tlas_va, &instances).expect("tlas");
+        assert_eq!(resolved, 2, "two instances resolve");
+        let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
+
+        let ray = |o: [f32; 3]| -> [u32; 12] {
+            let (z, one) = (0.0f32.to_bits(), 1.0f32.to_bits());
+            [o[0].to_bits(), o[1].to_bits(), o[2].to_bits(), 0.001f32.to_bits(), z, z, one, 100.0f32.to_bits(), 0, 0xFF, 0, 0]
+        };
+        let mut rays = [[0u32; 12]; 32];
+        rays[0] = ray([0.5, 0.5, 0.0]);
+        rays[1] = ray([11.5, 1.5, 0.0]);
+        rays[2] = ray([5.0, 5.0, 0.0]);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3);
+
+        assert_eq!(out[0][0], 1, "ray 0 hits");
+        assert_eq!(out[0][2], 2, "ray 0: the title's instance index");
+        assert_eq!(out[0][7], 2, "ray 0: the title's geometry index");
+        assert_eq!(out[0][3], 0, "ray 0: primitive 0");
+        assert!((f32::from_bits(out[0][1]) - 5.0).abs() < 1e-4, "ray 0 t=5");
+        assert_eq!(out[1][0], 1, "ray 1 hits");
+        assert_eq!(out[1][2], 3, "ray 1: the title's instance index");
+        assert_eq!(out[1][7], 2, "ray 1: the title's geometry index");
+        assert_eq!(out[1][3], 1, "ray 1: primitive 1");
+        assert_eq!(out[2][0], 0, "ray 2 misses");
+    }
+
+    /// Runs `probe_trace_ids_cs` over `rays` against `tlas` on `list` and reads
+    /// back the first `n` hit records.
+    fn trace_ids(
+        host: &crate::host::Host,
+        scene: &mut DxrScene,
+        list: &crate::host::HostList,
+        tlas: u64,
+        rays: &[[u32; 12]; 32],
+        n: usize,
+    ) -> Vec<[u32; 8]> {
+        let rbytes = unsafe { std::slice::from_raw_parts(rays.as_ptr().cast::<u8>(), size_of_val(rays)) };
+        let rbuf = scene.dxr.create_upload_buffer(rbytes).expect("ray upload");
+        let hit_bytes = 32 * 32u64;
+        let hbuf = scene.dxr.create_as_buffer(hit_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("hit uav");
+        let readback = host.read_back_buffer(hit_bytes).expect("readback");
+        let heap: ID3D12DescriptorHeap = unsafe {
+            scene.dxr.device5.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("heap");
+        let inc = unsafe { scene.dxr.device5.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let base_cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_cpu.ptr + (i * inc) as usize };
+        scene.dxr.write_tlas_srv(tlas, slot(0));
+        let rays_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (size_of_val(rays) / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let hits_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: (hit_bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe {
+            scene.dxr.device5.CreateShaderResourceView(&rbuf, Some(&rays_srv), slot(1));
+            scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), slot(2));
+        }
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None) }.expect("serialize rs");
+        let blob = blob.expect("rs blob");
+        let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
+        let cs_bytes = victory_shader::emit::rayquery::probe_trace_ids_cs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { scene.dxr.device5.CreateComputePipelineState(&pso_desc) }.expect("pso");
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&hbuf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap)]);
+            list.list.SetComputeRootSignature(&rs);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &hbuf, 0, hit_bytes);
+        }
+        list.close();
+        host.execute(&[list]);
+        let mut ptr = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut ptr)) }.expect("map");
+        let out = unsafe { std::slice::from_raw_parts(ptr.cast::<[u32; 8]>(), n) }.to_vec();
+        unsafe { readback.Unmap(0, None) };
+        out
     }
 }

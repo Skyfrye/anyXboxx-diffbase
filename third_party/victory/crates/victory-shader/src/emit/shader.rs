@@ -33,6 +33,30 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// hardware DXR Tier 1.1 top-level acceleration structure (`RaytracingAccelerationStructure`)
 /// bound via `SetComputeRootShaderResourceView(param, tlas_gpu_va)`.
 pub const SLOT_TLAS: u8 = 251;
+/// The root UAV `u<SLOT_RT_HITS>` in [`ROOT_CBV_SPACE`] carrying the 16 MiB
+/// per-thread synthetic triangle-hit metadata scratch buffer (262,144 × 64B slots)
+/// written by hardware `RayQuery` closest-hit lowering and read by the shader's
+/// console BVH metadata loads through `SLOT_MEMORY` at `SYNTH_HIT_BASE_VA`.
+pub const SLOT_RT_HITS: u8 = 250;
+/// The title address of the window the closest-hit lowering's synthetic
+/// nodes lie in (`SLOT_RT_HITS`'s buffer, mapped there in title memory's
+/// directory): the last 16 MiB the directory covers.
+pub const RT_HITS_BASE: u64 = 0x1F_F000_0000;
+/// The window's 64-byte nodes (16 MiB).
+pub const RT_HITS_SLOTS: u32 = 1 << 18;
+/// The first slot the lowering uses: the window's first MiB stays zero
+/// (its header and the bytes its parent-pointer lookups read).
+pub const RT_HITS_FIRST_SLOT: u32 = 1 << 14;
+/// The closest-hit lowering's node tests a lane may make in one invocation
+/// (`VICTORY_RT_CORES_HIT` walks are 3 to 4 tests each; the reflection trace
+/// has 7 walks).
+pub const RT_HITS_STEPS: u32 = 64;
+/// The hardware traces a lane may make in one invocation (the reflection
+/// trace has 7 walks).
+pub const RT_HITS_TRACES: u32 = 8;
+/// TLAS header dword 2 as the host writes it for the closest-hit lowering:
+/// the lowering traces from a TLAS root only under a header with it.
+pub const RT_HITS_TLAS_MARK: u32 = 0x5254_4853;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
