@@ -26,6 +26,18 @@ pub struct CachedBlas {
     /// Vertex and index counts of each geometry it was built from: an update
     /// of the same shape refits it in place (`VICTORY_RT_REFIT`).
     pub shape: Vec<(u32, u32)>,
+    /// The last frame a top level named it or it was built or refit.
+    pub used: std::sync::atomic::AtomicU64,
+}
+
+/// Frames a BLAS the title builds (not a pre-built one it unpacked, which
+/// cannot be made again) stays cached after a top level last named it or it
+/// was last built (`VICTORY_RT_BLAS_KEEP_FRAMES`, default 600; 0 keeps every
+/// one, as before). Kept forever, the cache grew without end while walking:
+/// 1,400 structures after 20 s, 3,400 after 80.
+fn blas_keep_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_RT_BLAS_KEEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
 }
 
 /// `VICTORY_RT_REFIT=0`: every update of a BLAS is a full build into a new
@@ -75,6 +87,10 @@ pub struct BuildKeepAlive {
 pub struct DxrScene {
     pub dxr: DxrContext,
     blases: HashMap<u64, Arc<CachedBlas>>,
+    /// Title addresses of pre-built structures it unpacked: never evicted.
+    statics: std::collections::HashSet<u64>,
+    /// The frame of the last eviction pass, and what it let go so far.
+    evicted: (u64, u64),
     tlases: HashMap<u64, HostTlas>,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
@@ -96,6 +112,8 @@ impl DxrScene {
         Some(Self {
             dxr: DxrContext::new(device)?,
             blases: HashMap::new(),
+            statics: std::collections::HashSet::new(),
+            evicted: (0, 0),
             tlases: HashMap::new(),
             empty_tlas: None,
             uploads: crate::dxr::UploadArena::default(),
@@ -122,6 +140,27 @@ impl DxrScene {
 
     pub fn blas_count(&self) -> usize {
         self.blases.len()
+    }
+
+    /// Bytes of the cached BLASes (each counted once) and of the static ones
+    /// among them; structures let go so far.
+    pub fn blas_bytes(&self) -> (u64, u64, u64) {
+        let mut seen = std::collections::HashSet::new();
+        let (mut all, mut statics) = (0, 0);
+        for (va, b) in &self.blases {
+            if seen.insert(Arc::as_ptr(b) as usize) {
+                all += b.as_buf.size;
+                if self.statics.contains(va) {
+                    statics += b.as_buf.size;
+                }
+            }
+        }
+        (all, statics, self.evicted.1)
+    }
+
+    /// The structure at `title_blas_va` is a pre-built one the title unpacked.
+    pub fn mark_static(&mut self, title_blas_va: u64) {
+        self.statics.insert(title_blas_va);
     }
 
     pub fn tlas_count(&self) -> usize {
@@ -164,6 +203,9 @@ impl DxrScene {
     /// Returns any previously cached BLAS displaced at `dest_va` so callers can retire it safely.
     pub fn copy_blas(&mut self, dest_va: u64, src_va: u64) -> (bool, Option<Arc<CachedBlas>>) {
         if let Some(blas) = self.blases.get(&src_va).cloned() {
+            if self.statics.contains(&src_va) {
+                self.statics.insert(dest_va);
+            }
             let old = self.blases.insert(dest_va, blas);
             (true, old)
         } else {
@@ -230,6 +272,7 @@ impl DxrScene {
         let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
         if update && refit_now() {
             if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape) {
+                cached.used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
                 let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
                 keep.push(scratch);
                 return Ok((BuildKeepAlive { buffers: keep }, None));
@@ -245,7 +288,13 @@ impl DxrScene {
         keep.push(scratch);
         let old = self.blases.insert(
             title_blas_va,
-            Arc::new(CachedBlas { as_buf, triangles: total_tris, opaque: all_opaque, shape }),
+            Arc::new(CachedBlas {
+                as_buf,
+                triangles: total_tris,
+                opaque: all_opaque,
+                shape,
+                used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            }),
         );
         Ok((BuildKeepAlive { buffers: keep }, old))
     }
@@ -288,12 +337,14 @@ impl DxrScene {
         let mut host_instances = Vec::with_capacity(instances.len());
         let mut used: Vec<Arc<CachedBlas>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let now = crate::frame::current();
         for inst in instances {
             let Some(blas) = self.blases.get(&inst.structure) else {
                 continue;
             };
             let blas_va = blas.as_buf.gpu_va;
             if seen.insert(Arc::as_ptr(blas) as usize) {
+                blas.used.store(now, std::sync::atomic::Ordering::Relaxed);
                 used.push(blas.clone());
             }
             host_instances.push(dxr::Instance {
@@ -321,6 +372,25 @@ impl DxrScene {
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
         self.tlases.retain(|_, t| t.frame + TLAS_STALE_FRAMES >= frame);
+        // BLASes the title builds that nothing named for a while: let go (the
+        // top levels that named them hold them until their lists have run).
+        let keep = blas_keep_frames();
+        if keep > 0 && frame >= self.evicted.0 + 30 {
+            self.evicted.0 = frame;
+            let statics = &self.statics;
+            let mut gone = Vec::new();
+            self.blases.retain(|va, b| {
+                let stays = statics.contains(va) || b.used.load(std::sync::atomic::Ordering::Relaxed) + keep >= frame;
+                if !stays {
+                    gone.push(b.clone());
+                }
+                stays
+            });
+            self.evicted.1 += gone.len() as u64;
+            if !gone.is_empty() {
+                crate::host::retire(gone);
+            }
+        }
         Ok((resolved, BuildKeepAlive { buffers: std::iter::once(scratch).chain(inst_buf).collect() }, old))
     }
 }
