@@ -20,6 +20,22 @@ pub struct DecodedMesh {
     pub opaque: bool,
 }
 
+impl DecodedMesh {
+    /// A stand-in for a geometry the host could not make (procedural boxes,
+    /// a failed decode, an unreadable description, no triangles): one
+    /// triangle whose vertices' x is NaN, which DXR keeps as an inactive
+    /// primitive that no ray hits. Kept in its place, the geometries after it
+    /// keep the `GeometryIndex` the title gave them.
+    pub fn inactive() -> Self {
+        Self { vertices: vec![[f32::NAN, 0.0, 0.0]; 3], indices: vec![0, 1, 2], opaque: true }
+    }
+
+    /// Whether this is [`DecodedMesh::inactive`]'s stand-in.
+    pub fn is_inactive(&self) -> bool {
+        self.indices.len() == 3 && self.vertices.len() == 3 && self.vertices.iter().all(|v| v[0].is_nan())
+    }
+}
+
 /// DXGI format constants used by XboxBvhBuilder geometry descriptions.
 pub mod fmt {
     pub const UNKNOWN: u32 = 0;

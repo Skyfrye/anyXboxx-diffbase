@@ -56,6 +56,18 @@ thread_local! {
     /// Whether the program being translated on this thread may take the
     /// ray-query lowering ([`ray_query_here`]).
     static RAY_QUERY_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// The instance inclusion mask the ray-query lowering traces with
+    /// ([`ray_query_mask`]).
+    static RAY_QUERY_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0xff) };
+}
+
+/// For the next translations on this thread: the instance inclusion mask the
+/// hardware trace passes (`0xff` every instance, as before). The title's walk
+/// tests each instance node's mask against its ray's own mask itself; the
+/// hardware trace never visits the title's instance nodes, so without the
+/// program's mask here it hits instances the program would skip.
+pub fn ray_query_mask(mask: u8) {
+    RAY_QUERY_MASK.set(mask);
 }
 
 /// For the next translations on this thread: whether the program may take the
@@ -298,7 +310,7 @@ impl<'a> Lower<'a> {
         let k4 = self.s.m.i32(4);
         let k6 = self.s.m.i32(6);
         let k7 = self.s.m.i32(7);
-        let k255 = self.s.m.i32(255);
+        let mask = self.s.m.i32(u32::from(RAY_QUERY_MASK.get()));
         let f0 = self.s.m.f32(0.0f32.to_bits());
         let f1_bits = self.s.m.i32(1.0f32.to_bits());
         let invalid = self.s.m.i32(0xffff_ffff);
@@ -328,7 +340,7 @@ impl<'a> Lower<'a> {
             q,
             tlas,
             k0,
-            k255,
+            mask,
             RayDesc {
                 origin: ray.origin,
                 t_min: f0,

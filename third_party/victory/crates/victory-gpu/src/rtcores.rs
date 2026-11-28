@@ -85,6 +85,12 @@ pub struct Instance {
     pub structure: u64,
 }
 
+impl Instance {
+    /// An instance with no structure: kept in the place of a description that
+    /// could not be read, it is never hit.
+    pub const NONE: Self = Self { transform: [0.0; 12], id_mask: 0, hit_flags: 0, structure: 0 };
+}
+
 const _: () = assert!(size_of::<Build>() == 48 && size_of::<Geometry>() == 56 && size_of::<Instance>() == 64);
 
 pub const TOP_LEVEL: u32 = 0;
@@ -163,6 +169,8 @@ struct Counts {
     dxr_blas_built: u64,
     dxr_blas_rehydrated: u64,
     dxr_blas_decode_failed: u64,
+    /// Geometries kept as inactive stand-ins (`dxr_scene::geometry_order`).
+    dxr_geom_inactive: u64,
     dxr_blas_errors: u64,
     dxr_copies_aliased: u64,
     dxr_tlas_built: u64,
@@ -621,6 +629,11 @@ impl State {
                     };
                     // SAFETY: the title's instance.
                     let Some(inst) = at.and_then(|at| unsafe { read::<Instance>(at) }) else {
+                        // Kept as an inactive instance, so the ones after it keep their index.
+                        #[cfg(windows)]
+                        if self.scene.is_some() && crate::dxr_scene::instance_order() {
+                            instances.push(Instance::NONE);
+                        }
                         continue;
                     };
                     inst
@@ -701,6 +714,15 @@ impl State {
         let mut all = 0;
         #[cfg(windows)]
         let mut decoded_meshes = Vec::new();
+        // Of them, those with triangles a ray can hit (not inactive stand-ins).
+        #[cfg(windows)]
+        let mut decoded_real = 0usize;
+        // Whether a geometry the host cannot make keeps its place as an
+        // inactive stand-in (`dxr_scene::geometry_order`).
+        #[cfg(windows)]
+        let stand_ins = self.scene.is_some() && self.recorder.is_some() && crate::dxr_scene::geometry_order();
+        #[cfg(windows)]
+        let mut inactive = 0u64;
         let gcount = build.inputs.count.min(1 << 12) as usize;
         let gcontig = if build.inputs.layout == 0 && gcount > 0 {
             title_copy(build.inputs.descs, gcount * size_of::<Geometry>())
@@ -721,6 +743,11 @@ impl State {
                 };
                 // SAFETY: the title's geometry description.
                 let Some(geom) = at.and_then(|at| unsafe { read::<Geometry>(at) }) else {
+                    #[cfg(windows)]
+                    if stand_ins {
+                        decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                        inactive += 1;
+                    }
                     continue;
                 };
                 geom
@@ -728,6 +755,11 @@ impl State {
             c.geometries += 1;
             if g.kind != 0 {
                 c.boxes += 1;
+                #[cfg(windows)]
+                if stand_ins {
+                    decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                    inactive += 1;
+                }
                 continue;
             }
             let t = triangles(&g);
@@ -751,8 +783,15 @@ impl State {
                 let t0 = Instant::now();
                 if let Some(mesh) = unsafe { crate::dxr_geom::decode_geometry_from_title(&g) } {
                     decoded_meshes.push(mesh);
+                    decoded_real += 1;
+                } else if stand_ins {
+                    decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                    inactive += 1;
                 }
                 add_time(2, t0);
+            } else if stand_ins {
+                decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                inactive += 1;
             }
         }
         c.triangles += all;
@@ -763,8 +802,12 @@ impl State {
         ));
         self.bottoms.insert(build.dest, all);
         #[cfg(windows)]
+        if decoded_real > 0 {
+            self.counts.dxr_geom_inactive += inactive;
+        }
+        #[cfg(windows)]
         if let (Some(h), Some(scene), Some(rec)) = (crate::host::made_host(), self.scene.as_mut(), self.recorder.as_mut()) {
-            if !decoded_meshes.is_empty() {
+            if decoded_real > 0 {
                 let open_t0 = Instant::now();
                 let opened = rec.list(&h.device);
                 add_time(8, open_t0);
@@ -828,7 +871,7 @@ impl State {
         #[cfg(not(windows))]
         let (dxr_cached_blas, dxr_cached_tlas, dxr_pending) = (0usize, 0usize, 0usize);
         tracing::info!(
-            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls, the title naming {:.1} geometries of {:.0} triangles for them ({} unreadable). Known so far: {} bottom levels, {} top levels. Host DXR: {:.1} BLAS/f ({:.1} rehydrated/f, {:.1} decode-failed/f, {} err), {:.1} copies aliased/f, {:.2} TLAS/f ({:.0} resolved / {:.0} unresolved inst/f, {} err); cached {} BLAS, {} TLAS, {} pending unpack. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
+            "the title's structure builder, a frame over {frames:.0} frames: {:.1} calls; bottom levels {:.1} built ({:.1} of them updates) of {:.1} geometries and {:.0} triangles ({:.0} not opaque, {:.1} of boxes); top levels {:.2} of {:.0} instances (the most {}), {:.1} of them of structures not seen built; copies {:.1} clone, {:.1} compact, {:.1} other; pre-built structures unpacked {:.2} in {:.2} calls, the title naming {:.1} geometries of {:.0} triangles for them ({} unreadable). Known so far: {} bottom levels, {} top levels. Host DXR: {:.1} BLAS/f ({:.1} rehydrated/f, {:.1} decode-failed/f, {:.1} geometries kept inactive/f, {} err), {:.1} copies aliased/f, {:.2} TLAS/f ({:.0} resolved / {:.0} unresolved inst/f, {} err); cached {} BLAS, {} TLAS, {} pending unpack. Build flags (kind << 8 | flags): {}. Instance masks: {}. Instance flags: {}. Geometry: {formats}",
             c.calls as f64 / frames,
             c.bottom as f64 / frames,
             c.updates as f64 / frames,
@@ -853,6 +896,7 @@ impl State {
             c.dxr_blas_built as f64 / frames,
             c.dxr_blas_rehydrated as f64 / frames,
             c.dxr_blas_decode_failed as f64 / frames,
+            c.dxr_geom_inactive as f64 / frames,
             c.dxr_blas_errors,
             c.dxr_copies_aliased as f64 / frames,
             c.dxr_tlas_built as f64 / frames,
@@ -1055,6 +1099,12 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             let mut all = 0;
             #[cfg(windows)]
             let mut decoded_meshes = Vec::new();
+            #[cfg(windows)]
+            let mut decoded_real = 0usize;
+            #[cfg(windows)]
+            let stand_ins = s.scene.is_some() && s.recorder.is_some() && crate::dxr_scene::geometry_order();
+            #[cfg(windows)]
+            let mut inactive = 0u64;
             for g in 0..u64::from(build.inputs.count.min(1 << 12)) {
                 let at = if build.inputs.layout == 0 {
                     Some(build.inputs.descs + size_of::<Geometry>() as u64 * g)
@@ -1065,6 +1115,11 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                 // SAFETY: the title's geometry description.
                 let Some(geometry) = at.and_then(|at| unsafe { read::<Geometry>(at) }) else {
                     s.counts.rehydrated_unreadable += 1;
+                    #[cfg(windows)]
+                    if stand_ins {
+                        decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                        inactive += 1;
+                    }
                     continue;
                 };
                 s.counts.rehydrated_geometries += 1;
@@ -1075,11 +1130,23 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
                     .entry((geometry.index_format, geometry.vertex_format, geometry.vertex_stride))
                     .or_default() += 1;
                 #[cfg(windows)]
+                if stand_ins && t == 0 {
+                    decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                    inactive += 1;
+                }
+                #[cfg(windows)]
                 if s.scene.is_some() && s.recorder.is_some() && t > 0 {
                     // SAFETY: `decode_geometry_from_title_result` validates every read.
                     match unsafe { crate::dxr_geom::decode_geometry_from_title_result(&geometry) } {
-                        Ok(mesh) => decoded_meshes.push(mesh),
+                        Ok(mesh) => {
+                            decoded_meshes.push(mesh);
+                            decoded_real += 1;
+                        }
                         Err(why) => {
+                            if stand_ins {
+                                decoded_meshes.push(crate::dxr_geom::DecodedMesh::inactive());
+                                inactive += 1;
+                            }
                             static REHYD_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                             if REHYD_ERR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
                                 tracing::info!(
@@ -1115,7 +1182,8 @@ pub unsafe fn rehydrated(list: usize, count: u32, descs: u64, sizes: u64) {
             #[cfg(windows)]
             {
                 let mut built_static = false;
-                if !decoded_meshes.is_empty() {
+                if decoded_real > 0 {
+                    s.counts.dxr_geom_inactive += inactive;
                     let st = &mut *s;
                     if let (Some(h), Some(scene), Some(rec)) =
                         (crate::host::made_host(), st.scene.as_mut(), st.recorder.as_mut())

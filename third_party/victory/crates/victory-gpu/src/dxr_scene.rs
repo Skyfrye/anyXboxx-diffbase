@@ -59,6 +59,47 @@ fn refit_now() -> bool {
     refit()
 }
 
+/// `VICTORY_RT_INSTANCE_ORDER` (on by default; `0` as before): a top level's
+/// instances whose BLAS the host does not have (about 290 of 6,100 a frame in
+/// the open world) and descriptions it could not read stay in the host TLAS
+/// as inactive instances (no BLAS, mask 0: D3D12 never reports a hit on
+/// them), so that `InstanceIndex` is the title's index. Dropped, as before,
+/// every instance after one shifted down. Rays see the same either way.
+pub fn instance_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_INSTANCE_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_RT_GEOMETRY_ORDER` (on by default; `0` as before): a bottom
+/// level's geometries the host cannot make (procedural boxes, failed
+/// decodes, unreadable descriptions, none with triangles) stay in the host
+/// BLAS as one inactive triangle each ([`DecodedMesh::inactive`]), so that
+/// `GeometryIndex` is the title's index. Rays see the same either way.
+pub fn geometry_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// The shape [`CachedBlas::shape`] records for an inactive stand-in: no real
+/// geometry has it, so an update never refits a stand-in into a real
+/// geometry or back (D3D12 does not let an update change whether a primitive
+/// is active).
+const INACTIVE_SHAPE: (u32, u32) = (u32::MAX, u32::MAX);
+
+/// The instance [`DxrScene::build_tlas`] keeps in the place of one it cannot
+/// resolve: mask 0, which no ray's inclusion mask selects, over `blas_gpu_va`
+/// (a structure of one inactive triangle): never hit.
+fn inactive_instance(blas_gpu_va: u64) -> dxr::Instance {
+    dxr::Instance {
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        instance_id: 0,
+        instance_mask: 0,
+        hit_group_offset: 0,
+        flags: 0,
+        blas_gpu_va,
+    }
+}
+
 /// A built host hardware TLAS and its instance count.
 pub struct HostTlas {
     pub as_buf: AccelerationStructure,
@@ -94,6 +135,9 @@ pub struct DxrScene {
     tlases: HashMap<u64, HostTlas>,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
+    /// A BLAS of one inactive triangle: the structure the inactive
+    /// instances name ([`instance_order`]), a valid one rather than address 0.
+    inactive_blas: Option<AccelerationStructure>,
     /// Geometry uploads of the builds recorded into the open list.
     uploads: crate::dxr::UploadArena,
 }
@@ -116,6 +160,7 @@ impl DxrScene {
             evicted: (0, 0),
             tlases: HashMap::new(),
             empty_tlas: None,
+            inactive_blas: None,
             uploads: crate::dxr::UploadArena::default(),
         })
     }
@@ -228,11 +273,19 @@ impl DxrScene {
         let mut geoms = Vec::with_capacity(meshes.len());
         let mut total_tris = 0u64;
         let mut all_opaque = true;
+        let keep_order = geometry_order();
+        let mut shape: Vec<(u32, u32)> = Vec::with_capacity(meshes.len());
+        let mut real = 0usize;
+        let stand_in = DecodedMesh::inactive();
 
         for mesh in meshes {
-            if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+            let empty = mesh.vertices.is_empty() || mesh.indices.len() < 3;
+            let inactive = empty || mesh.is_inactive();
+            if inactive && !keep_order {
                 continue;
             }
+            let mesh = if empty { &stand_in } else { mesh };
+            real += usize::from(!inactive);
             // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
             let vbytes = unsafe {
                 std::slice::from_raw_parts(
@@ -246,8 +299,11 @@ impl DxrScene {
             let vva = self.uploads.put(&self.dxr, vbytes)?;
             let iva = self.uploads.put(&self.dxr, ibytes)?;
 
-            total_tris += (mesh.indices.len() / 3) as u64;
-            all_opaque &= mesh.opaque;
+            if !inactive {
+                total_tris += (mesh.indices.len() / 3) as u64;
+                all_opaque &= mesh.opaque;
+            }
+            shape.push(if inactive { INACTIVE_SHAPE } else { (mesh.vertices.len() as u32, mesh.indices.len() as u32) });
             geoms.push(TriangleGeometry {
                 vertex_gpu_va: vva,
                 vertex_count: mesh.vertices.len() as u32,
@@ -265,11 +321,12 @@ impl DxrScene {
             });
         }
 
-        if geoms.is_empty() {
+        // Nothing a ray could hit: no structure, as before (its instances
+        // stay unresolved, inactive).
+        if real == 0 {
             return Ok((BuildKeepAlive { buffers: keep }, None));
         }
 
-        let shape: Vec<(u32, u32)> = geoms.iter().map(|g| (g.vertex_count, g.index_count)).collect();
         if update && refit_now() {
             if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape) {
                 cached.used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
@@ -338,10 +395,22 @@ impl DxrScene {
         let mut used: Vec<Arc<CachedBlas>> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let now = crate::frame::current();
+        let keep_order = instance_order();
+        let mut resolved = 0u32;
+        let mut extra = Vec::new();
+        let stand_in = if keep_order && instances.iter().any(|i| !self.blases.contains_key(&i.structure)) {
+            self.inactive_blas_va(list, &mut extra)?
+        } else {
+            0
+        };
         for inst in instances {
             let Some(blas) = self.blases.get(&inst.structure) else {
+                if keep_order {
+                    host_instances.push(inactive_instance(stand_in));
+                }
                 continue;
             };
+            resolved += 1;
             let blas_va = blas.as_buf.gpu_va;
             if seen.insert(Arc::as_ptr(blas) as usize) {
                 blas.used.store(now, std::sync::atomic::Ordering::Relaxed);
@@ -360,7 +429,6 @@ impl DxrScene {
                 blas_gpu_va: blas_va,
             });
         }
-        let resolved = host_instances.len() as u32;
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
@@ -391,7 +459,44 @@ impl DxrScene {
                 crate::host::retire(gone);
             }
         }
-        Ok((resolved, BuildKeepAlive { buffers: std::iter::once(scratch).chain(inst_buf).collect() }, old))
+        extra.push(scratch);
+        extra.extend(inst_buf);
+        Ok((resolved, BuildKeepAlive { buffers: extra }, old))
+    }
+
+    /// The GPU address of the BLAS of one inactive triangle, recorded onto
+    /// `list` the first time (its scratch into `keep`).
+    fn inactive_blas_va(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        keep: &mut Vec<ID3D12Resource>,
+    ) -> windows::core::Result<u64> {
+        if let Some(b) = &self.inactive_blas {
+            return Ok(b.gpu_va);
+        }
+        let mesh = DecodedMesh::inactive();
+        // SAFETY: plain floats and integers.
+        let vbytes = unsafe { std::slice::from_raw_parts(mesh.vertices.as_ptr().cast::<u8>(), 36) };
+        let ibytes = unsafe { std::slice::from_raw_parts(mesh.indices.as_ptr().cast::<u8>(), 12) };
+        let vertex_gpu_va = self.uploads.put(&self.dxr, vbytes)?;
+        let index_gpu_va = self.uploads.put(&self.dxr, ibytes)?;
+        let geom = TriangleGeometry {
+            vertex_gpu_va,
+            vertex_count: 3,
+            vertex_stride: 12,
+            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT,
+            index_gpu_va,
+            index_count: 3,
+            index_format: DXGI_FORMAT_R32_UINT,
+            transform_gpu_va: 0,
+            flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        };
+        let (as_buf, scratch) =
+            self.dxr.build_blas(list, &[geom], D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE)?;
+        keep.push(scratch);
+        let va = as_buf.gpu_va;
+        self.inactive_blas = Some(as_buf);
+        Ok(va)
     }
 }
 
@@ -734,5 +839,182 @@ mod tests {
         assert!((f32::from_bits(out[1]) - 9.0).abs() < 1e-4, "expected t=9.0, got {}", f32::from_bits(out[1]));
         assert_eq!(out[2], 0x321, "expected instance_id=0x321");
         assert_eq!(out[3], 0, "expected prim=0");
+    }
+
+    /// Stage 1 host id fixes on the card: a top level naming two structures the
+    /// host does not have before two it has keeps them as inactive instances,
+    /// and a bottom level whose first geometries the host could not make keeps
+    /// stand-ins for them, so the hardware's `InstanceIndex` and
+    /// `GeometryIndex` are the title's (2 and 3; 2), and nothing hits the
+    /// stand-ins.
+    #[test]
+    fn unresolved_instances_and_dropped_geometries_keep_their_indices() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+        assert!(instance_order() && geometry_order(), "the id fixes are on by default");
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let blas_va = 0x5_0000_1000u64;
+        let tlas_va = 0x5_0000_9000u64;
+        let quad = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 5.0]],
+            indices: vec![0, 1, 2, 1, 3, 2],
+            opaque: true,
+        };
+        // Geometry 0: nothing the host could decode; geometry 1: a failed
+        // decode's stand-in; geometry 2: the quad.
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), quad];
+        let (_keep_b, _) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, false).expect("blas");
+        let unknown = rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: 0x11 | (0xFF << 24),
+            hit_flags: 0,
+            structure: 0x6_0000_0000,
+        };
+        let at = |x: f32, id: u32| rtcores::Instance {
+            transform: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            id_mask: id | (0xFF << 24),
+            hit_flags: 0,
+            structure: blas_va,
+        };
+        let instances = [unknown, rtcores::Instance::NONE, at(0.0, 0x222), at(10.0, 0x333)];
+        let (resolved, _keep_t, _) = scene.build_tlas(&list.list, tlas_va, &instances).expect("tlas");
+        assert_eq!(resolved, 2, "two instances resolve");
+        let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
+
+        let ray = |o: [f32; 3]| -> [u32; 12] {
+            let (z, one) = (0.0f32.to_bits(), 1.0f32.to_bits());
+            [o[0].to_bits(), o[1].to_bits(), o[2].to_bits(), 0.001f32.to_bits(), z, z, one, 100.0f32.to_bits(), 0, 0xFF, 0, 0]
+        };
+        let mut rays = [[0u32; 12]; 32];
+        rays[0] = ray([0.5, 0.5, 0.0]);
+        rays[1] = ray([11.5, 1.5, 0.0]);
+        rays[2] = ray([5.0, 5.0, 0.0]);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3);
+
+        assert_eq!(out[0][0], 1, "ray 0 hits");
+        assert_eq!(out[0][2], 2, "ray 0: the title's instance index");
+        assert_eq!(out[0][7], 2, "ray 0: the title's geometry index");
+        assert_eq!(out[0][3], 0, "ray 0: primitive 0");
+        assert!((f32::from_bits(out[0][1]) - 5.0).abs() < 1e-4, "ray 0 t=5");
+        assert_eq!(out[1][0], 1, "ray 1 hits");
+        assert_eq!(out[1][2], 3, "ray 1: the title's instance index");
+        assert_eq!(out[1][7], 2, "ray 1: the title's geometry index");
+        assert_eq!(out[1][3], 1, "ray 1: primitive 1");
+        assert_eq!(out[2][0], 0, "ray 2 misses");
+    }
+
+    /// Runs `probe_trace_ids_cs` over `rays` against `tlas` on `list` and reads
+    /// back the first `n` hit records.
+    fn trace_ids(
+        host: &crate::host::Host,
+        scene: &mut DxrScene,
+        list: &crate::host::HostList,
+        tlas: u64,
+        rays: &[[u32; 12]; 32],
+        n: usize,
+    ) -> Vec<[u32; 8]> {
+        let rbytes = unsafe { std::slice::from_raw_parts(rays.as_ptr().cast::<u8>(), size_of_val(rays)) };
+        let rbuf = scene.dxr.create_upload_buffer(rbytes).expect("ray upload");
+        let hit_bytes = 32 * 32u64;
+        let hbuf = scene.dxr.create_as_buffer(hit_bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("hit uav");
+        let readback = host.read_back_buffer(hit_bytes).expect("readback");
+        let heap: ID3D12DescriptorHeap = unsafe {
+            scene.dxr.device5.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 4,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .expect("heap");
+        let inc = unsafe { scene.dxr.device5.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let base_cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let slot = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_cpu.ptr + (i * inc) as usize };
+        scene.dxr.write_tlas_srv(tlas, slot(0));
+        let rays_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (size_of_val(rays) / 4) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let hits_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: (hit_bytes / 4) as u32,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                },
+            },
+        };
+        unsafe {
+            scene.dxr.device5.CreateShaderResourceView(&rbuf, Some(&rays_srv), slot(1));
+            scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), slot(2));
+        }
+        let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&rs_desc, &mut blob, None) }.expect("serialize rs");
+        let blob = blob.expect("rs blob");
+        let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
+        let cs_bytes = victory_shader::emit::rayquery::probe_trace_ids_cs();
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = unsafe { scene.dxr.device5.CreateComputePipelineState(&pso_desc) }.expect("pso");
+        let to_copy = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&hbuf) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap)]);
+            list.list.SetComputeRootSignature(&rs);
+            list.list.SetPipelineState(&pso);
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[to_copy]);
+            list.list.CopyBufferRegion(&readback, 0, &hbuf, 0, hit_bytes);
+        }
+        list.close();
+        host.execute(&[list]);
+        let mut ptr = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut ptr)) }.expect("map");
+        let out = unsafe { std::slice::from_raw_parts(ptr.cast::<[u32; 8]>(), n) }.to_vec();
+        unsafe { readback.Unmap(0, None) };
+        out
     }
 }

@@ -116,6 +116,11 @@ fn build() -> [u8; 32] {
         // of their own, so no other cache is translated again.
         if victory_shader::emit::ray_query_switches() {
             bytes.extend_from_slice(b"rt cores trace shadows;");
+            // And with the programs' own instance masks: only then, so the
+            // translations cached without it keep their key.
+            if trace_masks() {
+                bytes.extend_from_slice(b"rt trace masks;");
+            }
         }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
@@ -189,13 +194,31 @@ pub(crate) fn translation() -> [u8; 32] {
 /// that only ask hit or miss, which the hardware ray query lowering answers.
 const SHADOW_TRACES: [&[u8]; 4] = [b"RaytraceShadows", b"RTShadowTrace", b"RTDistantShadowTrace", b"TraceShadowRays"];
 
+/// The instance mask each shadow trace's own walk tests instance nodes
+/// against, as read from its code (`0xff`: not known, every instance): the
+/// mixed-tile walk keeps instances with mask bit 7, the distant one those
+/// with bit 7 or 5. The hardware trace passes it with `VICTORY_RT_TRACE_MASKS=1`
+/// (off by default: as before, every instance occludes).
+const SHADOW_TRACE_MASKS: [u8; 4] = [0x80, 0xff, 0xa0, 0xff];
+
+/// `VICTORY_RT_TRACE_MASKS=1`: the shadow traces' hardware trace passes the
+/// program's instance mask ([`SHADOW_TRACE_MASKS`]) instead of `0xff`.
+fn trace_masks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TRACE_MASKS").is_some_and(|v| v == "1"))
+}
+
 /// Translates `container`; with `VICTORY_RT_CORES_TRACE` only the shadow
 /// traces ([`SHADOW_TRACES`]) take the ray-query lowering.
 fn translate_container(container: &[u8]) -> Result<HostShader, String> {
-    let shadow = SHADOW_TRACES.iter().any(|name| container.windows(name.len()).any(|w| w == *name));
-    victory_shader::emit::ray_query_here(shadow);
+    let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    let shadow = SHADOW_TRACES.iter().position(|name| named(name));
+    victory_shader::emit::ray_query_here(shadow.is_some());
+    let mask = shadow.filter(|_| trace_masks()).map_or(0xff, |k| SHADOW_TRACE_MASKS[k]);
+    victory_shader::emit::ray_query_mask(mask);
     let done = victory_shader::emit::translate(container).map_err(|e| e.to_string());
     victory_shader::emit::ray_query_here(true);
+    victory_shader::emit::ray_query_mask(0xff);
     done
 }
 
