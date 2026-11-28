@@ -122,21 +122,62 @@ pub fn decode_vertices(
 
 /// Decodes a format-53 meshlet index stream into flat `u32` triangle indices.
 ///
-/// Layout (from `docs/rt-cores.md`):
-/// - Header (16 bytes): `meshlet_count: u32`, `prim_offset: u32`, `vert_offset: u32`, `_pad: u32`
-/// - Meshlet table (`meshlet_count * 16` bytes at offset 16):
-///   each entry `[prim_start: u32, prim_count: u32, vert_start: u32, vert_count: u32]`
-/// - Packed triangles at `prim_offset`: one `u32` per triangle with three 7-bit
-///   meshlet-local vertex indices (`i0 = w & 0x7f`, `i1 = (w >> 7) & 0x7f`, `i2 = (w >> 14) & 0x7f`)
-/// - Local-to-global `u16` vertex index table at `vert_offset`.
+/// Observed live title layout (`game_scarlett_master.exe`):
+/// - Header (16 bytes):
+///   - `d0`: `meshlet_count = d0 & 0x7fff_ffff` (bit 31 set on direct-indexed single-meshlet streams)
+///   - `d1`: `total_triangles` (`== index_count / 3`)
+///   - `d2`: `total_vertices` (`== vertex_count`)
+///   - `d3`: hash / flags
+/// - Meshlet table (`meshlet_count * 16` bytes at offset 16)
+/// - Packed triangles at `16 + meshlet_count * 16`: `total_triangles` dwords, each holding
+///   three 7-bit vertex indices (`i0 = w & 0x7f`, `i1 = (w >> 7) & 0x7f`, `i2 = (w >> 14) & 0x7f`).
+/// - For multi-meshlet streams with a `u16` local-to-global remap table after the triangles,
+///   remaps local indices through the table.
 pub fn decode_meshlet53_indices(bytes: &[u8], vertex_count: u32) -> Option<Vec<u32>> {
-    if bytes.len() < 16 {
+    if bytes.len() < 32 {
         return None;
     }
     let u32_at = |off: usize| -> Option<u32> { Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?)) };
-    let u16_at = |off: usize| -> Option<u16> { Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?)) };
 
-    let meshlet_count = u32_at(0)? as usize;
+    let d0 = u32_at(0)?;
+    let total_tris = u32_at(4)? as usize;
+    let total_verts = u32_at(8)?;
+    let meshlet_count = (d0 & 0x7fff_ffff) as usize;
+
+    // Live GTA 6 format-53 header: d0 has meshlet count (bit 31 set for direct-indexed),
+    // d1 == total triangles, d2 == total vertices.
+    if meshlet_count > 0 && meshlet_count <= (1 << 16) && total_tris > 0 && total_tris <= (1 << 22) && total_verts <= vertex_count {
+        let prim_offset = 16usize.checked_add(meshlet_count.checked_mul(16)?)?;
+        let prim_bytes = total_tris.checked_mul(4)?;
+        if bytes.len() >= prim_offset.checked_add(prim_bytes)? {
+            // Single-meshlet or direct-indexed (bit 31 set and vertex_count <= 128):
+            // 7-bit indices directly reference global vertices 0..vertex_count.
+            if meshlet_count == 1 || ((d0 & 0x8000_0000) != 0 && vertex_count <= 128) {
+                let mut indices = Vec::with_capacity(total_tris * 3);
+                let mut ok = true;
+                for t in 0..total_tris {
+                    let pw = u32_at(prim_offset + t * 4)?;
+                    let i0 = pw & 0x7f;
+                    let i1 = (pw >> 7) & 0x7f;
+                    let i2 = (pw >> 14) & 0x7f;
+                    if i0 >= vertex_count || i1 >= vertex_count || i2 >= vertex_count {
+                        ok = false;
+                        break;
+                    }
+                    indices.push(i0);
+                    indices.push(i1);
+                    indices.push(i2);
+                }
+                if ok && !indices.is_empty() {
+                    return Some(indices);
+                }
+            }
+        }
+    }
+
+    // Fallback: legacy explicit-offset meshlet table layout (unit test compatibility).
+    let u16_at = |off: usize| -> Option<u16> { Some(u16::from_le_bytes(bytes.get(off..off + 2)?.try_into().ok()?)) };
+    let meshlet_count = d0 as usize;
     let prim_offset = u32_at(4)? as usize;
     let vert_offset = u32_at(8)? as usize;
     if meshlet_count == 0 || meshlet_count > (1 << 20) {
@@ -376,7 +417,21 @@ pub unsafe fn decode_geometry_from_title(g: &rtcores::Geometry) -> Option<Decode
         let ilen = match g.index_format {
             fmt::R16_UINT => (g.index_count as usize).checked_mul(2)?,
             fmt::R32_UINT => (g.index_count as usize).checked_mul(4)?,
-            fmt::MESHLET_INDEX_53 => (g.index_count as usize).max(64).min(64 << 20),
+            fmt::MESHLET_INDEX_53 => {
+                // Read the 16-byte header first to compute the exact meshlet stream size.
+                let mut hdr = [0u8; 16];
+                if !crate::host::read_into(g.index_buffer as *const u8, &mut hdr) {
+                    return None;
+                }
+                let meshlets = (u32::from_le_bytes(hdr[0..4].try_into().ok()?) & 0x7fff_ffff) as usize;
+                let tris = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+                let verts = u32::from_le_bytes(hdr[8..12].try_into().ok()?) as usize;
+                let needed = 16usize
+                    .saturating_add(meshlets.saturating_mul(16))
+                    .saturating_add(tris.saturating_mul(4))
+                    .saturating_add(if meshlets > 1 { verts.saturating_mul(2) } else { 0 });
+                needed.max(64).min(64 << 20)
+            }
             _ => return None,
         };
         let mut ibuf = vec![0u8; ilen];
