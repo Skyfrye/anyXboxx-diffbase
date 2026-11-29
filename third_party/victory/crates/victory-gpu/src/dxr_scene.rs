@@ -341,11 +341,6 @@ impl DxrScene {
     /// The structure at `title_blas_va` is a pre-built one the title unpacked.
     pub fn mark_static(&mut self, title_blas_va: u64) {
         self.statics.insert(title_blas_va);
-        if let (Some(cached), Some(pool)) = (self.blases.get(&title_blas_va), self.normals.as_mut()) {
-            if let Some(block) = cached.normals.as_ref() {
-                pool.mark_prebuilt(block);
-            }
-        }
     }
 
     /// The pre-built structure at `title_blas_va` was made from `geometries`

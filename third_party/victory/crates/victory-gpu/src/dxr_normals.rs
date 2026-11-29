@@ -124,7 +124,6 @@ pub fn block_lookup(words: &[u32], geometry: u32, primitive: u32) -> u32 {
     let Some(&count) = words.first() else {
         return 0;
     };
-    let count = count & 0x7fff_ffff;
     if geometry >= count {
         return 0;
     }
@@ -296,15 +295,6 @@ impl NormalsPool {
 
     /// Writes `words` over `block` (a refit of its BLAS: the same triangles
     /// moved); false when they do not fit it.
-    /// Marks `block` as a pre-built structure's (bit 31 of its count, which
-    /// the lowering reads for the face it tells the walk).
-    pub fn mark_prebuilt(&mut self, block: &Block) {
-        let at = block.start as usize * UNIT_WORDS;
-        if let Some(&count) = self.mirror.get(at) {
-            self.write(block.start, &[count | 0x8000_0000]);
-        }
-    }
-
     pub fn rewrite(&mut self, block: &Block, words: &[u32]) -> bool {
         if words.len() > block.units as usize * UNIT_WORDS {
             return false;
