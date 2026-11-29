@@ -139,6 +139,17 @@ pub fn hit_cull_alpha() -> bool {
     hit_alpha() == 1
 }
 
+/// Whether the host writes the closest-hit lowering's TLAS headers
+/// (`VICTORY_RT_CORES_HIT=1`): the shadow traces then read which binding a
+/// walk's structure is traced in from them too.
+pub fn hit_headers() -> bool {
+    #[cfg(test)]
+    if FORCE_SWITCHES.get() {
+        return FORCE_HEADERS.get();
+    }
+    std::env::var_os("VICTORY_RT_CORES_HIT").is_some_and(|v| v == "1")
+}
+
 /// The diagnostics switches of the closest-hit lowering, for the cache key.
 pub fn hit_diag_key() -> Vec<u8> {
     let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha()];
@@ -189,6 +200,8 @@ thread_local! {
     /// this thread only (an environment variable would reach the other
     /// tests' threads).
     pub(in crate::emit) static FORCE_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With [`FORCE_SWITCHES`]: the tests' stand-in for [`hit_headers`].
+    pub(in crate::emit) static FORCE_HEADERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -297,7 +310,7 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         match active_ray_query_mode() {
-            RayQueryMode::ShadowsOnly => return self.bvh_hardware_rt(inst, dst, pointer, &ray, guard),
+            RayQueryMode::ShadowsOnly => return self.bvh_hardware_rt(inst, dst, pointer, pointer_high, &ray, guard),
             RayQueryMode::ClosestHit => {
                 if let Some(high) = pointer_high {
                     return self.bvh_hardware_rt_closest_hit(inst, dst, pointer, high, &ray, guard);
@@ -399,28 +412,60 @@ impl<'a> Lower<'a> {
     }
 
     /// Hardware DXR Tier 1.1 `RayQuery` (`TraceRayInline`) lowering for
-    /// `image_bvh64_intersect_ray` (`VICTORY_RT_CORES_TRACE=1`).
+    /// `image_bvh64_intersect_ray` (`VICTORY_RT_CORES_TRACE=1`): the shadow
+    /// traces, which ask only whether something is hit.
     ///
-    /// Binds the live host hardware TLAS via `SLOT_TLAS` root SRV (`t251, space1`).
-    /// - For a box node (`(pointer & 6) == 4`): runs `TraceRayInline` on the RT cores.
-    ///   On hit, returns `[0xFFFF_FFF8, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF]`
-    ///   (a synthetic triangle node pointer with `kind == 0`); on miss, returns
-    ///   four `0xFFFF_FFFF` sentinels so the traversal loop exits immediately.
-    /// - For a triangle node (`(pointer & 7) < 4`): runs `TraceRayInline` and returns
-    ///   `[CommittedRayT, 1.0, bary_u, bary_v]` on hit or `bvh::MISS` on miss.
+    /// - **A box node** (`(pointer & 6) == 4`, the root the walk starts at):
+    ///   one hardware trace of the ray from 0. On a hit it is kept in the
+    ///   lane's variables and three synthetic triangle pointers are returned
+    ///   (`0xFFFF_FFF8`, `..F0`, `..E8`, kind 0); on a miss four
+    ///   `0xFFFF_FFFF`, so the walk ends.
+    /// - **A triangle node**: the hit kept, `[t, 1.0, u, v]`. A second or
+    ///   third one tested (the walk turned the one before down: nearer than
+    ///   its `TMin`, the surface the ray leaves) is the next hit along the
+    ///   ray, traced from just past the last; none while the ray's extent
+    ///   ends before that (the walk took the hit).
+    ///
+    /// The trace is in the TLAS the walk is of: with the closest-hit
+    /// lowering's headers ([`hit_headers`]) the binding the root's header
+    /// names (`SLOT_TLASES`), else the largest (`SLOT_TLAS`). It was the
+    /// largest for every walk, from 0 at every test (the box and the
+    /// triangle each traced), and a hit turned down ended the ray lit.
     fn bvh_hardware_rt(
         &mut self,
         inst: &Inst,
         dst: u8,
         pointer: V,
+        pointer_high: Option<V>,
         ray: &Ray,
         guard: Option<V>,
     ) -> Result<(), Why> {
-        let tlas = self.s.root_rtas_handle(SLOT_TLAS);
+        let by_header = pointer_high.filter(|_| hit_headers());
+        let mut handles: Vec<V> = Vec::new();
+        if by_header.is_some() {
+            handles.extend(SLOT_TLASES.map(|slot| self.s.root_rtas_handle(slot)));
+        }
+        handles.push(self.s.root_rtas_handle(SLOT_TLAS));
+        let largest = (handles.len() - 1) as u32;
         let zero = self.s.m.i32(0);
+        // The header of the structure the box would be the root of, as the
+        // closest-hit lowering looks it up (before the branches).
+        let header = by_header.map(|high| {
+            let c = self.cur;
+            let (k3c, k7c, k29c, k64c) = (self.s.m.i32(3), self.s.m.i32(!7), self.s.m.i32(29), self.s.m.i32(64));
+            let node_lo = self.s.m.bin(c, Bin::And, pointer, k7c);
+            let node_lo = self.s.m.bin(c, Bin::Shl, node_lo, k3c);
+            let carry = self.s.m.bin(c, Bin::LShr, pointer, k29c);
+            let node_hi = self.s.m.bin(c, Bin::Shl, high, k3c);
+            let node_hi = self.s.m.bin(c, Bin::Or, node_hi, carry);
+            let header_lo = self.s.m.bin(c, Bin::Sub, node_lo, k64c);
+            self.bvh_memory(header_lo, node_hi, guard)
+        });
         let gate = self.begin_guarded(guard);
         let head = self.cur;
 
+        let i32t = self.s.t.i32;
+        let f32t = self.s.t.f32;
         let k0 = self.s.m.i32(0);
         let k1 = self.s.m.i32(1);
         let k4 = self.s.m.i32(4);
@@ -430,74 +475,118 @@ impl<'a> Lower<'a> {
         let f0 = self.s.m.f32(0.0f32.to_bits());
         let f1_bits = self.s.m.i32(1.0f32.to_bits());
         let invalid = self.s.m.i32(0xffff_ffff);
-        let synth_tri = self.s.m.i32(0xffff_fff8);
+        let synth = [0xffff_fff8u32, 0xffff_fff0, 0xffff_ffe8].map(|p| self.s.m.i32(p));
         let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        let largest_k = self.s.m.i32(largest);
+
+        // The lane's hit kept between the tests of one ray.
+        let pending_var = self.s.m.private_global("rt_shadow_pending", k0);
+        let t_var = self.s.m.private_global("rt_shadow_t", k0);
+        let u_var = self.s.m.private_global("rt_shadow_u", k0);
+        let v_var = self.s.m.private_global("rt_shadow_v", k0);
+        let bind_var = self.s.m.private_global("rt_shadow_binding", largest_k);
 
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_tri = self.s.m.cmp(head, pred::IULT, kind, k4);
-        let do_trace = self.s.m.bin(head, Bin::Or, is_box, is_tri);
-
-        let trace_blk = self.s.m.new_block();
-        let loop_hdr = self.s.m.new_block();
-        let after_trace = self.s.m.new_block();
-        let join = self.s.m.new_block();
-
-        self.s.m.terminate(head, Term::CondBr(do_trace, trace_blk, join));
-
-        // Execute hardware RayQuery on RT cores.
-        let q = self.s.allocate_ray_query(
-            trace_blk,
-            ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES,
-        );
-        self.s.ray_query_trace_ray_inline(
-            trace_blk,
-            q,
-            tlas,
-            k0,
-            mask,
-            RayDesc {
-                origin: ray.origin,
-                t_min: f0,
-                direction: ray.direction,
-                t_max: ray.extent,
-            },
-        );
-        self.s.m.terminate(trace_blk, Term::Br(loop_hdr));
-
-        let cont = self.s.ray_query_proceed(loop_hdr, q);
-        self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
-
-        let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
-        let hit = self.s.m.cmp(after_trace, pred::EQ, status, k1);
-
-        let ray_t_f = self.s.ray_query_state_f32(after_trace, rq_op::COMMITTED_RAY_T, q);
-        let bary_u_f = self.s.ray_query_barycentric(after_trace, q, 0);
-        let bary_v_f = self.s.ray_query_barycentric(after_trace, q, 1);
-        let i32t = self.s.t.i32;
-        let ray_t = self.s.m.cast(after_trace, Cast::Bitcast, ray_t_f, i32t);
-        let bary_u = self.s.m.cast(after_trace, Cast::Bitcast, bary_u_f, i32t);
-        let bary_v = self.s.m.cast(after_trace, Cast::Bitcast, bary_v_f, i32t);
-
-        // Box result: [synth_tri if hit else invalid, invalid, invalid, invalid]
-        let box0 = self.s.m.select(after_trace, hit, synth_tri, invalid);
-        let box_res = [box0, invalid, invalid, invalid];
-
-        // Triangle result: [ray_t, 1.0, bary_u, bary_v] if hit else bvh::MISS
-        let tri_hit = [ray_t, f1_bits, bary_u, bary_v];
-        let mut out_trace = [zero; 4];
-        for k in 0..4 {
-            let tri_k = self.s.m.select(after_trace, hit, tri_hit[k], miss[k]);
-            out_trace[k] = self.s.m.select(after_trace, is_box, box_res[k], tri_k);
+        // A ray D3D12 defines a trace for (the console's walk just misses
+        // any other): origin and direction finite, a direction, an extent
+        // above 0 and finite.
+        let inf = self.s.m.f32(f32::INFINITY.to_bits());
+        let mut fine = self.s.m.cmp(head, pred::OGT, ray.extent, f0);
+        let bounded = self.s.m.cmp(head, pred::OLT, ray.extent, inf);
+        fine = self.s.m.bin(head, Bin::And, fine, bounded);
+        let mut length = f0;
+        self.cur = head;
+        for (n, &x) in ray.origin.iter().chain(ray.direction.iter()).enumerate() {
+            let size = self.unary(6, x);
+            let finite = self.s.m.cmp(head, pred::OLT, size, inf);
+            fine = self.s.m.bin(head, Bin::And, fine, finite);
+            if n >= 3 {
+                length = self.s.m.bin(head, Bin::Add, length, size);
+            }
         }
-        self.s.m.terminate(after_trace, Term::Br(join));
+        let some = self.s.m.cmp(head, pred::OGT, length, f0);
+        let fine = self.s.m.bin(head, Bin::And, fine, some);
+
+        let box_blk = self.s.m.new_block();
+        let not_box = self.s.m.new_block();
+        let tri_blk = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(head, Term::CondBr(is_box, box_blk, not_box));
+        self.s.m.terminate(not_box, Term::CondBr(is_tri, tri_blk, join));
+        let mut outs: Vec<(usize, [V; 4])> = vec![(not_box, miss)];
+
+        // The box: the binding of its structure, and the ray's first hit.
+        self.cur = box_blk;
+        let binding = match header {
+            Some((handle, byte, _)) => {
+                let words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 16);
+                let c = self.cur;
+                let mark = self.s.m.i32(RT_HITS_TLAS_MARK);
+                let marked = self.s.m.cmp(c, pred::EQ, words[2], mark);
+                let named = self.s.m.bin(c, Bin::Sub, words[5], k1);
+                let bindings = self.s.m.i32(SLOT_TLASES.len() as u32);
+                let bound = self.s.m.cmp(c, pred::IULT, named, bindings);
+                let ours = self.s.m.bin(c, Bin::And, marked, bound);
+                self.s.m.select(c, ours, named, largest_k)
+            }
+            None => largest_k,
+        };
+        let box_end = self.cur;
+        self.s.m.store(box_end, bind_var, binding);
+        self.s.m.store(box_end, pending_var, k0);
+        let box_trace = self.s.m.new_block();
+        self.s.m.terminate(box_end, Term::CondBr(fine, box_trace, join));
+        outs.push((box_end, [invalid; 4]));
+        let (after, hit, found) = self.shadow_trace(box_trace, &handles, binding, mask, ray, f0);
+        let pending = self.s.m.select(after, hit, k1, k0);
+        self.s.m.store(after, pending_var, pending);
+        self.s.m.store(after, t_var, found[0]);
+        self.s.m.store(after, u_var, found[1]);
+        self.s.m.store(after, v_var, found[2]);
+        let children: [V; 4] = std::array::from_fn(|n| match synth.get(n) {
+            Some(&p) => self.s.m.select(after, hit, p, invalid),
+            None => invalid,
+        });
+        self.s.m.terminate(after, Term::Br(join));
+        outs.push((after, children));
+
+        // A triangle: the hit kept, or the next one along the ray.
+        let was_pending = self.s.m.load(tri_blk, pending_var);
+        let kept = [t_var, u_var, v_var].map(|var| self.s.m.load(tri_blk, var));
+        self.s.m.store(tri_blk, pending_var, k0);
+        let is_pending = self.s.m.cmp(tri_blk, pred::EQ, was_pending, k1);
+        let more = self.s.m.new_block();
+        self.s.m.terminate(tri_blk, Term::CondBr(is_pending, join, more));
+        outs.push((tri_blk, [kept[0], f1_bits, kept[1], kept[2]]));
+        // (Past the last by 1/4096 of the distance and 0.1 mm: the layers of
+        // one surface.)
+        let last = self.s.m.cast(more, Cast::Bitcast, kept[0], f32t);
+        let grow = self.s.m.f32((1.0f32 + 1.0 / 4096.0).to_bits());
+        let nudge = self.s.m.f32(1.0e-4f32.to_bits());
+        let past = self.s.m.bin(more, Bin::Mul, last, grow);
+        let past = self.s.m.bin(more, Bin::Add, past, nudge);
+        let left = self.s.m.cmp(more, pred::OLT, past, ray.extent);
+        let can = self.s.m.bin(more, Bin::And, left, fine);
+        let again = self.s.m.load(more, bind_var);
+        let more_trace = self.s.m.new_block();
+        self.s.m.terminate(more, Term::CondBr(can, more_trace, join));
+        outs.push((more, miss));
+        let (after2, hit2, found2) = self.shadow_trace(more_trace, &handles, again, mask, ray, past);
+        let next_t = self.s.m.select(after2, hit2, found2[0], kept[0]);
+        self.s.m.store(after2, t_var, next_t);
+        let tri_hit = [found2[0], f1_bits, found2[1], found2[2]];
+        let tri_out: [V; 4] = std::array::from_fn(|n| self.s.m.select(after2, hit2, tri_hit[n], miss[n]));
+        self.s.m.terminate(after2, Term::Br(join));
+        outs.push((after2, tri_out));
 
         self.cur = join;
         let mut results = Vec::with_capacity(4);
-        for k in 0..4 {
+        for n in 0..4 {
             let phi = self.s.m.phi(join, i32t);
-            self.s.m.set_phi(phi, vec![(out_trace[k], after_trace), (miss[k], head)]);
+            self.s.m.set_phi(phi, outs.iter().map(|(blk, v)| (v[n], *blk)).collect());
             results.push((phi, zero));
         }
         let results = self.end_guarded(gate, &results);
@@ -505,6 +594,59 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
         Ok(())
+    }
+
+    /// One hardware trace of `ray` from `t_min`, begun in `from`, in the TLAS
+    /// of `handles` that `binding` picks (the last: any other value). The
+    /// block it ends in, whether it hit, and the hit's `[t, u, v]` as bits.
+    fn shadow_trace(
+        &mut self,
+        from: usize,
+        handles: &[V],
+        binding: V,
+        mask: V,
+        ray: &Ray,
+        t_min: V,
+    ) -> (usize, V, [V; 3]) {
+        let i32t = self.s.t.i32;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let q = self.s.allocate_ray_query(from, ray_flags::FORCE_OPAQUE | ray_flags::SKIP_PROCEDURAL_PRIMITIVES);
+        let loop_hdr = self.s.m.new_block();
+        let after = self.s.m.new_block();
+        let traced: Vec<usize> = handles.iter().map(|_| self.s.m.new_block()).collect();
+        let mut at = from;
+        for n in 0..traced.len() {
+            if n + 1 == traced.len() {
+                self.s.m.terminate(at, Term::Br(traced[n]));
+            } else {
+                let kn = self.s.m.i32(n as u32);
+                let is_n = self.s.m.cmp(at, pred::EQ, binding, kn);
+                let next = self.s.m.new_block();
+                self.s.m.terminate(at, Term::CondBr(is_n, traced[n], next));
+                at = next;
+            }
+        }
+        for (n, &blk) in traced.iter().enumerate() {
+            self.s.ray_query_trace_ray_inline(
+                blk,
+                q,
+                handles[n],
+                k0,
+                mask,
+                RayDesc { origin: ray.origin, t_min, direction: ray.direction, t_max: ray.extent },
+            );
+            self.s.m.terminate(blk, Term::Br(loop_hdr));
+        }
+        let cont = self.s.ray_query_proceed(loop_hdr, q);
+        self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after));
+        let status = self.s.ray_query_state_i32(after, rq_op::COMMITTED_STATUS, q);
+        let hit = self.s.m.cmp(after, pred::EQ, status, k1);
+        let t = self.s.ray_query_state_f32(after, rq_op::COMMITTED_RAY_T, q);
+        let u = self.s.ray_query_barycentric(after, q, 0);
+        let v = self.s.ray_query_barycentric(after, q, 1);
+        let bits = [t, u, v].map(|x| self.s.m.cast(after, Cast::Bitcast, x, i32t));
+        (after, hit, bits)
     }
 
     /// 2-hop closest-hit hardware DXR Tier 1.1 `RayQuery` lowering for

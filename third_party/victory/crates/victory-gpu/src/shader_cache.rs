@@ -197,6 +197,14 @@ fn key(container: &[u8]) -> [u8; 32] {
         if shadow && trace_masks() {
             salt.extend_from_slice(b"rt trace masks;");
         }
+        // The shadow traces' lowering, with the translator's own build (as
+        // the closest-hit ones below: an earlier build's entry would hide a
+        // change of it), and whether it reads the TLAS headers.
+        if shadow {
+            salt.extend_from_slice(b"rt shadow trace 2;");
+            salt.extend_from_slice(SOURCE.as_bytes());
+            salt.push(u8::from(victory_shader::emit::hit_headers()));
+        }
         // The reflection and GI traces' closest-hit lowering (`VICTORY_RT_CORES_HIT=1`).
         if !shadow && crate::rtcores::closest_hit() && closest_hit_program(container) {
             // With the translator's own build: an entry of an earlier build

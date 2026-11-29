@@ -404,18 +404,24 @@ impl DxrContext {
         instances: &[Instance],
         flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     ) -> windows::core::Result<(AccelerationStructure, ID3D12Resource, ID3D12Resource)> {
-        let (as_buf, scratch, inst) = self.build_tlas_from(list, instances, flags, None)?;
+        let (as_buf, scratch, inst) = self.build_tlas_from(list, instances, flags, None, None, false)?;
         Ok((as_buf, scratch, inst.expect("an instance buffer of its own")))
     }
 
     /// [`DxrContext::build_tlas`], the instance descriptions in `uploads`
-    /// when given (then no buffer of their own is returned).
+    /// when given (then no buffer of their own is returned), built over
+    /// `into` when it has the room (the same buffer and address again: every
+    /// list that names it, recorded before this build or after, traces what
+    /// was built last when it runs); else in a new buffer, with room to grow
+    /// if `roomy`.
     pub fn build_tlas_from(
         &self,
         list: &ID3D12GraphicsCommandList,
         instances: &[Instance],
         flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
         uploads: Option<&mut UploadArena>,
+        into: Option<&AccelerationStructure>,
+        roomy: bool,
     ) -> windows::core::Result<(AccelerationStructure, ID3D12Resource, Option<ID3D12Resource>)> {
         let list4: ID3D12GraphicsCommandList4 = list.cast()?;
         let raw: Vec<RawInstanceDesc> = instances
@@ -457,13 +463,23 @@ impl DxrContext {
             self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
         }
 
-        let dest = self.create_as_buffer(
-            prebuild.ResultDataMaxSizeInBytes,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )?;
+        let (dest, dest_va, dest_size) = match into.filter(|a| a.size >= prebuild.ResultDataMaxSizeInBytes) {
+            Some(a) => (a.buffer.clone(), a.gpu_va, a.size),
+            None => {
+                // (Half as much again: the title's instance counts move from
+                // frame to frame.)
+                let size = if roomy {
+                    (prebuild.ResultDataMaxSizeInBytes + prebuild.ResultDataMaxSizeInBytes / 2 + 0xffff) & !0xffff
+                } else {
+                    prebuild.ResultDataMaxSizeInBytes
+                };
+                let dest = self.create_as_buffer(size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+                // SAFETY: a valid buffer.
+                let va = unsafe { dest.GetGPUVirtualAddress() };
+                (dest, va, size)
+            }
+        };
         let (scratch, scratch_va) = self.scratch(prebuild.ScratchDataSizeInBytes)?;
-        // SAFETY: a valid buffer.
-        let dest_va = unsafe { dest.GetGPUVirtualAddress() };
 
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: dest_va,
@@ -490,7 +506,7 @@ impl DxrContext {
             AccelerationStructure {
                 buffer: dest,
                 gpu_va: dest_va,
-                size: prebuild.ResultDataMaxSizeInBytes,
+                size: dest_size,
                 update_scratch: prebuild.UpdateScratchDataSizeInBytes,
             },
             scratch,

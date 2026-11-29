@@ -109,6 +109,13 @@ fn transform_sane(t: &[f32; 12]) -> bool {
     t.iter().all(|c| c.is_finite() && c.abs() <= 1.0e7)
 }
 
+/// Whether a top level is built over its last build
+/// (`VICTORY_RT_TLAS_IN_PLACE`, on unless `=0`).
+fn tlas_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TLAS_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
 fn blas_keep_frames() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("VICTORY_RT_BLAS_KEEP_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
@@ -611,11 +618,28 @@ impl DxrScene {
         // (Only for the closest-hit lowering: otherwise title memory is left
         // alone, as before.) Node `n` is the host's instance `n`, which is the
         // title's instance `n` with `instance_order`.
+        // Built over the top level's last build when it has the room
+        // (`VICTORY_RT_TLAS_IN_PLACE=0`: a new buffer every build, as before).
+        // The lists bind a TLAS by address when they are recorded, and the
+        // instance nodes in title memory are written here, now: a list
+        // recorded before this build and run after it traced the build
+        // before with this one's nodes (another instance's material and
+        // transform for a frame, where the instances had changed). Over the
+        // same buffer, what a list traces when it runs and the nodes it reads
+        // are both the last build's.
+        let before = self.tlases.get(&title_tlas_va).filter(|_| tlas_in_place()).map(|t| AccelerationStructure {
+            buffer: t.as_buf.buffer.clone(),
+            gpu_va: t.as_buf.gpu_va,
+            size: t.as_buf.size,
+            update_scratch: t.as_buf.update_scratch,
+        });
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
             Some(&mut self.uploads),
+            before.as_ref(),
+            tlas_in_place(),
         )?;
         let frame = crate::frame::current();
         let host_va = as_buf.gpu_va;

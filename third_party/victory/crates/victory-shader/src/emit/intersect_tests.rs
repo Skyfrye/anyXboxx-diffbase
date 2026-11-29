@@ -689,6 +689,28 @@ fn the_closest_hit_lowering_validates_and_binds_the_hit_window() {
     assert!(!shader.root_uavs.contains(&super::SLOT_RT_HITS), "the 32-bit form is emulated");
 }
 
+/// The shadow traces' hardware lowering lowers and validates, with the
+/// largest TLAS alone and with the bindings the TLAS headers name.
+#[test]
+fn the_shadow_lowering_validates_with_and_without_the_headers() {
+    use super::lower::intersect::{FORCE_HEADERS, FORCE_SWITCHES, RayQueryMode, ray_query_mode};
+    FORCE_SWITCHES.set(true);
+    ray_query_mode(RayQueryMode::ShadowsOnly);
+    let plain = build(true, WHOLE);
+    let narrow = build(false, WHOLE);
+    FORCE_HEADERS.set(true);
+    let by_header = build(true, WHOLE);
+    FORCE_HEADERS.set(false);
+    FORCE_SWITCHES.set(false);
+    let (shader, _) = plain.expect("the 64-bit form lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS), "binds the largest TLAS");
+    assert!(!shader.root_srvs.contains(&super::SLOT_TLASES[0]), "no bindings without the headers");
+    let (shader, _) = narrow.expect("the 32-bit form lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS));
+    let (shader, _) = by_header.expect("lowers with the headers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS) && shader.root_srvs.contains(&super::SLOT_TLASES[3]));
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
