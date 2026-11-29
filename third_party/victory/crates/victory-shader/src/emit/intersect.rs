@@ -117,19 +117,31 @@ pub fn hit_tmax() -> Option<f32> {
     std::env::var("VICTORY_RT_CORES_HIT_TMAX").ok().and_then(|v| v.parse().ok())
 }
 
+/// How the closest-hit traces take geometry that is not opaque
+/// (`VICTORY_RT_CORES_HIT_CULL_ALPHA`):
+/// - `2` (default): as the console does. The hardware hands such a hit to
+///   the walk as not opaque, the title's own alpha test takes it or turns it
+///   down, and a hit turned down is traced on past (glass, leaves, fences).
+/// - `1`: passed by (missing from reflections and indirect light; light came
+///   in through them).
+/// - `0`: taken whole as opaque (a leaf card's cut-out parts shaded black).
+pub fn hit_alpha() -> u8 {
+    match std::env::var("VICTORY_RT_CORES_HIT_CULL_ALPHA").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
+    }
+}
+
 /// Whether the closest-hit traces pass by geometry that is not opaque
-/// (`VICTORY_RT_CORES_HIT_CULL_ALPHA`, on unless `=0`). The hardware trace
-/// answers opaque hits only: a leaf card taken whole, its cut-out parts
-/// shaded, came back black in reflections; the title's own alpha test would
-/// need a trace that goes on past a rejected hit. Passed by, foliage is
-/// missing from reflections and indirect light instead.
+/// ([`hit_alpha`] 1).
 pub fn hit_cull_alpha() -> bool {
-    std::env::var_os("VICTORY_RT_CORES_HIT_CULL_ALPHA").is_none_or(|v| v != "0")
+    hit_alpha() == 1
 }
 
 /// The diagnostics switches of the closest-hit lowering, for the cache key.
 pub fn hit_diag_key() -> Vec<u8> {
-    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), u8::from(hit_cull_alpha())];
+    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha()];
     k.extend_from_slice(&hit_tmax().unwrap_or(-1.0).to_le_bytes());
     k
 }
@@ -708,7 +720,12 @@ impl<'a> Lower<'a> {
         self.s.m.store(tlas_blk, slot_var, new_slot);
         let new_byte = self.s.m.bin(tlas_blk, Bin::Shl, new_slot, k6);
         let first = if hit_first() { ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH } else { 0 };
-        let opacity = if hit_cull_alpha() { ray_flags::CULL_NON_OPAQUE } else { ray_flags::FORCE_OPAQUE };
+        let alpha = hit_alpha();
+        let opacity = match alpha {
+            0 => ray_flags::FORCE_OPAQUE,
+            1 => ray_flags::CULL_NON_OPAQUE,
+            _ => 0,
+        };
         let q = self.s.allocate_ray_query(tlas_blk, opacity | ray_flags::SKIP_PROCEDURAL_PRIMITIVES | first);
         let program_mask = k(self, u32::from(RAY_QUERY_MASK.get()));
         // A hit at the extent itself is one the walk already committed (it
@@ -755,6 +772,10 @@ impl<'a> Lower<'a> {
             let over = self.s.m.cmp(tlas_blk, pred::OGE, t_min, t_max);
             self.s.m.select(tlas_blk, over, t_max, t_min)
         };
+        // The not-opaque hit taken last (its `t`): none yet.
+        let cand_var = self.s.m.private_global("rt_hits_cand_t", k0);
+        let none_t = k(self, (-1.0f32).to_bits());
+        self.s.m.store(tlas_blk, cand_var, none_t);
         // A new ray: nothing turned down yet.
         self.s.m.store(tlas_blk, key_var, key);
         let kept_t = self.s.m.select(tlas_blk, again, last_t, k0);
@@ -786,7 +807,16 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(blk, Term::Br(loop_hdr));
         }
         let cont = self.s.ray_query_proceed(loop_hdr, q);
-        self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
+        // A not-opaque candidate (only with `hit_alpha` 2): taken, its `t`
+        // noted; a nearer hit found after it replaces it. The walk's own
+        // alpha test decides on it.
+        let cand_blk = self.s.m.new_block();
+        self.s.m.terminate(loop_hdr, Term::CondBr(cont, cand_blk, after_trace));
+        let cand_t = self.s.ray_query_state_f32(cand_blk, 199, q);
+        let cand_bits = self.s.m.cast(cand_blk, Cast::Bitcast, cand_t, i32t);
+        self.s.ray_query_commit_non_opaque(cand_blk, q);
+        self.s.m.store(cand_blk, cand_var, cand_bits);
+        self.s.m.terminate(cand_blk, Term::Br(loop_hdr));
         let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
         let hit = self.s.m.cmp(after_trace, pred::EQ, status, k1);
         let hit = if hit_discard() { self.s.m.cmp(after_trace, pred::EQ, k0, k1) } else { hit };
@@ -811,8 +841,12 @@ impl<'a> Lower<'a> {
         // Dword 12: the geometry above bit 8, opaque (bit 0): the hardware
         // trace took the hit as opaque, so the walk must not run its
         // alpha test on it (a rejection there has no next hit to go on to).
+        // (Not opaque: the committed hit is the candidate taken last.)
+        let taken_t = self.s.m.load(b, cand_var);
+        let not_opaque = self.s.m.cmp(b, pred::EQ, taken_t, ray_t_bits);
+        let opaque_bit = self.s.m.select(b, not_opaque, k0, k1);
         let geom_shifted = self.s.m.bin(b, Bin::Shl, geom_idx, k8);
-        let geom_shifted = self.s.m.bin(b, Bin::Or, geom_shifted, k1);
+        let geom_shifted = self.s.m.bin(b, Bin::Or, geom_shifted, opaque_bit);
         // The hit, should the walk turn it down: traced on from past it.
         self.s.m.store(b, last_var, ray_t_bits);
         let o36 = at_from(self, b, new_byte, 36);

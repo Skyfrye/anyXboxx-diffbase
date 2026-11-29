@@ -833,7 +833,13 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
         // candidate. And front-counterclockwise (0x02) cleared: the hardware
         // took it already in the face it reports (the walk's sign), so the
         // walk taking it again turned the faces of such instances round.
-        let flags = ((inst.hit_flags >> 24) & !0x0a) | 0x04;
+        // With the title's alpha test (`hit_alpha` 2) the instance's own
+        // opacity flags stay: the hardware took them as the title set them.
+        let flags = if victory_shader::emit::hit_alpha() == 2 {
+            (inst.hit_flags >> 24) & !0x02
+        } else {
+            ((inst.hit_flags >> 24) & !0x0a) | 0x04
+        };
         node[13] = (inst.hit_flags & 0x00ff_ffff) | flags << 24;
         node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
         node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8

@@ -127,7 +127,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::intersect::{RayQueryMode, bvh_miss, hardware_rt_trace, hit_cull_alpha, hit_diag_key, hit_discard, hit_first, hit_tmax, hit_traces, ray_query_here, ray_query_mask, ray_query_mode, ray_query_switches, set_host_ray_query};
+pub use lower::intersect::{RayQueryMode, bvh_miss, hardware_rt_trace, hit_alpha, hit_cull_alpha, hit_diag_key, hit_discard, hit_first, hit_tmax, hit_traces, ray_query_here, ray_query_mask, ray_query_mode, ray_query_switches, set_host_ray_query};
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
