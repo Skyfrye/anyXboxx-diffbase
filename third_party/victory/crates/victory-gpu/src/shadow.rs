@@ -48,6 +48,14 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Counted up whenever `copied` or `ranged` change in a way that may
+    /// make a range that was as it was stale again (a refresh's copy, the
+    /// merge under shader writes), under `copied`'s lock, after the change:
+    /// [`Shadow::clean`] holds only while it is the same.
+    version: AtomicU64,
+    /// The last range [`Shadow::nothing_new`] found as it was, with
+    /// `VICTORY_REFRESH_FAST` ([`Clean`]).
+    clean: Mutex<Clean>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Whether all of it is write-combined title memory
@@ -4069,6 +4077,8 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            version: AtomicU64::new(0),
+            clean: Mutex::new(Clean::NONE),
             watched: AtomicU8::new(0),
             wc: AtomicU8::new(0),
             pending: Mutex::default(),
@@ -4786,6 +4796,9 @@ impl Shadow {
                         *at = now;
                     }
                 }
+                // (A page's note may go down here: what was found as it was
+                // is to be looked at again.)
+                self.version.fetch_add(1, Ordering::Release);
             }
             under_ns(4, t);
             if over.into_inner() {
@@ -5046,6 +5059,56 @@ impl Shadow {
         same
     }
 
+    /// [`Shadow::nothing_new`], and with `VICTORY_REFRESH_FAST` the range
+    /// noted as found as it was ([`Shadow::clean`]) when it is.
+    pub(crate) fn nothing_new_noted(&self, address: usize, len: usize) -> bool {
+        if !refresh_fast() {
+            return self.nothing_new(address, len);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        // Read before the look: a note or a change of the copy's that the
+        // look does not see changes them (both count up after the change).
+        let version = self.version.load(Ordering::Acquire);
+        let epochs = if from < to { crate::watch::note_epochs(from, to) } else { None };
+        let same = self.nothing_new(address, len);
+        if same && let Some(epochs) = epochs {
+            *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = Clean { from, to, version, epochs };
+        }
+        same
+    }
+
+    /// Whether `[address, address + len)` is known to be as it was without
+    /// the look of [`Shadow::nothing_new`] (`VICTORY_REFRESH_FAST`): it lies
+    /// in the range that look last found as it was, the copy's notes of what
+    /// it took have not changed since ([`Shadow::version`]), no page of that
+    /// range was noted written since (`crate::watch::note_epochs`), and what
+    /// was written there is known now without asking (`known`). Then the
+    /// look would find the same: its inputs are those it had, but the
+    /// standing asking, which found nothing new there. `false` says nothing
+    /// (the look decides).
+    pub(crate) fn clean(&self, address: usize, len: usize, known: &crate::watch::Known) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            || crate::watch::refreshes_all(crate::watch::ALL_COPIES)
+            || self.pending_now.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let c = *self.clean.lock().unwrap_or_else(|e| e.into_inner());
+        if c.from > from || to > c.to || c.version != self.version.load(Ordering::Acquire) {
+            return false;
+        }
+        crate::watch::note_epochs(c.from, c.to) == Some(c.epochs) && known.known(from, to)
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
@@ -5059,7 +5122,11 @@ impl Shadow {
         // Diagnostic (`VICTORY_REFRESH_ALL`): taken whole, and sent up
         // whole if the copy is in the card's memory, whatever was written.
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED && !crate::watch::refreshes_all(crate::watch::ALL_COPIES) {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            REFRESH_ASKS[0].fetch_add(1, Ordering::Relaxed);
+            REFRESH_ASKS[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -5220,6 +5287,10 @@ impl Shadow {
                 ranged[1] = (from, to, now);
             }
         }
+        // `ranged` may hold another range now: what was found as it was is
+        // looked at again (`copied` is still held).
+        self.version.fetch_add(1, Ordering::Release);
+        drop(copied);
         bytes
     }
 
@@ -7476,4 +7547,47 @@ mod exact_costs {
         assert!(placed_us * 10.0 < before, "placed {placed_us:.1} us against {before:.1} us before");
         assert!(new_ask * 4.0 < old_ask, "an asking {new_ask:.2} us against {old_ask:.2} us before");
     }
+}
+
+/// A range of a copy that [`Shadow::nothing_new`] found as it was: the copy's
+/// [`Shadow::version`] and the range's `crate::watch::note_epochs` read
+/// before that look.
+#[derive(Clone, Copy)]
+struct Clean {
+    from: usize,
+    to: usize,
+    version: u64,
+    epochs: u64,
+}
+
+impl Clean {
+    const NONE: Clean = Clean { from: usize::MAX, to: 0, version: u64::MAX, epochs: 0 };
+}
+
+/// Whether refreshes known to copy nothing are told so by what the last
+/// look found ([`Shadow::clean`]), before any lock of the journal's or the
+/// copy's (`VICTORY_REFRESH_FAST=0`: every one looked at whole, as before).
+pub(crate) fn refresh_fast() -> bool {
+    #[cfg(test)]
+    match REFRESH_FAST_TEST.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_none_or(|v| v != "0"))
+}
+
+/// Tests: 1 off, 2 on, 0 as the environment says.
+#[cfg(test)]
+pub(crate) static REFRESH_FAST_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// Since the last frame-rate line: the refreshes' askings of what was
+/// written ([`Shadow::update`], `crate::watch::writes`), and their
+/// nanoseconds, all threads.
+static REFRESH_ASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`REFRESH_ASKS`], taken: askings, nanoseconds.
+pub(crate) fn refresh_asks() -> (u64, u64) {
+    (REFRESH_ASKS[0].swap(0, Ordering::Relaxed), REFRESH_ASKS[1].swap(0, Ordering::Relaxed))
 }

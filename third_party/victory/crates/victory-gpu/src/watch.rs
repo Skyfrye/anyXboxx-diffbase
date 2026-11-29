@@ -69,6 +69,8 @@ impl Shard {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
+        // After the note, under the lock that holds it ([`note_epochs`]).
+        NOTE_EPOCHS[epoch_of(page)].fetch_add(1, std::sync::atomic::Ordering::Release);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -92,6 +94,62 @@ impl Shard {
             Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
             None => WHOLE,
         }
+    }
+}
+
+/// Pages to a bucket of [`NOTE_EPOCHS`]: 2 MiB.
+const EPOCH_SHIFT: u32 = 5;
+/// The buckets of [`NOTE_EPOCHS`] (a power of two; further pages share them).
+const EPOCHS: usize = 4096;
+
+/// Per bucket of pages, how many notes went into the journal there
+/// ([`Shard::note`], the one place a note is made or changed): counted up
+/// after the note, while its holder still holds it. A sum of the buckets of
+/// a range that is the same at two moments says no note of a page of the
+/// range was made between them (the counts only grow); one that differs
+/// may be another range's that shares a bucket. Read by the refreshes'
+/// fast path (`VICTORY_REFRESH_FAST`, `crate::shadow`).
+static NOTE_EPOCHS: [std::sync::atomic::AtomicU64; EPOCHS] = [const { std::sync::atomic::AtomicU64::new(0) }; EPOCHS];
+
+fn epoch_of(page: usize) -> usize {
+    (page >> EPOCH_SHIFT) & (EPOCHS - 1)
+}
+
+/// The most buckets [`note_epochs`] sums; a longer range has no sum.
+const EPOCHS_SUMMED: usize = 64;
+
+/// The sum of [`NOTE_EPOCHS`] over the buckets of title memory
+/// `[start, end)`, or `None` if they are more than [`EPOCHS_SUMMED`].
+/// Equal sums before and after say no page of the range was noted in
+/// between.
+pub(crate) fn note_epochs(start: usize, end: usize) -> Option<u64> {
+    if start >= end {
+        return Some(0);
+    }
+    let (a, b) = ((start / PAGE) >> EPOCH_SHIFT, ((end - 1) / PAGE) >> EPOCH_SHIFT);
+    if b - a >= EPOCHS_SUMMED {
+        return None;
+    }
+    Some((a..=b).map(|bucket| NOTE_EPOCHS[bucket & (EPOCHS - 1)].load(std::sync::atomic::Ordering::Acquire)).sum())
+}
+
+/// The journal held shared for many quick looks ([`Known::known`]) in one
+/// round trip of its lock. Nothing else of ours is to be locked while it is
+/// held but locks taken after the journal everywhere (a copy's `copied` is
+/// taken before it: never inside).
+pub(crate) struct Known(std::sync::RwLockReadGuard<'static, Journal>);
+
+/// [`Known`]: the journal, shared.
+pub(crate) fn known() -> Known {
+    Known(journal())
+}
+
+impl Known {
+    /// Whether a refresh of `[start, end)` would know what was written
+    /// there without asking, as [`nothing_new`] decides it: its blocks
+    /// known by their bits, or the standing asking holds it.
+    pub(crate) fn known(&self, start: usize, end: usize) -> bool {
+        published(start, end) || self.0.ahead.holds(start / PAGE, end.div_ceil(PAGE))
     }
 }
 
