@@ -82,7 +82,7 @@ pub const RT_HITS_COUNTER: u32 = RT_HITS_FIRST_SLOT * 64 + 56;
 pub const RT_HITS_STEPS: u32 = 256;
 /// The hardware traces a lane may make in one invocation (the reflection
 /// trace has 7 walks).
-pub const RT_HITS_TRACES: u32 = 32;
+pub const RT_HITS_TRACES: u32 = 8;
 /// TLAS header dword 2 as the host writes it for the closest-hit lowering:
 /// the lowering traces from a TLAS root only under a header with it.
 pub const RT_HITS_TLAS_MARK: u32 = 0x5254_4853;

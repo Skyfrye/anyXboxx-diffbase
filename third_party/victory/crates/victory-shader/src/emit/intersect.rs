@@ -185,7 +185,10 @@ pub fn hit_face() -> u8 {
         // With each walk site's own key the hardware's face clears the door's
         // blot (rec-dock3) but still blinks 25-28% of still frames, the whole
         // picture darkening at times (pw93, pw94); front stays at 2% (pf95).
-        Ok("mixed") if hit_normals() => 4,
+        // Mixed (default with real normals, 2026-11-29 afternoon): the door
+        // clean AND 2% (pm96, rec-dock5); its earlier crashes (pj79/pj80) were
+        // the pool's early retire and the driver state of that morning.
+        _ if hit_normals() => 4,
         _ => 1,
     }
 }
