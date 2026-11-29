@@ -1032,6 +1032,10 @@ impl State {
         #[cfg(windows)]
         if let Some(scene) = self.scene.as_ref() {
             let (all, statics, evicted) = scene.blas_bytes();
+            let (alive, held, unbound) = scene.tlas_bindings();
+            tracing::info!(
+                "host TLASes: {alive} alive, the bindings' instances {held:?}, {unbound} builds so far found every binding held"
+            );
             let (static_gone, static_remade) = scene.static_churn();
             tracing::info!(
                 "host BLASes: {} cached, {} MB ({} MB of pre-built ones), {evicted} let go so far ({static_gone} pre-built over the cap, {static_remade} of those made again)",

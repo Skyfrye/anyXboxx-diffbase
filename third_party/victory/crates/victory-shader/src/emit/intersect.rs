@@ -936,6 +936,11 @@ impl<'a> Lower<'a> {
         let cand_var = self.s.m.private_global("rt_hits_cand_t", k0);
         let none_t = k(self, (-1.0f32).to_bits());
         self.s.m.store(tlas_blk, cand_var, none_t);
+        // The instance the walk went into last, of this ray.
+        let inst_var = self.s.m.private_global("rt_hits_inst", invalid);
+        let before = self.s.m.load(tlas_blk, inst_var);
+        let before = self.s.m.select(tlas_blk, again, before, invalid);
+        self.s.m.store(tlas_blk, inst_var, before);
         // A new ray: nothing turned down yet.
         self.s.m.store(tlas_blk, key_var, key);
         let kept_t = self.s.m.select(tlas_blk, again, last_t, k0);
@@ -1018,6 +1023,13 @@ impl<'a> Lower<'a> {
         // (An index past the nodes the host wrote: nothing.)
         let known = self.s.m.cmp(b, pred::IULT, inst_idx, count);
         let inst_ptr = self.s.m.select(b, known, inst_ptr, invalid);
+        self.s.m.store(b, inst_var, inst_ptr);
+        // The root visited again (the walk came back up from `before`): it
+        // looks for the child it came from and goes on to the one after it,
+        // so `before` first, then the next hit's instance.
+        let came_back = self.s.m.cmp(b, pred::NE, before, invalid);
+        let child0 = self.s.m.select(b, came_back, before, inst_ptr);
+        let child1 = self.s.m.select(b, came_back, inst_ptr, invalid);
         self.s.m.terminate(b, Term::Br(join));
 
         // 2) The window's BLAS root: this lane's triangle.
@@ -1046,7 +1058,7 @@ impl<'a> Lower<'a> {
 
         self.cur = join;
         let outs: [(usize, [V; 4]); 8] = [
-            (store_hit, [inst_ptr, invalid, invalid, invalid]),
+            (store_hit, [child0, child1, invalid, invalid]),
             (after_trace, [invalid; 4]),
             (root_blk, [tri_ptr, invalid, invalid, invalid]),
             (tri_end, [t_num_l, den, u_num_l, v_num_l]),

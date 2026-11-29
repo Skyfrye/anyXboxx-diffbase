@@ -363,6 +363,13 @@ impl DxrScene {
             .map(|t| t.as_buf.gpu_va)
     }
 
+    /// For the log: the top levels alive, the instances of each binding's
+    /// (0: free), and the builds that found every binding held.
+    pub fn tlas_bindings(&self) -> (usize, [u32; 4], u64) {
+        let held = self.tlas_slots.map(|s| s.and_then(|va| self.tlases.get(&va)).map_or(0, |t| t.instances));
+        (self.tlases.len(), held, self.tlas_unbound)
+    }
+
     /// The binding of the top level at `title_tlas_va` (0-based), taken now if
     /// it has none: a free one, or one whose top level the title stopped
     /// building (none for [`TLAS_SLOT_IDLE`] frames). `None` if every binding
@@ -865,6 +872,11 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
             ((inst.hit_flags >> 24) & !0x0a) | 0x04
         };
         node[13] = (inst.hit_flags & 0x00ff_ffff) | flags << 24;
+        // +116: the node's parent, the TLAS root: where the walk goes back to
+        // when it leaves the instance without a hit it took, to go on to the
+        // next one. (Left 0, it went to no node and the ray ended: no hit
+        // behind glass, a light volume or one nearer than TMin was found.)
+        node[29] = 0x0000_000d;
         node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
         node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8
         let (inv_t, inv_r) = invert_3x4(&inst.transform);
