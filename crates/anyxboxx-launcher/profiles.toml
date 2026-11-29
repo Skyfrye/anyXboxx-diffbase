@@ -26,8 +26,10 @@
 # set (26.7 median second). The output size and the native render scale are the Play page's.
 # This is the set without ray tracing. The launcher's default lighting adds ray tracing on the RT
 # cores (anyxboxx::run::RT_CORES: VICTORY_RT_CORES=1, VICTORY_RT_CORES_TRACE=1,
-# VICTORY_BVH_BUILDER=0, VICTORY_AMBIENT=0.8, VICTORY_MERGE_SETTLE=4) where the card has DXR 1.1 and
-# 12 GB or more, from its Features card, not from this table. The card reservations, the texture room
+# VICTORY_BVH_BUILDER=0, VICTORY_AMBIENT=0, VICTORY_BVH_MISS=1, VICTORY_MERGE_SETTLE=4,
+# VICTORY_RT_CORES_HIT=1, VICTORY_RT_CORES_HIT_ONLY=<the four GI and reflection programs>,
+# VICTORY_RT_TRACE_MASKS=1; this table's VICTORY_RT_SHADOW_TRACE=0 left out) where the card has
+# DXR 1.1 and 12 GB or more, from its Features card, not from this table. The card reservations, the texture room
 # and the worker counts below are this machine's (16 GB, 16 threads): the launcher scales them from
 # the card's memory and the thread count (crates/anyxboxx-launcher/src/hardware.rs).
 # ---------------------------------------------------------------------------------------------

@@ -174,22 +174,30 @@ pub const DIFFBASE: &[(&str, &str)] = &[
 /// `anyxboxx run`). The title's structure builder calls are followed and built on the host
 /// (`VICTORY_RT_CORES`), its ray traces lowered to ray queries against them
 /// (`VICTORY_RT_CORES_TRACE`), the title's own compute builder left off (`VICTORY_BVH_BUILDER`),
-/// the ambient stand-in kept (`VICTORY_AMBIENT=0.8`: the reflection and GI rays still find nothing
-/// with the builder off, and interiors went black with glowing eyes), those rays missing cleanly
-/// instead of bringing back false hits from the never-built structures (`VICTORY_BVH_MISS`: white
-/// specks indoors, muddy faces), and copies merged under
-/// flights' writes settled where the title's bytes differ (`VICTORY_MERGE_SETTLE=4`: plants and
-/// blocks blinked in 11% of the frames with RT on, 3% with it). Applied over [`DIFFBASE`], which
-/// stays the set without ray tracing. Measured 2026-11-28 on an RTX 5080, Ryzen 7 9800X3D,
-/// 2560x1440 native with DLSS (DLAA): open-world walk 19.3 fps median without the settle, 15.4 fps
-/// with it.
+/// no ambient stand-in (`VICTORY_AMBIENT=0`: the GI and reflection rays now hit the host-built
+/// structures through the closest-hit traces, so the title's own GI lights the scene), rays that
+/// find nothing missing cleanly instead of bringing back false hits (`VICTORY_BVH_MISS`), copies
+/// merged under flights' writes settled where the title's bytes differ (`VICTORY_MERGE_SETTLE=4`:
+/// plants and blocks blinked in 11% of the frames with RT on, 3% with it), closest-hit traces on
+/// the RT cores (`VICTORY_RT_CORES_HIT=1`) for the four GI and reflection programs that gather
+/// what they hit (`VICTORY_RT_CORES_HIT_ONLY`), and each program's own instance masks
+/// (`VICTORY_RT_TRACE_MASKS=1`). The sun shadow traces run with the RT cores whatever
+/// `VICTORY_RT_SHADOW_TRACE` says short of `off` (the launcher leaves the profile's 0 out with
+/// them). Applied over [`DIFFBASE`], which stays the set without ray tracing. The engine's own
+/// defaults need no switch here: alpha mode 1, every hit a front face, the hit triangle's real
+/// normal, write-combined copy-back skipped from 16 MiB copies, and DLSS Quality with ray
+/// reconstruction picked on RTX 40 and later when `VICTORY_DLSS` is unset. The play set of
+/// 2026-11-29 (nb3/ports 4f4ceb88).
 pub const RT_CORES: &[(&str, &str)] = &[
     ("VICTORY_RT_CORES", "1"),
     ("VICTORY_RT_CORES_TRACE", "1"),
     ("VICTORY_BVH_BUILDER", "0"),
-    ("VICTORY_AMBIENT", "0.8"),
+    ("VICTORY_AMBIENT", "0"),
     ("VICTORY_BVH_MISS", "1"),
     ("VICTORY_MERGE_SETTLE", "4"),
+    ("VICTORY_RT_CORES_HIT", "1"),
+    ("VICTORY_RT_CORES_HIT_ONLY", "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"),
+    ("VICTORY_RT_TRACE_MASKS", "1"),
 ];
 
 /// Picture first (`--quality`): applied after the tuned set, before `--override`. Draw-data windows

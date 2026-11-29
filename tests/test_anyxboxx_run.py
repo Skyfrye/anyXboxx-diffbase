@@ -83,11 +83,17 @@ def test_the_diffbase_table_is_the_tuned_set_without_card_awake_then_its_additio
         "VICTORY_JOIN_PARTS": "1", "VICTORY_SLOT_WAIT": "1", "VICTORY_RT_SHADOW_TRACE": "0", "VICTORY_MOVIE_PLANES": "1", "VICTORY_TEXTURE_ROOM_PERCENT": "96", "VICTORY_WIDE_COPY": "1", "VICTORY_THIN_THREADS": "12", "VICTORY_UNDER_THREADS": "8", "VICTORY_LAND_THREADS": "6", "VICTORY_RAM_LINE": "0"}
 
 
-def test_the_rt_cores_set_is_the_test_builds_ray_tracing():
-    # The launcher's default lighting on DXR 1.1 cards, applied over DIFFBASE (2026-11-28 test build).
-    assert dict(rust_table("RT_CORES")) == {"VICTORY_RT_CORES": "1", "VICTORY_RT_CORES_TRACE": "1",
-                                            "VICTORY_BVH_BUILDER": "0", "VICTORY_AMBIENT": "0.8",
-                                            "VICTORY_BVH_MISS": "1", "VICTORY_MERGE_SETTLE": "4"}
+def test_the_rt_cores_set_is_the_play_sets_ray_tracing():
+    # The launcher's default lighting on DXR 1.1 cards, applied over DIFFBASE (2026-11-29 play set,
+    # nb3/ports 4f4ceb88): real GI from the closest-hit traces, so no ambient stand-in.
+    assert dict(rust_table("RT_CORES")) == {
+        "VICTORY_RT_CORES": "1", "VICTORY_RT_CORES_TRACE": "1", "VICTORY_BVH_BUILDER": "0",
+        "VICTORY_AMBIENT": "0", "VICTORY_BVH_MISS": "1", "VICTORY_MERGE_SETTLE": "4",
+        "VICTORY_RT_CORES_HIT": "1",
+        "VICTORY_RT_CORES_HIT_ONLY": "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer",
+        "VICTORY_RT_TRACE_MASKS": "1"}
+    # The sun shadow traces stay on with the RT cores: the set never turns them off.
+    assert "VICTORY_RT_SHADOW_TRACE" not in dict(rust_table("RT_CORES"))
 
 
 def test_the_quality_set_names_only_switches_of_this_base():
