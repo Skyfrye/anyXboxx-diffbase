@@ -764,9 +764,16 @@ impl<'a> Lower<'a> {
         let last_key = self.s.m.load(tlas_blk, key_var);
         let last_t = self.s.m.load(tlas_blk, last_var);
         let again = self.s.m.cmp(tlas_blk, pred::EQ, key, last_key);
-        let past = self.s.m.bin(tlas_blk, Bin::Add, last_t, k1);
-        let t_min_bits = self.s.m.select(tlas_blk, again, past, k0);
-        let t_min = self.s.m.cast(tlas_blk, Cast::Bitcast, t_min_bits, f32t);
+        // Past it by a step that clears the layers of one surface (shirt over
+        // skin, hair cards): one float step past each would spend the lane's
+        // traces on them and end the ray as a miss (sky light on a character
+        // in shade). 1/4096 of the distance and 0.1 mm.
+        let last_f = self.s.m.cast(tlas_blk, Cast::Bitcast, last_t, f32t);
+        let grow = self.s.m.f32((1.0f32 + 1.0 / 4096.0).to_bits());
+        let nudge = self.s.m.f32(1.0e-4f32.to_bits());
+        let past = self.s.m.bin(tlas_blk, Bin::Mul, last_f, grow);
+        let past = self.s.m.bin(tlas_blk, Bin::Add, past, nudge);
+        let t_min = self.s.m.select(tlas_blk, again, past, fzero);
         // (Not past the extent: then nothing is left to find.)
         let t_min = {
             let over = self.s.m.cmp(tlas_blk, pred::OGE, t_min, t_max);
