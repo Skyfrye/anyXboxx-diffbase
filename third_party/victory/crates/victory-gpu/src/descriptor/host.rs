@@ -13,6 +13,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+#[path = "legal.rs"]
+pub(crate) mod legal;
+
 /// Numbers host heaps: tells two apart even when the second's title heap
 /// was made at the first one's address ([`HostHeap::release`]).
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -4878,7 +4881,7 @@ macro_rules! once {
 }
 
 /// A view description from its words, with the format as the host has it.
-fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
     // SAFETY: 40 bytes in the host's layout.
@@ -5762,6 +5765,16 @@ fn make_twinned(
                 {
                     show_prefilled(desc, prefilled);
                 }
+                // What the device is given names only levels, layers and a
+                // plane the host copy has (`legal`).
+                if let Some(desc) = &mut desc {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    let verdict = legal::view_is_legal(desc, &own);
+                    if !legal::note(verdict, false, copy.base, &own, || legal::srv_words(desc)) {
+                        return None;
+                    }
+                }
                 crate::host::mapping::shown(texture);
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -5823,6 +5836,15 @@ fn make_twinned(
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
+            }
+            if let Some(desc) = &mut desc {
+                // SAFETY: a live resource.
+                let own = unsafe { texture.GetDesc() };
+                let verdict = legal::uav_is_legal(desc, &own);
+                let base = crate::resource::made_copy(resource).map_or(0, |c| c.base);
+                if !legal::note(verdict, true, base, &own, || legal::uav_words(desc)) {
+                    return None;
+                }
             }
             crate::host::mapping::shown(texture);
             // SAFETY: a live texture and a slot of our heap.
@@ -5935,7 +5957,7 @@ fn show_prefilled(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
 /// `Load`, whose coordinates also count at the title's level 0
 /// (`crate::resource::view_keeps_levels` keeps the views that read so
 /// whole where it can tell).
-fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
+pub(crate) fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
     let rebase = |most: &mut u32, levels: &mut u32, clamp: &mut f32| {
         let lost = base.saturating_sub(*most);
         *most = most.saturating_sub(base);
