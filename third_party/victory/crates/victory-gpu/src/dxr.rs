@@ -496,8 +496,13 @@ impl DxrContext {
                 }),
             },
         };
-        // SAFETY: valid build desc and UAV barrier on open command list.
+        // SAFETY: valid build desc and UAV barriers on open command list.
         unsafe {
+            // Built over a structure an earlier build in this list may still
+            // be writing or a trace reading: after them.
+            if into.is_some_and(|a| a.gpu_va == dest_va) {
+                list4.ResourceBarrier(std::slice::from_ref(&barrier));
+            }
             list4.BuildRaytracingAccelerationStructure(&build, None);
             list4.ResourceBarrier(&[barrier]);
         }

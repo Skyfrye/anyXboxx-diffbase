@@ -903,11 +903,18 @@ impl<'a> Lower<'a> {
         // at t about 0, which the program's TMin turns down: the ray went out
         // through the wall to the sky.)
         let f32t = self.s.t.f32;
-        let ext_bits = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.extent, i32t);
         let ox = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.origin[0], i32t);
         let dy = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.direction[1], i32t);
         let dz = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.direction[2], i32t);
-        let key = self.s.m.bin(tlas_blk, Bin::Xor, ext_bits, ox);
+        // (The ray and the walk's binding, not its extent: the walk shrinks
+        // the extent to a hit it takes and comes back to the root, which is
+        // the same ray going on, not a new one. With the extent in the key
+        // that visit traced again from 0, found the nearer surface the walk
+        // had turned down, and wrote it over the lane's slot that held the
+        // hit the walk took.)
+        let k_bind = k(self, 0x85eb_ca6b);
+        let bind_mix = self.s.m.bin(tlas_blk, Bin::Mul, binding, k_bind);
+        let key = self.s.m.bin(tlas_blk, Bin::Xor, bind_mix, ox);
         let key = self.s.m.bin(tlas_blk, Bin::Xor, key, dy);
         let k_rot = k(self, 0x9e37_79b9);
         let dz = self.s.m.bin(tlas_blk, Bin::Mul, dz, k_rot);
@@ -927,11 +934,9 @@ impl<'a> Lower<'a> {
         let past = self.s.m.bin(tlas_blk, Bin::Mul, last_f, grow);
         let past = self.s.m.bin(tlas_blk, Bin::Add, past, nudge);
         let t_min = self.s.m.select(tlas_blk, again, past, fzero);
-        // (Not past the extent: then nothing is left to find.)
-        let t_min = {
-            let over = self.s.m.cmp(tlas_blk, pred::OGE, t_min, t_max);
-            self.s.m.select(tlas_blk, over, t_max, t_min)
-        };
+        // Past the extent (the walk took the hit it was given, or one
+        // nearer): nothing is left to find, and nothing is traced.
+        let over = self.s.m.cmp(tlas_blk, pred::OGE, t_min, t_max);
         // The not-opaque hit taken last (its `t`): none yet.
         let cand_var = self.s.m.private_global("rt_hits_cand_t", k0);
         let none_t = k(self, (-1.0f32).to_bits());
@@ -948,7 +953,13 @@ impl<'a> Lower<'a> {
         // One trace a binding; the walk's binding picks it (the same for
         // every lane of a walk of one top level).
         let traced: Vec<usize> = (0..SLOT_TLASES.len()).map(|_| self.s.m.new_block()).collect();
-        let mut at_blk = tlas_blk;
+        let done_blk = self.s.m.new_block();
+        let trace_start = self.s.m.new_block();
+        self.s.m.terminate(tlas_blk, Term::CondBr(over, done_blk, trace_start));
+        // (The root's one child is the instance the walk came back from:
+        // it finds it and has no next.)
+        self.s.m.terminate(done_blk, Term::Br(join));
+        let mut at_blk = trace_start;
         for n in 0..traced.len() {
             if n + 1 == traced.len() {
                 self.s.m.terminate(at_blk, Term::Br(traced[n]));
@@ -1057,7 +1068,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(tri_end, Term::Br(join));
 
         self.cur = join;
-        let outs: [(usize, [V; 4]); 8] = [
+        let outs: [(usize, [V; 4]); 9] = [
+            (done_blk, [before, invalid, invalid, invalid]),
             (store_hit, [child0, child1, invalid, invalid]),
             (after_trace, [invalid; 4]),
             (root_blk, [tri_ptr, invalid, invalid, invalid]),
