@@ -244,7 +244,7 @@ pub struct Features {
 /// takes them; 4: DLSS Quality and the title's two-thirds render size by default; 5: the output
 /// is always the screen's size, the render preset picks how much of it is rendered; 6: real GI on
 /// the RT cores, no ambient stand-in with them, and DLSS ray reconstruction on).
-pub const FEATURES_VERSION: u32 = 6;
+pub const FEATURES_VERSION: u32 = 7;
 
 impl Default for Features {
     fn default() -> Self {
@@ -267,7 +267,8 @@ impl Default for Features {
             pc_icons: false,
             version: FEATURES_VERSION,
             dlss_searched: false,
-            ray_reconstruction: true,
+            // Off (2026-11-29): no visible gain over the title's own denoisers.
+            ray_reconstruction: false,
             rr_dll: String::new(),
             rr_searched: false,
         }
@@ -328,6 +329,11 @@ impl Features {
         // engine picks it on RTX 40 and later.
         if self.version < 6 {
             self.ray_reconstruction = true;
+        }
+        // Version 7: ray reconstruction off again (no visible gain, 2026-11-29); a box ticked
+        // since stays ticked.
+        if self.version < 7 {
+            self.ray_reconstruction = false;
         }
         self.version = FEATURES_VERSION;
     }
@@ -724,6 +730,7 @@ version = 4
         let mut features = Features {
             dlss: true,
             dlss_dll: dlss.display().to_string(),
+            ray_reconstruction: true,
             ..Features::default()
         };
         assert!(features.ray_reconstruction);
@@ -749,21 +756,17 @@ version = 4
         assert_eq!(get(&pairs, DLSS_RR_DLL), None);
     }
 
-    /// Version 6: ray reconstruction turned on in older files; a box turned off since stays off.
+    /// Version 7: ray reconstruction off in older files and by default; a box ticked since stays.
     #[test]
-    fn version_6_turns_ray_reconstruction_on_once() {
-        let mut old: Features =
-            toml::from_str("ray_reconstruction = false\nversion = 5\n").unwrap();
+    fn version_7_turns_ray_reconstruction_off_once() {
+        let mut old: Features = toml::from_str("ray_reconstruction = true\nversion = 6\n").unwrap();
         old.migrate();
-        assert!(old.ray_reconstruction);
-        assert_eq!(old.version, 6);
-        let mut now: Features =
-            toml::from_str("ray_reconstruction = false\nversion = 6\n").unwrap();
+        assert!(!old.ray_reconstruction);
+        assert_eq!(old.version, 7);
+        let mut now: Features = toml::from_str("ray_reconstruction = true\nversion = 7\n").unwrap();
         now.migrate();
-        assert!(!now.ray_reconstruction);
-        let mut missing: Features = toml::from_str("version = 5\n").unwrap();
-        missing.migrate();
-        assert!(missing.ray_reconstruction);
+        assert!(now.ray_reconstruction);
+        assert!(!Features::default().ray_reconstruction);
     }
 
     #[test]

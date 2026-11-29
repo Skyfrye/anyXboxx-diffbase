@@ -132,7 +132,8 @@ mod tests {
         assert!(features.dlss);
         assert_eq!(features.dlss_dll, r"C:\Games\Other Game\nvngx_dlss.dll");
         assert_eq!(features.dlss_mode, crate::features::DlssMode::Quality);
-        assert!(features.ray_reconstruction);
+        // (Turned off by the version 7 migration: a file without a version is older.)
+        assert!(!features.ray_reconstruction);
         assert_eq!(features.rr_dll, r"C:\Games\Other Game\nvngx_dlssd.dll");
         assert!(features.overlay, "the other features keep their defaults");
     }

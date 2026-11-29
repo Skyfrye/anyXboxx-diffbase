@@ -223,7 +223,6 @@ mod tests {
         ("VICTORY_CARD_STEPS", "2"),
         ("VICTORY_CARD_WINDOWS_MB", "1024"),
         ("VICTORY_DLSS", "1"),
-        ("VICTORY_DLSS_RR", "1"),
         ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
         ("VICTORY_HELPERS_ABOVE", "1"),
         ("VICTORY_INDIRECT_BATCH", "2"),
@@ -313,7 +312,7 @@ mod tests {
             dir.path().display().to_string(),
         ));
         expected.push(("VICTORY_DLSS_DLL".to_string(), model.display().to_string()));
-        expected.push(("VICTORY_DLSS_RR_DLL".to_string(), rr.display().to_string()));
+        let _ = &rr;
         expected.sort();
         assert_eq!(sorted_env(&plan), expected);
     }
