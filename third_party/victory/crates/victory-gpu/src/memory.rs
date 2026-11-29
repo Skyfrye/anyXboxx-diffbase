@@ -94,7 +94,7 @@ const PAGE: u64 = 1 << 16;
 /// buffer (`SLOT_RT_HITS`, 256 × 64 KiB pages) used by closest-hit hardware
 /// `RayQuery` lowering for reflections & GI.
 pub(crate) const SYNTH_HIT_BASE_VA: u64 = victory_shader::emit::RT_HITS_BASE;
-const SYNTH_HIT_PAGES: u64 = 256;
+const SYNTH_HIT_PAGES: u64 = (victory_shader::emit::RT_HITS_SLOTS as u64 * 64) / PAGE;
 const SYNTH_HIT_BYTES: u64 = SYNTH_HIT_PAGES * PAGE;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;

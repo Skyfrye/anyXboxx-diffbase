@@ -53,11 +53,13 @@ pub const SLOT_RT_HITS: u8 = 250;
 /// nodes lie in (`SLOT_RT_HITS`'s buffer, mapped there in title memory's
 /// directory): the last 16 MiB the directory covers.
 pub const RT_HITS_BASE: u64 = 0x1F_F000_0000;
-/// The window's 64-byte nodes (16 MiB).
-pub const RT_HITS_SLOTS: u32 = 1 << 18;
+/// The window's 64-byte nodes (64 MiB; it was 16 MiB, under twice the
+/// lanes a card holds in flight).
+pub const RT_HITS_SLOTS: u32 = 1 << 20;
 /// The first slot the lowering uses: the window's first MiB stays zero
 /// (its header and the bytes its parent-pointer lookups read).
-pub const RT_HITS_FIRST_SLOT: u32 = 1 << 14;
+/// (The parent lookups read 4 bytes a node: the first sixteenth.)
+pub const RT_HITS_FIRST_SLOT: u32 = 1 << 16;
 /// The byte of the window holding the counter that hands out its slots
 /// (dword 14 of slot [`RT_HITS_FIRST_SLOT`], which no lane is given).
 pub const RT_HITS_COUNTER: u32 = RT_HITS_FIRST_SLOT * 64 + 56;

@@ -396,7 +396,15 @@ impl DxrScene {
                 .filter(|&k| mine >= 16 && mine > 4 * size(&self.tlas_slots[k]));
         }
         match n {
-            Some(n) => self.tlas_slots[n] = Some(title_tlas_va),
+            Some(n) => {
+                // The top level that held it: its header names no binding
+                // from now (until its next build writes it again), or its
+                // walks would trace this one with its own instance indices.
+                if let Some(old) = self.tlas_slots[n].filter(|&va| va != title_tlas_va) {
+                    clear_binding(old);
+                }
+                self.tlas_slots[n] = Some(title_tlas_va);
+            }
             None => self.tlas_unbound += 1,
         }
         n
@@ -805,12 +813,34 @@ fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
     let itx = -(r00 * tx + r01 * ty + r02 * tz);
     let ity = -(r10 * tx + r11 * ty + r12 * tz);
     let itz = -(r20 * tx + r21 * ty + r22 * tz);
-    ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22])
+    let out = ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22]);
+    // (A nearly singular transform can leave a finite determinant and an
+    // infinite or NaN inverse: the hit's object ray would carry it.)
+    if out.0.iter().chain(out.1.iter()).any(|x| !x.is_finite()) {
+        return ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    out
 }
 
 /// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
 /// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
 /// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
+/// Writes 0 over the binding (dword 5) of the TLAS header at `title_tlas_va`,
+/// if that memory is still committed and writable.
+fn clear_binding(title_tlas_va: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, VirtualQuery};
+    let at = title_tlas_va + 20;
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: asks about an address.
+    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let prot = info.Protect & 0xff;
+    if got == 0 || info.State != MEM_COMMIT || !(prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE) || info.Protect & PAGE_GUARD != 0 {
+        return;
+    }
+    // SAFETY: committed, writable, not guarded; 4-byte aligned in a header.
+    unsafe { (at as *mut u32).write_volatile(0) };
+}
+
 fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], binding: u32) {
     if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
         return;

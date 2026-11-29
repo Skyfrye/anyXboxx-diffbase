@@ -1108,9 +1108,35 @@ impl<'a> Lower<'a> {
             l.s.m.cast(b, Cast::Bitcast, x, f32t)
         };
         let (t, u, v) = (unflip(self, t), unflip(self, u), unflip(self, v));
-        let d = ray.direction;
         let o = ray.origin;
         let fmul = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Mul, x, y);
+        // The direction at about unit size (its components' magnitudes
+        // summed), (0, 0, 1) when it has none or is not finite: in object
+        // space under a large or tiny scale, `d x a` (of size |d|^2) came out
+        // zero or infinite, the program's normal from the triangle NaN, and
+        // a NaN spreads through the denoisers as a black blot.
+        let d = {
+            let m: [V; 3] = std::array::from_fn(|c| self.unary(6, ray.direction[c]));
+            let s = self.s.m.bin(b, Bin::Add, m[0], m[1]);
+            let s = self.s.m.bin(b, Bin::Add, s, m[2]);
+            let inf = self.s.m.f32(f32::INFINITY.to_bits());
+            let small = self.s.m.f32(1e-30f32.to_bits());
+            let finite = self.s.m.cmp(b, pred::OLT, s, inf);
+            let some = self.s.m.cmp(b, pred::OGT, s, small);
+            let usable = self.s.m.bin(b, Bin::And, finite, some);
+            let one = self.s.m.f32(1.0f32.to_bits());
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            let safe_s = self.s.m.select(b, usable, s, one);
+            let r = self.s.m.bin(b, Bin::SDiv, one, safe_s);
+            let fallback = [zero, zero, one];
+            let d: [V; 3] = std::array::from_fn(|c| {
+                let x = fmul(self, ray.direction[c], r);
+                self.s.m.select(b, usable, x, fallback[c])
+            });
+            d
+        };
+        // (The hit point still from the ray as the program has it.)
+        let dir = ray.direction;
         let fadd = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Add, x, y);
         let fsub = |l: &mut Self, x: V, y: V| l.s.m.bin(b, Bin::Sub, x, y);
         let fzero = self.s.m.f32(0.0f32.to_bits());
@@ -1119,7 +1145,7 @@ impl<'a> Lower<'a> {
         let milli = self.s.m.f32(1e-3f32.to_bits());
         // The hit point.
         let p: [V; 3] = std::array::from_fn(|c| {
-            let td = fmul(self, t, d[c]);
+            let td = fmul(self, t, dir[c]);
             fadd(self, o[c], td)
         });
         // a: perpendicular to d; b = d x a, so a x b points along d.
