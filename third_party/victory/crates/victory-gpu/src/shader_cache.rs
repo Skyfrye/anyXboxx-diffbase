@@ -143,6 +143,7 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_GROUP_ROWS",
             "VICTORY_LOOP_ONE_EXIT",
+            "VICTORY_QUAD_GUARD",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

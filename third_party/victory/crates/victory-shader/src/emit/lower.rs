@@ -1622,6 +1622,25 @@ thread_local! {
     pub(super) static TEST_INACTIVE_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_QUAD_GUARD=0`: a pixel quad read in divergent control flow takes what the host's
+/// quad operation gives, also from a lane of the quad that took the other way, as before.
+/// On (the default), such a read takes this lane's own value where the lane it reads does not
+/// run there ([`Lower::quad_read_guarded`]). Ported from trustno1-coder/VIctory-NVIDIA c4cc545.
+pub(super) fn quad_guard_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`quad_guard_on`], for its thread only.
+    pub(super) static TEST_QUAD_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -5896,7 +5915,49 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        r.unwrap_or(x)
+        let r = r.unwrap_or(x);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    /// In divergent control flow (a block not every lane of the wave runs), `r` (the quad read
+    /// of `x`) where the lane it reads runs this code on the host, else this lane's own `x`. A
+    /// lane of the quad that took the other way gives the host's leftover there: as the other
+    /// half of a derivative that was a garbage normal or mip, and bloom spread the bright or
+    /// NaN pixels over the screen. Its own value makes that derivative 0. A helper lane is not
+    /// in the host's ballot, so a read of one in such code takes its own value too. Pixel
+    /// programs only; `VICTORY_QUAD_GUARD=0` leaves `r` ([`quad_guard_on`]). From
+    /// trustno1-coder/VIctory-NVIDIA c4cc545.
+    fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
+        if !self.s.pixel
+            || !quad_guard_on()
+            || all_lane_blocks(self.x.st, false).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+        {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, pick);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
+        let low = self.s.m.cmp(c, pred::IULT, src, k32);
+        let word = self.s.m.select(c, low, lo, hi);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let t = self.s.m.bin(c, Bin::LShr, word, bit);
+        let t = self.s.m.bin(c, Bin::And, t, one);
+        let ok = self.s.m.cmp(c, pred::NE, t, z);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
