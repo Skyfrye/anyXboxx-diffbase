@@ -436,7 +436,8 @@ static PRIMARY_TLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// The TLASes of the closest-hit lowering's bindings
 /// (`victory_shader::emit::SLOT_TLASES`); 0 none yet.
 #[cfg(windows)]
-static SLOT_TLASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static SLOT_TLASES: [std::sync::atomic::AtomicU64; crate::dxr_scene::TLAS_BINDINGS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; crate::dxr_scene::TLAS_BINDINGS];
 
 /// Remembers the scene's primary TLAS after a build changed it.
 #[cfg(windows)]

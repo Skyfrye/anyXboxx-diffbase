@@ -36,7 +36,10 @@ pub const SLOT_TLAS: u8 = 251;
 /// The root SRVs carrying the host TLASes of the title's top levels for the
 /// closest-hit lowering, one each: the top level whose header says `n`
 /// (1-based) is traced in `SLOT_TLASES[n - 1]`.
-pub const SLOT_TLASES: [u8; 4] = [249, 248, 247, 246];
+/// (Six: the title keeps five top levels alive in the open world, of which
+/// two hold one instance each; with four bindings those two held two of
+/// them and a real one was never traced.)
+pub const SLOT_TLASES: [u8; 6] = [249, 248, 247, 246, 245, 244];
 /// Whether root SRV `slot` carries a host TLAS ([`SLOT_TLAS`], [`SLOT_TLASES`]).
 pub fn is_tlas_slot(slot: u8) -> bool {
     slot == SLOT_TLAS || SLOT_TLASES.contains(&slot)

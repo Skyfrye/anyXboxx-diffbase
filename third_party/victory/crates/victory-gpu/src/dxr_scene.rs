@@ -198,6 +198,8 @@ const TLAS_STALE_FRAMES: u64 = 60;
 /// The TLAS bound for the title's traces is the largest of those built in the
 /// last this many frames.
 const TLAS_RECENT_FRAMES: u64 = 4;
+/// The closest-hit lowering's bindings (`victory_shader::emit::SLOT_TLASES`).
+pub const TLAS_BINDINGS: usize = victory_shader::emit::SLOT_TLASES.len();
 /// A binding of the closest-hit lowering whose top level was not built for
 /// this many frames may go to another (a list recorded since may still trace
 /// it: well past the frames a list waits).
@@ -228,7 +230,7 @@ pub struct DxrScene {
     /// The title's top levels (their addresses) the closest-hit lowering's
     /// bindings hold, one each: a top level keeps its binding while the
     /// title builds it, so its header names the same one from build to build.
-    tlas_slots: [Option<u64>; 4],
+    tlas_slots: [Option<u64>; TLAS_BINDINGS],
     /// Top levels built while every binding was held by another.
     pub tlas_unbound: u64,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
@@ -260,7 +262,7 @@ impl DxrScene {
             evicted_static: 0,
             remade: 0,
             tlases: HashMap::new(),
-            tlas_slots: [None; 4],
+            tlas_slots: [None; TLAS_BINDINGS],
             tlas_unbound: 0,
             empty_tlas: None,
             inactive_blas: None,
@@ -365,7 +367,7 @@ impl DxrScene {
 
     /// For the log: the top levels alive, the instances of each binding's
     /// (0: free), and the builds that found every binding held.
-    pub fn tlas_bindings(&self) -> (usize, [u32; 4], u64) {
+    pub fn tlas_bindings(&self) -> (usize, [u32; TLAS_BINDINGS], u64) {
         let held = self.tlas_slots.map(|s| s.and_then(|va| self.tlases.get(&va)).map_or(0, |t| t.instances));
         (self.tlases.len(), held, self.tlas_unbound)
     }
@@ -382,7 +384,17 @@ impl DxrScene {
             None => true,
             Some(va) => self.tlases.get(va).is_none_or(|t| t.frame + TLAS_SLOT_IDLE < now),
         };
-        let n = self.tlas_slots.iter().position(idle);
+        let mut n = self.tlas_slots.iter().position(idle);
+        // Every binding held: the one of the fewest instances goes to this
+        // top level if it has many more (its header names no binding from
+        // its next build on).
+        if n.is_none() {
+            let size = |s: &Option<u64>| s.and_then(|va| self.tlases.get(&va)).map_or(0, |t| t.instances);
+            let mine = self.tlases.get(&title_tlas_va).map_or(0, |t| t.instances);
+            n = (0..TLAS_BINDINGS)
+                .min_by_key(|&k| size(&self.tlas_slots[k]))
+                .filter(|&k| mine >= 16 && mine > 4 * size(&self.tlas_slots[k]));
+        }
         match n {
             Some(n) => self.tlas_slots[n] = Some(title_tlas_va),
             None => self.tlas_unbound += 1,

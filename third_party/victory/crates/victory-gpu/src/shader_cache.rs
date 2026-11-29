@@ -201,7 +201,7 @@ fn key(container: &[u8]) -> [u8; 32] {
         // the closest-hit ones below: an earlier build's entry would hide a
         // change of it), and whether it reads the TLAS headers.
         if shadow {
-            salt.extend_from_slice(b"rt shadow trace 2;");
+            salt.extend_from_slice(b"rt shadow trace 3;");
             salt.extend_from_slice(SOURCE.as_bytes());
             salt.push(u8::from(victory_shader::emit::hit_headers()));
         }
@@ -210,7 +210,7 @@ fn key(container: &[u8]) -> [u8; 32] {
             // With the translator's own build: an entry of an earlier build
             // is served as it is (see the module's notes), which for these
             // few programs would hide every change of their lowering.
-            salt.extend_from_slice(b"rt cores closest hit 5;");
+            salt.extend_from_slice(b"rt cores closest hit 6;");
             salt.extend_from_slice(SOURCE.as_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_traces().to_le_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_diag_key());
