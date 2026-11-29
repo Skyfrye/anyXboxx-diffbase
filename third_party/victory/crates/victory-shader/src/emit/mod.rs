@@ -1652,6 +1652,77 @@ mod tests {
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
     }
 
+    /// The float colours a pixel program writes are held to the console's `[-65408, 65408]`
+    /// (`VICTORY_HDR_CLAMP`, from trustno1-coder/VIctory-NVIDIA #534): an FMax and an FMin of
+    /// each, a NaN left as it is. Off: written as before.
+    #[test]
+    fn pixel_colours_are_held_to_the_consoles_hdr_range() {
+        let translate = |clamp: bool| {
+            let words = [
+                0x7E00_02FFu32,
+                1.0e6f32.to_bits(), // v_mov_b32 v0, 1e6
+                0xF800_180F,
+                0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 2,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            lower::TEST_HDR_CLAMP.set(Some(clamp));
+            let out = emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HDR_CLAMP.set(None);
+            let out = out.expect("a colour export translates");
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            out.dxil
+        };
+        let (on, off) = (translate(true), translate(false));
+        assert_ne!(on, off, "the clamp changes a colour export");
+        let (Some(on), Some(off)) = (dump_dxil(&on), dump_dxil(&off)) else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+            return;
+        };
+        // FMin (binary op 36) against 65408 before the store.
+        let clamped = |t: &str| t.contains("6.540800e+04") && t.contains("@dx.op.binary.f32(i32 36");
+        assert!(clamped(&on), "the colour is held to 65408:
+{on}");
+        assert!(!clamped(&off), "no clamp with the switch off");
+    }
+
     /// A pixel quad read (`ds_swizzle_b32` quad mode) in divergent control flow takes this
     /// lane's own value where the lane it reads does not run there (`VICTORY_QUAD_GUARD`,
     /// from trustno1-coder/VIctory-NVIDIA c4cc545): one ballot of the running lanes more. The

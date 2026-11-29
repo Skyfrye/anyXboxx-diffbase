@@ -106,6 +106,28 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// Whether the float colours a pixel program writes are held to the console's range
+/// `[-65408, 65408]` ([`Lower::clamp_hdr`]). `VICTORY_HDR_CLAMP=0`: as written, as before.
+/// From trustno1-coder/VIctory-NVIDIA #534 (Wiktorxd-1, from aki-gta6/aki-runtime via
+/// ProjectLeonida/mandy).
+pub(crate) fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest light the console's HDR targets hold (R9G9B9E5's maximum, also a 16-bit float).
+const HDR_MAX: f32 = 65408.0;
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -4754,6 +4776,23 @@ impl<'a> Lower<'a> {
         let bad = self.s.m.cmp(c, pred::UGE, a, inf);
         let zero = self.s.m.f32(0);
         self.s.m.select(c, bad, zero, f)
+    }
+
+    /// `f` held to `[-65408, 65408]` ([`hdr_clamp`]): the console's targets hold no more, while
+    /// the host's 16-bit float targets turn a value over 65504 into an infinity, which the
+    /// title's tonemap and bloom turn into black (black sun, black specks). A NaN is left as it
+    /// is (`VICTORY_NAN_SCRUB` is what changes those).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, f, hi)
     }
 
     fn unary(&mut self, op: u32, f: V) -> V {
@@ -13842,7 +13881,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`, [`Self::scrub_nan`]).
+        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`, [`Self::scrub_nan`];
+        // `VICTORY_HDR_CLAMP`, [`Self::clamp_hdr`]).
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
@@ -13864,14 +13904,14 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };
