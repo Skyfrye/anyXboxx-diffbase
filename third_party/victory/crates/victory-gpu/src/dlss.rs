@@ -570,8 +570,8 @@ fn auto_dlss() -> bool {
         let on = card.as_ref().is_some_and(|(v, n)| dlss_class_card(*v, n));
         let name = card.as_ref().map_or("no card found", |(_, n)| n.as_str());
         if on {
-            tracing::info!(card = name, "upscaler: picked DLSS Quality with ray reconstruction for this card");
-            println!("upscaler       auto: {name}: DLSS Quality + ray reconstruction");
+            tracing::info!(card = name, "upscaler: picked DLSS Quality for this card");
+            println!("upscaler       auto: {name}: DLSS Quality");
         } else {
             tracing::info!(card = name, "upscaler: the title's own (AMD FidelityFX) for this card");
             println!("upscaler       auto: {name}: the title's own (AMD FidelityFX)");
@@ -601,7 +601,9 @@ pub(crate) fn switch(name: &str) -> Option<String> {
         return None;
     }
     match name {
-        "VICTORY_DLSS" | "VICTORY_DLSS_RR" => Some("1".into()),
+        // (Ray reconstruction not picked: no visible gain over the title's
+        // own denoisers in the runs of 2026-11-29; `VICTORY_DLSS_RR=1` asks.)
+        "VICTORY_DLSS" => Some("1".into()),
         "VICTORY_DLSS_MODE" => Some("quality".into()),
         "VICTORY_DLSS_DLL" => found_model("nvngx_dlss.dll"),
         "VICTORY_DLSS_RR_DLL" => found_model("nvngx_dlssd.dll"),
