@@ -709,15 +709,26 @@ impl<'a> Lower<'a> {
         let count = words[3];
         self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
-        // 1) The TLAS: one hardware trace with the world ray, into a slot of
-        // its own.
+        // 1) The TLAS: one hardware trace with the world ray, into the
+        // lane's slot: taken at its first trace and kept for the invocation
+        // (its later traces, past turned-down hits and of later walks, write
+        // it again: the title reads a walk's triangle before its next walk),
+        // so the slots are handed out once a lane, not once a trace.
+        let take_blk = self.s.m.new_block();
+        let have_blk = self.s.m.new_block();
+        let entry_blk = tlas_blk;
+        self.s.m.terminate(tlas_blk, Term::CondBr(none_yet, take_blk, have_blk));
         let counter_at = k(self, RT_HITS_COUNTER);
         let add = k(self, 0);
-        let taken = self.s.op(tlas_blk, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[rt_hits, add, counter_at, undef_i32, undef_i32, k1]);
+        let taken = self.s.op(take_blk, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[rt_hits, add, counter_at, undef_i32, undef_i32, k1]);
         let spread = k(self, RT_HITS_SLOTS - RT_HITS_FIRST_SLOT - 1);
-        let new_slot = self.s.m.bin(tlas_blk, Bin::URem, taken, spread);
-        let new_slot = self.s.m.bin(tlas_blk, Bin::Add, new_slot, first_slot);
-        self.s.m.store(tlas_blk, slot_var, new_slot);
+        let taken_slot = self.s.m.bin(take_blk, Bin::URem, taken, spread);
+        let taken_slot = self.s.m.bin(take_blk, Bin::Add, taken_slot, first_slot);
+        self.s.m.store(take_blk, slot_var, taken_slot);
+        self.s.m.terminate(take_blk, Term::Br(have_blk));
+        let tlas_blk = have_blk;
+        let new_slot = self.s.m.phi(tlas_blk, i32t);
+        self.s.m.set_phi(new_slot, vec![(taken_slot, take_blk), (held, entry_blk)]);
         let new_byte = self.s.m.bin(tlas_blk, Bin::Shl, new_slot, k6);
         let first = if hit_first() { ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH } else { 0 };
         let alpha = hit_alpha();

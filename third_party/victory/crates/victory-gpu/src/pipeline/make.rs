@@ -125,8 +125,9 @@ fn skip_shadow() -> bool {
     static SKIP: OnceLock<bool> = OnceLock::new();
     *SKIP.get_or_init(|| {
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
-            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
-    }) && !victory_shader::emit::ray_query_switches()
+            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0" || v == "off")
+    }) && (!victory_shader::emit::ray_query_switches()
+        || std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "off"))
 }
 
 /// What becomes of `CS_TraceShadowRays_Checkerboard` with [`skip_shadow`]
