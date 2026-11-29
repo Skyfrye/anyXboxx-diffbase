@@ -27,7 +27,7 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
-use crate::emit::{RT_HITS_BASE, RT_HITS_FIRST_SLOT, RT_HITS_SLOTS, RT_HITS_STEPS, RT_HITS_TLAS_MARK, RT_HITS_TRACES, SLOT_RT_HITS, SLOT_TLAS};
+use crate::emit::{RT_HITS_BASE, RT_HITS_COUNTER, RT_HITS_FIRST_SLOT, RT_HITS_SLOTS, RT_HITS_STEPS, RT_HITS_TLAS_MARK, RT_HITS_TRACES, SLOT_RT_HITS, SLOT_TLAS, SLOT_TLASES};
 use crate::emit::bitcode::Cast;
 use crate::emit::rayquery::{RayDesc, op as rq_op, ray_flags};
 use crate::resource::BvhNodes;
@@ -538,7 +538,9 @@ impl<'a> Lower<'a> {
         ray: &Ray,
         guard: Option<V>,
     ) -> Result<(), Why> {
-        let tlas = self.s.root_rtas_handle(SLOT_TLAS);
+        // The host TLAS of each binding: a walk is traced in the one its
+        // header names.
+        let tlases = SLOT_TLASES.map(|slot| self.s.root_rtas_handle(slot));
         let rt_hits = self.s.root_uav_handle(SLOT_RT_HITS);
         let zero = self.s.m.i32(0);
         // The header of the structure a box node outside the window would be
@@ -560,7 +562,7 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let void = self.s.t.void;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-        let (k0, k1, k2, k3, k4, k6, k7, k8) = (k(self, 0), k(self, 1), k(self, 2), k(self, 3), k(self, 4), k(self, 6), k(self, 7), k(self, 8));
+        let (k0, k1, k3, k4, k6, k7, k8) = (k(self, 0), k(self, 1), k(self, 3), k(self, 4), k(self, 6), k(self, 7), k(self, 8));
         let (k22, k29) = (k(self, 22), k(self, 29));
         let sign_bit = k(self, 0x8000_0000);
         let f1_bits = k(self, 1.0f32.to_bits());
@@ -572,24 +574,28 @@ impl<'a> Lower<'a> {
         let mask_xyzw = self.s.m.i8(0xf);
         let mask_xyz = self.s.m.i8(0x7);
         let mask_x = self.s.m.i8(0x1);
-        let f0 = self.s.m.f32(0.0f32.to_bits());
 
-        // This lane's slot, 4..RT_HITS_SLOTS.
-        let tid = [k0, k1, k2].map(|c| self.s.op(head, "threadId.i32", Attr::ReadNone, i32t, 93, &[c]));
-        let (k2048, k65536) = (k(self, 2048), k(self, 65536));
-        let y_off = self.s.m.bin(head, Bin::Mul, tid[1], k2048);
-        let z_off = self.s.m.bin(head, Bin::Mul, tid[2], k65536);
-        let xy = self.s.m.bin(head, Bin::Add, tid[0], y_off);
-        let xyz = self.s.m.bin(head, Bin::Add, xy, z_off);
-        let first_slot = k(self, RT_HITS_FIRST_SLOT);
-        let spread = k(self, RT_HITS_SLOTS - RT_HITS_FIRST_SLOT);
-        let slot = self.s.m.bin(head, Bin::URem, xyz, spread);
-        let slot = self.s.m.bin(head, Bin::Add, slot, first_slot);
+        // This lane's slot: handed out by a counter at each hardware trace
+        // ([`RT_HITS_COUNTER`]), kept for the invocation in a variable of its
+        // own. (It was the thread's position, `x + 2048 y` wrapped at the
+        // window's size: lanes 120 rows apart, columns past 2048, and two
+        // trace dispatches running at once shared slots, so a lane read
+        // another lane's hit after its walk: hits of other places, a new
+        // pattern every frame.) A slot is handed out again only after all
+        // the window's others: far more than the lanes in flight on a card.
+        let slot_var = self.s.m.private_global("rt_hits_slot", k0);
+        let held = self.s.m.load(head, slot_var);
+        let first_slot = k(self, RT_HITS_FIRST_SLOT + 1);
+        // (None yet, as a walk that never traced: a slot no lane is given.)
+        let none_yet = self.s.m.cmp(head, pred::EQ, held, k0);
+        let counter_slot = k(self, RT_HITS_FIRST_SLOT);
+        let slot = self.s.m.select(head, none_yet, counter_slot, held);
         let slot_byte = self.s.m.bin(head, Bin::Shl, slot, k6);
-        let at = |l: &mut Self, b: usize, n: u32| {
+        let at_from = |l: &mut Self, b: usize, base: V, n: u32| {
             let n = l.s.m.i32(n);
-            l.s.m.bin(b, Bin::Add, slot_byte, n)
+            l.s.m.bin(b, Bin::Add, base, n)
         };
+        let at = |l: &mut Self, b: usize, n: u32| at_from(l, b, slot_byte, n);
 
         // The pointer's node (`pointer >> 3`, 64-bit) and whether it lies in the window.
         let lo = self.s.m.bin(head, Bin::LShr, pointer, k3);
@@ -641,8 +647,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(win_leaf, Term::CondBr(is_tri, tri_blk, join));
         self.s.m.terminate(out_blk, Term::CondBr(is_box, check_blk, join));
 
-        // 0) Only the root of a TLAS whose header the host wrote, of the bound
-        // TLAS, is traced; any other box outside the window is passed by.
+        // 0) Only the root of a TLAS whose header the host wrote, naming a
+        // binding, is traced; any other box outside the window is passed by.
         self.cur = check_blk;
         let (handle, byte, _) = header;
         let words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 16);
@@ -650,7 +656,9 @@ impl<'a> Lower<'a> {
         let mark = k(self, RT_HITS_TLAS_MARK);
         let root = k(self, 0x0d);
         let marked = self.s.m.cmp(check_end, pred::EQ, words[2], mark);
-        let bound = self.s.m.cmp(check_end, pred::EQ, words[5], k1);
+        let binding = self.s.m.bin(check_end, Bin::Sub, words[5], k1);
+        let bindings = k(self, SLOT_TLASES.len() as u32);
+        let bound = self.s.m.cmp(check_end, pred::IULT, binding, bindings);
         let rooted = self.s.m.cmp(check_end, pred::EQ, words[12], root);
         let ours = self.s.m.bin(check_end, Bin::And, marked, bound);
         let ours = self.s.m.bin(check_end, Bin::And, ours, rooted);
@@ -689,7 +697,16 @@ impl<'a> Lower<'a> {
         let count = words[3];
         self.s.m.terminate(check_end, Term::CondBr(ours, tlas_blk, join));
 
-        // 1) The TLAS: one hardware trace with the world ray.
+        // 1) The TLAS: one hardware trace with the world ray, into a slot of
+        // its own.
+        let counter_at = k(self, RT_HITS_COUNTER);
+        let add = k(self, 0);
+        let taken = self.s.op(tlas_blk, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[rt_hits, add, counter_at, undef_i32, undef_i32, k1]);
+        let spread = k(self, RT_HITS_SLOTS - RT_HITS_FIRST_SLOT - 1);
+        let new_slot = self.s.m.bin(tlas_blk, Bin::URem, taken, spread);
+        let new_slot = self.s.m.bin(tlas_blk, Bin::Add, new_slot, first_slot);
+        self.s.m.store(tlas_blk, slot_var, new_slot);
+        let new_byte = self.s.m.bin(tlas_blk, Bin::Shl, new_slot, k6);
         let first = if hit_first() { ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH } else { 0 };
         let opacity = if hit_cull_alpha() { ray_flags::CULL_NON_OPAQUE } else { ray_flags::FORCE_OPAQUE };
         let q = self.s.allocate_ray_query(tlas_blk, opacity | ray_flags::SKIP_PROCEDURAL_PRIMITIVES | first);
@@ -708,15 +725,66 @@ impl<'a> Lower<'a> {
             }
             None => t_max,
         };
-        self.s.ray_query_trace_ray_inline(
-            tlas_blk,
-            q,
-            tlas,
-            k0,
-            program_mask,
-            RayDesc { origin: ray.origin, t_min: f0, direction: ray.direction, t_max },
-        );
-        self.s.m.terminate(tlas_blk, Term::Br(loop_hdr));
+        // Past a hit the walk turned down: a root visited again with the same
+        // ray and extent (nothing committed since) traces on from just past
+        // that hit, as the console's walk goes on to the next candidate. (It
+        // traced from 0 again: the same hit, turned down again, until the
+        // step cap made the ray a miss. A GI ray leaving a wall finds the wall
+        // at t about 0, which the program's TMin turns down: the ray went out
+        // through the wall to the sky.)
+        let f32t = self.s.t.f32;
+        let ext_bits = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.extent, i32t);
+        let ox = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.origin[0], i32t);
+        let dy = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.direction[1], i32t);
+        let dz = self.s.m.cast(tlas_blk, Cast::Bitcast, ray.direction[2], i32t);
+        let key = self.s.m.bin(tlas_blk, Bin::Xor, ext_bits, ox);
+        let key = self.s.m.bin(tlas_blk, Bin::Xor, key, dy);
+        let k_rot = k(self, 0x9e37_79b9);
+        let dz = self.s.m.bin(tlas_blk, Bin::Mul, dz, k_rot);
+        let key = self.s.m.bin(tlas_blk, Bin::Xor, key, dz);
+        let key_var = self.s.m.private_global("rt_hits_key", k0);
+        let last_var = self.s.m.private_global("rt_hits_last_t", k0);
+        let last_key = self.s.m.load(tlas_blk, key_var);
+        let last_t = self.s.m.load(tlas_blk, last_var);
+        let again = self.s.m.cmp(tlas_blk, pred::EQ, key, last_key);
+        let past = self.s.m.bin(tlas_blk, Bin::Add, last_t, k1);
+        let t_min_bits = self.s.m.select(tlas_blk, again, past, k0);
+        let t_min = self.s.m.cast(tlas_blk, Cast::Bitcast, t_min_bits, f32t);
+        // (Not past the extent: then nothing is left to find.)
+        let t_min = {
+            let over = self.s.m.cmp(tlas_blk, pred::OGE, t_min, t_max);
+            self.s.m.select(tlas_blk, over, t_max, t_min)
+        };
+        // A new ray: nothing turned down yet.
+        self.s.m.store(tlas_blk, key_var, key);
+        let kept_t = self.s.m.select(tlas_blk, again, last_t, k0);
+        self.s.m.store(tlas_blk, last_var, kept_t);
+        // One trace a binding; the walk's binding picks it (the same for
+        // every lane of a walk of one top level).
+        let traced: Vec<usize> = (0..SLOT_TLASES.len()).map(|_| self.s.m.new_block()).collect();
+        let mut at_blk = tlas_blk;
+        for n in 0..traced.len() {
+            if n + 1 == traced.len() {
+                self.s.m.terminate(at_blk, Term::Br(traced[n]));
+            } else {
+                let kn = k(self, n as u32);
+                let is_n = self.s.m.cmp(at_blk, pred::EQ, binding, kn);
+                let next = self.s.m.new_block();
+                self.s.m.terminate(at_blk, Term::CondBr(is_n, traced[n], next));
+                at_blk = next;
+            }
+        }
+        for (n, &blk) in traced.iter().enumerate() {
+            self.s.ray_query_trace_ray_inline(
+                blk,
+                q,
+                tlases[n],
+                k0,
+                program_mask,
+                RayDesc { origin: ray.origin, t_min, direction: ray.direction, t_max },
+            );
+            self.s.m.terminate(blk, Term::Br(loop_hdr));
+        }
         let cont = self.s.ray_query_proceed(loop_hdr, q);
         self.s.m.terminate(loop_hdr, Term::CondBr(cont, loop_hdr, after_trace));
         let status = self.s.ray_query_state_i32(after_trace, rq_op::COMMITTED_STATUS, q);
@@ -745,9 +813,11 @@ impl<'a> Lower<'a> {
         // alpha test on it (a rejection there has no next hit to go on to).
         let geom_shifted = self.s.m.bin(b, Bin::Shl, geom_idx, k8);
         let geom_shifted = self.s.m.bin(b, Bin::Or, geom_shifted, k1);
-        let o36 = at(self, b, 36);
+        // The hit, should the walk turn it down: traced on from past it.
+        self.s.m.store(b, last_var, ray_t_bits);
+        let o36 = at_from(self, b, new_byte, 36);
         self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o36, undef_i32, t_num, u_num, v_num, geom_shifted, mask_xyzw, align4]);
-        let o52 = at(self, b, 52);
+        let o52 = at_from(self, b, new_byte, 52);
         self.s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[rt_hits, o52, undef_i32, prim_idx, k0, vertex_order, undef_i32, mask_xyz, align4]);
         let inst_shl = self.s.m.bin(b, Bin::Shl, inst_idx, k4);
         let inst_ptr = self.s.m.bin(b, Bin::Add, inst_shl, k22);

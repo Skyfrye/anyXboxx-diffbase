@@ -33,6 +33,14 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// hardware DXR Tier 1.1 top-level acceleration structure (`RaytracingAccelerationStructure`)
 /// bound via `SetComputeRootShaderResourceView(param, tlas_gpu_va)`.
 pub const SLOT_TLAS: u8 = 251;
+/// The root SRVs carrying the host TLASes of the title's top levels for the
+/// closest-hit lowering, one each: the top level whose header says `n`
+/// (1-based) is traced in `SLOT_TLASES[n - 1]`.
+pub const SLOT_TLASES: [u8; 4] = [249, 248, 247, 246];
+/// Whether root SRV `slot` carries a host TLAS ([`SLOT_TLAS`], [`SLOT_TLASES`]).
+pub fn is_tlas_slot(slot: u8) -> bool {
+    slot == SLOT_TLAS || SLOT_TLASES.contains(&slot)
+}
 /// The root UAV `u<SLOT_RT_HITS>` in [`ROOT_CBV_SPACE`] carrying the 16 MiB
 /// per-thread synthetic triangle-hit metadata scratch buffer (262,144 × 64B slots)
 /// written by hardware `RayQuery` closest-hit lowering and read by the shader's
@@ -47,6 +55,9 @@ pub const RT_HITS_SLOTS: u32 = 1 << 18;
 /// The first slot the lowering uses: the window's first MiB stays zero
 /// (its header and the bytes its parent-pointer lookups read).
 pub const RT_HITS_FIRST_SLOT: u32 = 1 << 14;
+/// The byte of the window holding the counter that hands out its slots
+/// (dword 14 of slot [`RT_HITS_FIRST_SLOT`], which no lane is given).
+pub const RT_HITS_COUNTER: u32 = RT_HITS_FIRST_SLOT * 64 + 56;
 /// The closest-hit lowering's node tests a lane may make in one invocation
 /// (`VICTORY_RT_CORES_HIT` walks are 3 to 4 tests each; the reflection trace
 /// has 7 walks).
@@ -755,7 +766,7 @@ impl Shader {
                 let mut rtas_tag = None;
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    let is_rtas = slot == SLOT_TLAS;
+                    let is_rtas = is_tlas_slot(slot);
                     let (var_u, shape, extra) = if is_rtas {
                         let u = *rtas_u.get_or_insert_with(|| {
                             let ty = self.m.named_struct(

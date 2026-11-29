@@ -191,6 +191,10 @@ const TLAS_STALE_FRAMES: u64 = 60;
 /// The TLAS bound for the title's traces is the largest of those built in the
 /// last this many frames.
 const TLAS_RECENT_FRAMES: u64 = 4;
+/// A binding of the closest-hit lowering whose top level was not built for
+/// this many frames may go to another (a list recorded since may still trace
+/// it: well past the frames a list waits).
+const TLAS_SLOT_IDLE: u64 = 16;
 
 /// Buffers that must remain alive until the command list building a BLAS/TLAS
 /// finishes on the GPU.
@@ -214,6 +218,12 @@ pub struct DxrScene {
     evicted_static: u64,
     pub remade: u64,
     tlases: HashMap<u64, HostTlas>,
+    /// The title's top levels (their addresses) the closest-hit lowering's
+    /// bindings hold, one each: a top level keeps its binding while the
+    /// title builds it, so its header names the same one from build to build.
+    tlas_slots: [Option<u64>; 4],
+    /// Top levels built while every binding was held by another.
+    pub tlas_unbound: u64,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
     /// A BLAS of one inactive triangle: the structure the inactive
@@ -243,6 +253,8 @@ impl DxrScene {
             evicted_static: 0,
             remade: 0,
             tlases: HashMap::new(),
+            tlas_slots: [None; 4],
+            tlas_unbound: 0,
             empty_tlas: None,
             inactive_blas: None,
             uploads: crate::dxr::UploadArena::default(),
@@ -330,6 +342,38 @@ impl DxrScene {
     /// Resolves a title TLAS address to its host hardware TLAS GPU VA.
     pub fn tlas_gpu_va(&self, title_tlas_va: u64) -> Option<u64> {
         self.tlases.get(&title_tlas_va).map(|t| t.as_buf.gpu_va)
+    }
+
+    /// The host TLAS of binding `n`: that of the top level holding it, or the
+    /// empty one.
+    pub fn slot_tlas_gpu_va(&self, n: usize) -> Option<u64> {
+        self.tlas_slots
+            .get(n)
+            .copied()
+            .flatten()
+            .and_then(|va| self.tlases.get(&va))
+            .or(self.empty_tlas.as_ref())
+            .map(|t| t.as_buf.gpu_va)
+    }
+
+    /// The binding of the top level at `title_tlas_va` (0-based), taken now if
+    /// it has none: a free one, or one whose top level the title stopped
+    /// building (none for [`TLAS_SLOT_IDLE`] frames). `None` if every binding
+    /// is held.
+    fn tlas_slot(&mut self, title_tlas_va: u64, now: u64) -> Option<usize> {
+        if let Some(n) = self.tlas_slots.iter().position(|s| *s == Some(title_tlas_va)) {
+            return Some(n);
+        }
+        let idle = |s: &Option<u64>| match s {
+            None => true,
+            Some(va) => self.tlases.get(va).is_none_or(|t| t.frame + TLAS_SLOT_IDLE < now),
+        };
+        let n = self.tlas_slots.iter().position(idle);
+        match n {
+            Some(n) => self.tlas_slots[n] = Some(title_tlas_va),
+            None => self.tlas_unbound += 1,
+        }
+        n
     }
 
     /// Returns the GPU VA of the largest live host TLAS (most resolved instances),
@@ -577,12 +621,16 @@ impl DxrScene {
         let host_va = as_buf.gpu_va;
         let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
         if crate::rtcores::closest_hit() {
-            // Whether the traces' bound TLAS (the largest recent one) is this
-            // one: the header says so, and the lowering traces only from a
-            // header that does (another TLAS's instance indices would name
-            // nodes of this one that are other instances, or none).
-            let primary = self.primary_tlas_gpu_va() == Some(host_va);
-            write_console_tlas_metadata(title_tlas_va, &resolved_src, primary);
+            // The binding this top level is traced in: the header names it, and
+            // the lowering traces a walk of it there (and from no header
+            // without one). It was the largest recent TLAS for every header
+            // that said "bound", written at each one's build: a top level
+            // walked after another grew larger traced that one with its own
+            // instance indices (other instances' nodes), and the others' walks
+            // found nothing.
+            let _ = host_va;
+            let slot = self.tlas_slot(title_tlas_va, frame);
+            write_console_tlas_metadata(title_tlas_va, &resolved_src, slot.map_or(0, |n| n as u32 + 1));
         }
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
@@ -720,7 +768,7 @@ fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
 /// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
 /// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
 /// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
-fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], primary: bool) {
+fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], binding: u32) {
     if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
         return;
     }
@@ -760,7 +808,7 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
     // bound TLAS, and only takes instance indices below the count.
     hdr[2] = victory_shader::emit::RT_HITS_TLAS_MARK;
     hdr[3] = resolved.len() as u32; // element count
-    hdr[5] = u32::from(primary);
+    hdr[5] = binding;
     hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
     // +52, +56: where the parent-pointer array lies, as the walk computes it:
     // `base + 4 * ((pointer >> 3) - (d13 >> 6) + (d14 >> 2))`, here the zeros
@@ -782,8 +830,10 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
         // every hit as opaque (no any-hit pass of the title's); the walk must
         // too: force-opaque set, force-non-opaque cleared, or it hands the
         // hit to the program's own any-hit loop (alpha test, commit) as a
-        // candidate.
-        let flags = ((inst.hit_flags >> 24) & !0x08) | 0x04;
+        // candidate. And front-counterclockwise (0x02) cleared: the hardware
+        // took it already in the face it reports (the walk's sign), so the
+        // walk taking it again turned the faces of such instances round.
+        let flags = ((inst.hit_flags >> 24) & !0x0a) | 0x04;
         node[13] = (inst.hit_flags & 0x00ff_ffff) | flags << 24;
         node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
         node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8

@@ -433,10 +433,37 @@ pub fn primary_tlas_gpu_va() -> Option<u64> {
 #[cfg(windows)]
 static PRIMARY_TLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The TLASes of the closest-hit lowering's bindings
+/// (`victory_shader::emit::SLOT_TLASES`); 0 none yet.
+#[cfg(windows)]
+static SLOT_TLASES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Remembers the scene's primary TLAS after a build changed it.
 #[cfg(windows)]
 fn note_primary(va: Option<u64>) {
     PRIMARY_TLAS.store(va.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+/// Remembers the scene's TLASes of the bindings after a build.
+#[cfg(windows)]
+fn note_slots(scene: &crate::dxr_scene::DxrScene) {
+    for (n, s) in SLOT_TLASES.iter().enumerate() {
+        s.store(scene.slot_tlas_gpu_va(n).unwrap_or(0), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The host TLAS of the closest-hit lowering's binding `n` (the empty one
+/// when no top level holds it), for `victory_shader::emit::SLOT_TLASES[n]`.
+#[cfg(windows)]
+pub fn slot_tlas_gpu_va(n: usize) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let known = SLOT_TLASES.get(n)?.load(std::sync::atomic::Ordering::Acquire);
+    if known != 0 {
+        return Some(known);
+    }
+    primary_tlas_gpu_va()
 }
 
 /// Writes a `RaytracingAccelerationStructure` SRV for the host TLAS matching
@@ -774,6 +801,7 @@ impl State {
                         match scene.build_tlas(list, build.dest, &instances) {
                             Ok((resolved, keep, old)) => {
                                 note_primary(scene.primary_tlas_gpu_va());
+                                note_slots(scene);
                                 rec.keep(keep.buffers);
                                 let now = crate::frame::current();
                                 if let Some(old) = old {

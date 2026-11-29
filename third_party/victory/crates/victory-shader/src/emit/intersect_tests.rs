@@ -683,7 +683,7 @@ fn the_closest_hit_lowering_validates_and_binds_the_hit_window() {
     ray_query_mode(RayQueryMode::ShadowsOnly);
     FORCE_SWITCHES.set(false);
     let (shader, _) = wide.expect("the 64-bit form lowers");
-    assert!(shader.root_srvs.contains(&super::SLOT_TLAS), "binds the TLAS");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLASES[0]), "binds the TLASes");
     assert!(shader.root_uavs.contains(&super::SLOT_RT_HITS), "binds the hit window");
     let (shader, _) = narrow.expect("the 32-bit form lowers");
     assert!(!shader.root_uavs.contains(&super::SLOT_RT_HITS), "the 32-bit form is emulated");

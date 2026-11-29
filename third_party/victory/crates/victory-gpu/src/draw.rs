@@ -2004,9 +2004,14 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TLAS {
-                        // Ours: the host hardware DXR Tier 1.1 TLAS GPU VA.
-                        if let Some(gpu) = crate::rtcores::primary_tlas_gpu_va() {
+                    if srv && victory_shader::emit::is_tlas_slot(slot) {
+                        // Ours: the host hardware DXR Tier 1.1 TLAS GPU VA
+                        // (the largest, or the top level of a binding).
+                        let gpu = match victory_shader::emit::SLOT_TLASES.iter().position(|&s| s == slot) {
+                            Some(n) => crate::rtcores::slot_tlas_gpu_va(n),
+                            None => crate::rtcores::primary_tlas_gpu_va(),
+                        };
+                        if let Some(gpu) = gpu {
                             // SAFETY: an open list; live TLAS stays alive via retirement.
                             unsafe {
                                 if compute {
