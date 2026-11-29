@@ -84,9 +84,10 @@ pub(super) fn watch() {
 }
 
 /// Whether draws of the G-buffer's programs are to be noted
-/// ([`gbuffer_drawn`]).
+/// ([`gbuffer_drawn`]): for ray reconstruction, or for the traced estimate
+/// of the indirect light (`crate::ambient::traced`), which reads them too.
 pub(crate) fn watching() -> bool {
-    WATCHING.load(Ordering::Relaxed)
+    WATCHING.load(Ordering::Relaxed) || crate::ambient::traced_wanted()
 }
 
 /// When ray reconstruction was asked for: the clock of
@@ -105,9 +106,9 @@ fn asked() -> bool {
 
 /// Whether a pixel program draws the G-buffer, by its name in the
 /// container: the title's deferred programs (`PS_*Deferred*`). Looked at
-/// only when ray reconstruction is asked for.
+/// only when ray reconstruction or the traced estimate is asked for.
 pub(crate) fn gbuffer_program(container: &[u8]) -> bool {
-    asked() && is_gbuffer_program(container)
+    (asked() || crate::ambient::traced_wanted()) && is_gbuffer_program(container)
 }
 
 fn is_gbuffer_program(container: &[u8]) -> bool {
@@ -667,7 +668,7 @@ fn lens(frame: &Frame) -> Lens {
 /// one the map folds over. In the vertex programs' space (axes as stored).
 /// [`SOURCE`]'s `title_normal` is this, for the tests.
 #[cfg(test)]
-fn decode_normal(g: u8, b: u8, a: u8) -> [f32; 3] {
+pub(crate) fn decode_normal(g: u8, b: u8, a: u8) -> [f32; 3] {
     let w = u32::from(g) | u32::from(b) << 8 | u32::from(a) << 16;
     let half = |q: u32| (q as f32 + 0.5) / 2047.5 - 1.0;
     let (ex, ey) = (half(w >> 12), half(w & 0xfff));
@@ -683,7 +684,7 @@ fn decode_normal(g: u8, b: u8, a: u8) -> [f32; 3] {
 /// The title's side, for the tests: a unit normal to the three bytes its
 /// deferred programs store.
 #[cfg(test)]
-fn encode_normal(n: [f32; 3]) -> (u8, u8, u8) {
+pub(crate) fn encode_normal(n: [f32; 3]) -> (u8, u8, u8) {
     let l1 = n[0].abs() + n[1].abs() + n[2].abs();
     let fold = (-n[2] / l1).clamp(0.0, 1.0);
     let axis = |c: f32| c / l1 + if c >= 0.0 { fold } else { -fold };
@@ -706,7 +707,7 @@ fn decode_f0(e: f32) -> f32 {
 /// `fit_solve` finds it: `m` scaled to unit size, then `X = (X + X^-T) / 2`
 /// sixteen times. `None` for a matrix too near a singular one to say.
 #[cfg(test)]
-fn nearest_orthogonal(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+pub(crate) fn nearest_orthogonal(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
     let cross = |a: [f32; 3], b: [f32; 3]| {
         [
             a[1] * b[2] - a[2] * b[1],
@@ -1009,7 +1010,7 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn buffer(
+pub(crate) fn buffer(
     device: &ID3D12Device,
     kind: D3D12_HEAP_TYPE,
     bytes: u64,
@@ -1180,7 +1181,7 @@ unsafe impl Sync for Targets {}
 const NORMALS_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const ALBEDO_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-fn texture(
+pub(crate) fn texture(
     device: &ID3D12Device,
     (w, h): (u32, u32),
     format: DXGI_FORMAT,
@@ -1239,7 +1240,7 @@ fn targets(device: &ID3D12Device, size: (u32, u32)) -> Result<Arc<Targets>, Stri
 }
 
 /// The format a shader reads a depth texture of `format` through.
-fn depth_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn depth_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
@@ -1256,7 +1257,7 @@ fn depth_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
 /// The format a shader reads (or writes) a colour texture of `format`
 /// through: a typeless one as the title draws it (its G-buffer's albedo is
 /// sRGB).
-fn colour_view(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
+pub(crate) fn colour_view(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_R8G8B8A8_TYPELESS if srgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
         DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1280,16 +1281,16 @@ fn store_view(format: DXGI_FORMAT) -> DXGI_FORMAT {
 
 /// The formats the normals and specular targets are decoded from: 8 bits a
 /// channel, read as plain unsigned values (never as sRGB).
-const BYTES: &[u32] = &[
+pub(crate) const BYTES: &[u32] = &[
     DXGI_FORMAT_R8G8B8A8_TYPELESS.0 as u32,
     DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
 ];
 /// The fewest targets of the set the normals and specular are decoded
 /// from: the deferred programs' full set (five or six; a set of three is
 /// another pass's, with other encodings).
-const DECODED_SET: usize = 5;
+pub(crate) const DECODED_SET: usize = 5;
 
-fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+pub(crate) fn srv(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -1328,7 +1329,7 @@ fn fit_uav() -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 /// G-buffer target `index`, if one was seen at the render size (in a set of
 /// at least `set` targets, of one of `formats`; any for none), moved to a
 /// shader-readable state on `pass`'s list.
-fn gbuffer_target<'a>(
+pub(crate) fn gbuffer_target<'a>(
     pass: &mut crate::external::Pass<'a>,
     index: usize,
     size: (u32, u32),

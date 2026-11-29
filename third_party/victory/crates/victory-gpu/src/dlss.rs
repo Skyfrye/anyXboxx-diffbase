@@ -1204,6 +1204,26 @@ pub(crate) struct Guides<'a> {
     pub(crate) view_to_clip: [f32; 16],
 }
 
+/// Notes the camera and motion values of a title's upscale dispatch, at
+/// every one, DLSS or not: the traced estimate of the indirect light
+/// (`VICTORY_AMBIENT=traced`) takes its projection (planes and vertical
+/// field of view), its motion scale and, where the G-buffer has none, the
+/// motion texture from here. `motion` is the title's texture (our console
+/// object) or null.
+pub fn note_upscale(near: f32, far: f32, fov_y: f32, motion_scale: [f32; 2], render: [u32; 2], motion: *const c_void) {
+    if !crate::ambient::traced_wanted() {
+        return;
+    }
+    crate::ambient::traced::note_upscale(crate::ambient::traced::Noted {
+        near,
+        far,
+        fov_y,
+        motion_scale,
+        render,
+        motion: motion as usize,
+    });
+}
+
 /// Records DLSS's evaluation with `feature` at this place of title list
 /// `list`, with the textures FidelityFX would have been given. It runs when
 /// the list's translation gets there; `failed` is called then if it could

@@ -654,6 +654,14 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> 
         return ERROR_PARAMETER;
     }
     note("dispatch", desc);
+    // The camera, for the traced estimate of the indirect light, whoever
+    // upscales.
+    // SAFETY: a description of the title's: its type first.
+    if unsafe { (*desc).ty } == DISPATCH_UPSCALE {
+        // SAFETY: a description of this type.
+        let d = unsafe { &*desc.cast::<DispatchUpscale>() };
+        dlss::note_upscale(d.near, d.far, d.fov, d.motion_scale, d.render, d.motion.resource);
+    }
     let Some(ours) = ours(context) else {
         let Some(console) = console() else {
             return ERROR;

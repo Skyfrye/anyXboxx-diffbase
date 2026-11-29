@@ -42,4 +42,59 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    traced_hw(&here);
+}
+
+/// The traced estimate's hardware traces (`src/ambient/traced_hw.hlsl`):
+/// inline ray queries need shader model 6.5, which only DXC compiles. The
+/// Windows SDK's `dxc.exe` (or `VICTORY_DXC`) compiles it into the output
+/// directory; without one the file is empty and the engine runs that part
+/// without its traces (it says so).
+fn traced_hw(here: &Path) {
+    let source = here.join("src/ambient/traced_hw.hlsl");
+    println!("cargo:rerun-if-changed={}", source.display());
+    println!("cargo:rerun-if-changed={}", here.join("src/ambient/traced_common.hlsl").display());
+    println!("cargo:rerun-if-env-changed=VICTORY_DXC");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("traced_hw.cso");
+    let made = dxc().is_some_and(|dxc| {
+        let run = std::process::Command::new(&dxc)
+            .args(["-nologo", "-T", "cs_6_5", "-E", "trace", "-HV", "2018", "-O3", "-Fo"])
+            .arg(&out)
+            .arg(&source)
+            .output();
+        match run {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                println!(
+                    "cargo:warning=traced_hw.hlsl did not compile with {}: {}",
+                    dxc.display(),
+                    String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or_default()
+                );
+                false
+            }
+            Err(e) => {
+                println!("cargo:warning=traced_hw.hlsl: cannot run {}: {e}", dxc.display());
+                false
+            }
+        }
+    });
+    if !made {
+        let _ = std::fs::write(&out, []);
+    }
+}
+
+/// `VICTORY_DXC`, else the newest Windows SDK's x64 `dxc.exe`.
+fn dxc() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("VICTORY_DXC") {
+        return Some(p.into());
+    }
+    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&kits)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path().join(r"x64\dxc.exe"))
+        .filter(|p| p.exists())
+        .collect();
+    found.sort();
+    found.pop()
 }
