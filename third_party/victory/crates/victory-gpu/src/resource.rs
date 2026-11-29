@@ -1359,6 +1359,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// A copy of the title's wrote it or read it: its host copies keep every
+    /// level ([`mip_skip`] does not apply).
+    whole: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1401,10 +1404,51 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
 /// The level a host copy begins at for views that start at `first`: one the
 /// host can have as a texture's level 0 ([`read_from`]; block-compressed
 /// formats in whole blocks).
+/// How many of the largest levels of a large block-compressed texture the
+/// title fills are left out of its host copy (`VICTORY_TEXTURE_MIP_SKIP`, 0
+/// by default, at most 2): its views show the next level as their first. A
+/// texture setting for cards with less memory: each level left out takes
+/// three quarters of the copy's memory and upload away. Only for textures
+/// whose level left at the top still has 256 texels a side (material
+/// textures; small ones, lookup tables, palettes and fonts are whole), and
+/// never for render targets, depth or unordered-access textures.
 #[cfg(windows)]
-fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
+pub(crate) fn mip_skip() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MIP_SKIP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2)
+    })
+}
+
+/// A copy of the title's names texture `this` (as its destination or its
+/// source): its levels are counted from the title's level 0, so its host
+/// copies keep every level from now on, and one made with levels left out
+/// ([`mip_skip`]) is made again whole.
+#[cfg(windows)]
+pub(crate) fn no_skip(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() || mip_skip() == 0 {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.host.whole.swap(true, Relaxed) {
+        return;
+    }
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if !made.as_ref().is_some_and(|(host, _)| host.base > 0) {
+        return;
+    }
+    crate::texture::unstage(this);
+    r.host.grown.store(true, Relaxed);
+    if let Some(old) = made.take() {
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+    }
+}
+
+#[cfg(windows)]
+fn base_level(desc: &ResourceDesc, first: u32, may_skip: bool) -> u32 {
     const TEXTURE_2D: u32 = 3;
-    if first == 0
+    if (first == 0 && (mip_skip() == 0 || !may_skip))
         || !fills(desc)
         || desc.dimension != TEXTURE_2D
         || desc.depth_or_array_size != 1
@@ -1421,12 +1465,29 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
         return 0;
     }
     let block = u64::from(layout.desc.block.max(1));
+    let skip = if may_skip { skipped_levels(desc, block) } else { 0 };
+    let first = first.max(skip);
+    if first == 0 {
+        return 0;
+    }
     let mut base = read_from(layout, first).min(u32::from(desc.mip_levels) - 1);
     let whole = |side: u64| side != 0 && side.is_multiple_of(block);
     while base > 0 && !(whole(desc.width >> base) && whole(u64::from(desc.height) >> base)) {
         base -= 1;
     }
     base
+}
+
+/// [`mip_skip`] for a texture of `desc` whose format has blocks of `block`
+/// texels a side: 0 for one it does not apply to.
+#[cfg(windows)]
+fn skipped_levels(desc: &ResourceDesc, block: u64) -> u32 {
+    let skip = mip_skip();
+    let big = |side: u64| side >> skip >= 256;
+    if skip == 0 || block < 4 || !big(desc.width) || !big(u64::from(desc.height)) || u32::from(desc.mip_levels) <= skip + 1 {
+        return 0;
+    }
+    skip
 }
 
 /// The bytes of title memory a placed texture with the resource description
@@ -1514,7 +1575,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, first, !r.host.whole.load(Relaxed)) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1832,11 +1893,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
+            let may_skip = !r.host.whole.load(Relaxed);
             if first != u32::MAX {
-                base = base_level(&r.desc, first);
+                base = base_level(&r.desc, first, may_skip);
+            } else if mip_skip() > 0 {
+                // Not viewed yet: as a view of all of it would have it.
+                base = base_level(&r.desc, 0, may_skip);
             }
-            // The store has its larger levels: made whole at once.
+            // The store has its larger levels: made whole at once (not with
+            // levels left out on purpose).
             if base > 0
+                && mip_skip() == 0
                 && tiled.is_none()
                 && let Some(found) = stored_levels(r, first)
             {
@@ -3072,6 +3139,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            whole: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
