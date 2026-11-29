@@ -154,9 +154,28 @@ pub fn hit_headers() -> bool {
     std::env::var_os("VICTORY_RT_CORES_HIT").is_some_and(|v| v == "1")
 }
 
+/// The face the closest-hit walk is told a hit is on
+/// (`VICTORY_RT_CORES_HIT_FACE`): 1 `front` (default), 0 `hw` the hardware's,
+/// 2 `back`, 3 `flip` (diagnostics).
+///
+/// Every hit a front face by default: with the hardware's face, dark blots
+/// sat on walls and curbs in Mandy's walk, gone with `front` and worse with
+/// `flip` (runs wk56, wf58, wl58, 2026-11-29). The title's GI takes a back
+/// face as a probe inside geometry and darkens it; whether a surface is
+/// two-sided it reads per geometry, and pre-built structures are decoded
+/// into one geometry, so that lookup is another surface's.
+pub fn hit_face() -> u8 {
+    match std::env::var("VICTORY_RT_CORES_HIT_FACE").as_deref() {
+        Ok("hw") => 0,
+        Ok("back") => 2,
+        Ok("flip") => 3,
+        _ => 1,
+    }
+}
+
 /// The diagnostics switches of the closest-hit lowering, for the cache key.
 pub fn hit_diag_key() -> Vec<u8> {
-    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha()];
+    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha(), hit_face()];
     k.extend_from_slice(&hit_tmax().unwrap_or(-1.0).to_le_bytes());
     k
 }
@@ -1014,7 +1033,15 @@ impl<'a> Lower<'a> {
         let ray_t_bits = self.s.m.cast(b, Cast::Bitcast, ray_t_f, i32t);
         let bary_u_bits = self.s.m.cast(b, Cast::Bitcast, bary_u_f, i32t);
         let bary_v_bits = self.s.m.cast(b, Cast::Bitcast, bary_v_f, i32t);
-        let flip = self.s.m.select(b, front, k0, sign_bit);
+        // (`VICTORY_RT_CORES_HIT_FACE`: `front` every hit a front face,
+        // `back` every hit a back face, `flip` the hardware's turned round;
+        // diagnostics of the face the walk is told.)
+        let flip = match hit_face() {
+            1 => k0,
+            2 => sign_bit,
+            3 => self.s.m.select(b, front, sign_bit, k0),
+            _ => self.s.m.select(b, front, k0, sign_bit),
+        };
         let t_num = self.s.m.bin(b, Bin::Xor, ray_t_bits, flip);
         let u_num = self.s.m.bin(b, Bin::Xor, bary_u_bits, flip);
         let v_num = self.s.m.bin(b, Bin::Xor, bary_v_bits, flip);
