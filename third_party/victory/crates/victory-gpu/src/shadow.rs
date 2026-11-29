@@ -2791,9 +2791,14 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 ///   with `VICTORY_SEND_CHANGED`).
 /// - Another host copy of the same bytes (a texture placed there) does not
 ///   see what shaders wrote through title memory.
+///
+/// On by default (`=0` off) with a 16 MiB floor ([`wc_no_back_min`]): Mandy
+/// walk 21.6 -> 29.9 fps, frames over 50 ms 39% -> 14%; first scene 21.0 ->
+/// 25.3 (runs wa73/wb73, fa73/fb73, 2026-11-29). Still frames blinking at the
+/// dock 2% -> 3% (pa71/pc72); with a 1 MiB floor 20% (pb71).
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_none_or(|v| v != "0"))
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -2801,7 +2806,7 @@ fn wc_no_back() -> bool {
 /// says most of the saving is in a few copies of hundreds of MB; 0: all).
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024)
+    *MIN.get_or_init(|| std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16384) * 1024)
 }
 
 /// Bytes shaders were declared to write in write-combined copies and that
