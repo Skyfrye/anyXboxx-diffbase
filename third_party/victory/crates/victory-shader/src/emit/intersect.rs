@@ -94,6 +94,11 @@ thread_local! {
     /// The instance inclusion mask the ray-query lowering traces with
     /// ([`ray_query_mask`]).
     static RAY_QUERY_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0xff) };
+    /// The closest-hit lowering's walk sites so far on this thread: each
+    /// site's number goes into its ray key, so two walks of one program that
+    /// trace the same ray in the same TLAS (a GI program's first walk and its
+    /// back-face walk) never take each other's last hit as their own.
+    static HIT_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The hardware traces a lane may make in one invocation in the closest-hit
@@ -167,8 +172,23 @@ pub fn hit_headers() -> bool {
 pub fn hit_face() -> u8 {
     match std::env::var("VICTORY_RT_CORES_HIT_FACE").as_deref() {
         Ok("hw") => 0,
+        Ok("front") => 1,
         Ok("back") => 2,
         Ok("flip") => 3,
+        // `mixed` (opt-in): the hardware's face for the
+        // structures the title builds, front for the pre-built ones it
+        // unpacked (decoded into one geometry: the title's two-sided lookup
+        // by geometry is another surface's there). With `front` for all a
+        // dark blot stayed on the dock's door; with `hw` for all it went
+        // and 39% of still frames blinked (pg76, pi76, 2026-11-29). Mixed: the
+        // device was removed at the dock twice (pj79, pj80): opt-in.
+        // With each walk site's own key the hardware's face clears the door's
+        // blot (rec-dock3) but still blinks 25-28% of still frames, the whole
+        // picture darkening at times (pw93, pw94); front stays at 2% (pf95).
+        // Mixed (default with real normals, 2026-11-29 afternoon): the door
+        // clean AND 2% (pm96, rec-dock5); its earlier crashes (pj79/pj80) were
+        // the pool's early retire and the driver state of that morning.
+        _ if hit_normals() => 4,
         _ => 1,
     }
 }
@@ -994,8 +1014,19 @@ impl<'a> Lower<'a> {
         // that visit traced again from 0, found the nearer surface the walk
         // had turned down, and wrote it over the lane's slot that held the
         // hit the walk took.)
+        // (And the walk site: walks 1 and 4 of the probe program, 1 and 7 of
+        // the gathers, trace the same ray in the same TLAS; with one key the
+        // back-face walk started past the first walk's hit, found the back of
+        // a thin railing, and the probe went black, every update.)
+        let site = HIT_SITE.with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n
+        });
+        let k_site = k(self, site.wrapping_mul(0x27d4_eb2f) | 1);
         let k_bind = k(self, 0x85eb_ca6b);
         let bind_mix = self.s.m.bin(tlas_blk, Bin::Mul, binding, k_bind);
+        let bind_mix = self.s.m.bin(tlas_blk, Bin::Xor, bind_mix, k_site);
         let key = self.s.m.bin(tlas_blk, Bin::Xor, bind_mix, ox);
         let key = self.s.m.bin(tlas_blk, Bin::Xor, key, dy);
         let k_rot = k(self, 0x9e37_79b9);
@@ -1092,6 +1123,17 @@ impl<'a> Lower<'a> {
         let ray_t_bits = self.s.m.cast(b, Cast::Bitcast, ray_t_f, i32t);
         let bary_u_bits = self.s.m.cast(b, Cast::Bitcast, bary_u_f, i32t);
         let bary_v_bits = self.s.m.cast(b, Cast::Bitcast, bary_v_f, i32t);
+        // The hit triangle's normal from the host's pool (0: none) and whether
+        // its structure is a pre-built one ([`hit_normals`]), looked up first:
+        // the face below depends on it.
+        let (b, looked) = if hit_normals() {
+            let block = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
+            let (end, packed, prebuilt) = self.s.hit_normal_lookup_flagged(b, block, geom_idx, prim_idx);
+            (end, Some((packed, prebuilt)))
+        } else {
+            (b, None)
+        };
+        let store_hit_end = b;
         // (`VICTORY_RT_CORES_HIT_FACE`: `front` every hit a front face,
         // `back` every hit a back face, `flip` the hardware's turned round;
         // diagnostics of the face the walk is told.)
@@ -1099,6 +1141,16 @@ impl<'a> Lower<'a> {
             1 => k0,
             2 => sign_bit,
             3 => self.s.m.select(b, front, sign_bit, k0),
+            4 => {
+                let hw = self.s.m.select(b, front, k0, sign_bit);
+                match looked {
+                    Some((_, prebuilt)) => {
+                        let is_pre = self.s.m.cmp(b, pred::NE, prebuilt, k0);
+                        self.s.m.select(b, is_pre, k0, hw)
+                    }
+                    None => k0,
+                }
+            }
             _ => self.s.m.select(b, front, k0, sign_bit),
         };
         let t_num = self.s.m.bin(b, Bin::Xor, ray_t_bits, flip);
@@ -1136,14 +1188,11 @@ impl<'a> Lower<'a> {
         // in a variable of the lane's as the slot is: the walk tests the
         // triangle of the last trace.
         let normal_var = self.s.m.private_global("rt_hits_normal", k0);
-        let store_end = if hit_normals() {
-            let block = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
-            let (end, packed) = self.s.hit_normal_lookup(b, block, geom_idx, prim_idx);
-            self.s.m.store(end, normal_var, packed);
-            end
-        } else {
-            b
-        };
+        if let Some((packed, _)) = looked {
+            self.s.m.store(b, normal_var, packed);
+        }
+        let _ = store_hit_end;
+        let store_end = b;
         self.s.m.terminate(store_end, Term::Br(join));
 
         // 2) The window's BLAS root: this lane's triangle.

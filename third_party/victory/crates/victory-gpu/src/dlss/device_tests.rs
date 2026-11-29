@@ -220,6 +220,7 @@ fn dlss_upscales_synthetic_frames_on_the_card() {
             reset: frame == 0,
             pre_exposure: 1.0,
             frame_ms: 16.7,
+            camera: None,
         };
         let textures = Textures {
             color: &colour,
@@ -396,6 +397,7 @@ fn dlss_evaluates_title_textures_on_a_host_list() {
             reset: frame == 0,
             pre_exposure: 1.0,
             frame_ms: 16.7,
+            camera: None,
         };
         evaluate_in(&feature, &mut pass, &inputs, &values)
             .expect("DLSS evaluates on the title's textures");
@@ -414,6 +416,7 @@ fn dlss_evaluates_title_textures_on_a_host_list() {
         reset: false,
         pre_exposure: 1.0,
         frame_ms: 16.7,
+        camera: None,
     };
     let why = evaluate_in(
         &feature,
@@ -724,6 +727,7 @@ fn ray_reconstruction_denoises_synthetic_frames_on_the_card() {
             reset: frame == 0,
             pre_exposure: 1.0,
             frame_ms: 16.7,
+            camera: None,
         };
         let aspect = render.0 as f32 / render.1 as f32;
         let textures = Textures {
@@ -857,6 +861,7 @@ fn ray_reconstruction_evaluates_title_textures_on_a_host_list() {
             reset: false,
             pre_exposure: 1.0,
             frame_ms: 16.7,
+            camera: None,
         };
         rr::evaluate_in(&feature, &mut pass, &inputs, &values)
             .expect("ray reconstruction evaluates on the title's textures");

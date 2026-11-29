@@ -3618,10 +3618,22 @@ impl State {
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            match self.ambient(list, p, role) {
+                crate::ambient::Recorded::Nothing => {}
+                crate::ambient::Recorded::Bindings => {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
+                // A view heap of ours was set: the title's heaps and every
+                // binding are set again at the next bind, as after a replay.
+                crate::ambient::Recorded::Heaps => {
+                    self.host_pipeline = 0;
+                    self.host_roots = [0; 2];
+                    self.host_heaps = [0; 2];
+                    self.host_heaps_set = false;
+                }
+            }
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -3688,11 +3700,11 @@ impl State {
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
-    /// (`crate::ambient`). Whether it recorded anything.
-    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, SPECULAR, Views};
+    /// (`crate::ambient`). What it recorded.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> crate::ambient::Recorded {
+        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Recorded, Role, SPECULAR, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
-            return false;
+            return Recorded::Nothing;
         };
         let entry = |kind: ResourceType, at: (u8, u32)| self.table_view(t, true, kind, at);
         let at = match role {
@@ -3704,38 +3716,41 @@ impl State {
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air | Role::Specular => image,
+            Role::Radiance | Role::Air | Role::Specular => image.clone(),
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, image_resource)), Some((seen, depth, depth_resource))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
-            return false;
+            return Recorded::Nothing;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if matches!(role, Role::Resolve | Role::Specular) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
-            return false;
+            return Recorded::Nothing;
         }
         crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
+            image_resource: Some(image_resource),
+            depth_resource: Some(depth_resource),
         })
     }
 
     /// The view a shader of the bound pipeline reads through a table, at
     /// (root parameter, dwords into the table): its texture's or buffer's
-    /// description and its place in the bound view heap. Tables made afresh
-    /// for the draw are found where they were made (`ambient_tables`).
+    /// description, its place in the bound view heap and its host texture.
+    /// Tables made afresh for the draw are found where they were made
+    /// (`ambient_tables`).
     fn table_view(
         &self,
         t: &crate::pipeline::Translated,
         compute: bool,
         kind: ResourceType,
         (slot, offset): (u8, u32),
-    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+    ) -> Option<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
         let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()?;
         t.used.iter().find(|u| {
             u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -3754,7 +3769,7 @@ impl State {
         let host = crate::resource::host_resource(resource as This)?;
         // SAFETY: a live resource.
         let desc = unsafe { host.GetDesc() };
-        Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+        Some((desc, heap.gpu_handle((start + offset * 4) / 32), host.clone()))
     }
 
     /// The place in the bound view heap of the view a shader of the bound

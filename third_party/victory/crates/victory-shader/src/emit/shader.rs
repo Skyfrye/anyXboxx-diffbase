@@ -79,7 +79,7 @@ pub const RT_HITS_COUNTER: u32 = RT_HITS_FIRST_SLOT * 64 + 56;
 /// The closest-hit lowering's node tests a lane may make in one invocation
 /// (`VICTORY_RT_CORES_HIT` walks are 3 to 4 tests each; the reflection trace
 /// has 7 walks).
-pub const RT_HITS_STEPS: u32 = 64;
+pub const RT_HITS_STEPS: u32 = 256;
 /// The hardware traces a lane may make in one invocation (the reflection
 /// trace has 7 walks).
 pub const RT_HITS_TRACES: u32 = 8;

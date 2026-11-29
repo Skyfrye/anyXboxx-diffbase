@@ -284,6 +284,11 @@ pub(super) fn frame(d: &DispatchUpscale, t: &Tweaks) -> dlss::Frame {
         reset: d.reset != 0,
         pre_exposure: d.pre_exposure,
         frame_ms: d.frame_ms,
+        camera: Some(dlss::Camera {
+            near: d.near,
+            far: d.far,
+            fov_y: d.fov,
+        }),
     }
 }
 
@@ -409,6 +414,12 @@ mod tests {
         assert_eq!(f.render, (1280, 720));
         assert!(f.reset);
         assert_eq!((f.pre_exposure, f.frame_ms), (0.5, 33.3));
+        assert_eq!(f.camera, Some(dlss::Camera::default()));
+        d.near = 0.15;
+        d.far = 5000.0;
+        d.fov = 0.9;
+        let c = frame(&d, &Tweaks::default()).camera.unwrap();
+        assert_eq!((c.near, c.far, c.fov_y), (0.15, 5000.0, 0.9));
         let flipped = Tweaks::parse(Some("1,-1"), Some("-1"), None);
         let g = frame(&d, &flipped);
         assert_eq!(g.jitter, [0.25, 0.125]);

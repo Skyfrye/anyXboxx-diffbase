@@ -27,6 +27,10 @@
 //! - unset or `0`/`off`: the title's own output.
 //! - a number: that share of the estimate (1: all of it).
 //! - `constant:<level>`: the constant, as beloooo's fork has it.
+//! - `traced`: an estimate of our own with occlusion, traced through the
+//!   depth (and, by a switch, the hardware structure) and denoised
+//!   ([`traced`]); the estimate here gives it the light of what the screen
+//!   does not show.
 //!
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //!
@@ -40,6 +44,13 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{HostList, host};
+
+pub(crate) mod traced;
+
+/// Whether `VICTORY_AMBIENT=traced` ([`traced::wanted`]).
+pub(crate) fn traced_wanted() -> bool {
+    traced::wanted()
+}
 
 /// Programs of the title the stand-in follows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,11 +99,16 @@ enum Set {
     Off,
     Estimate(f32),
     Constant(f32),
+    /// [`traced`]'s.
+    Traced,
 }
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    if set.eq_ignore_ascii_case("traced") {
+        return Set::Traced;
+    }
     match set.strip_prefix("constant:") {
         Some(level) => number(level).map_or(Set::Off, Set::Constant),
         None => number(set).map_or(Set::Off, Set::Estimate),
@@ -595,6 +611,16 @@ static ESTIMATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What a stand-in recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Recorded {
+    Nothing,
+    /// Its root signature and pipeline replaced the list's.
+    Bindings,
+    /// And its own view heap (the traced estimate's) the title's.
+    Heaps,
+}
+
 /// What the passes read and write, as views in the heap the list has set.
 pub(crate) struct Views {
     /// The image the title's program just wrote.
@@ -604,30 +630,39 @@ pub(crate) struct Views {
     /// The size of the image, and how many slices it has.
     pub(crate) size: [u32; 2],
     pub(crate) slices: u32,
+    /// The textures behind `image` and `depth` (the traced estimate makes
+    /// views of its own of them).
+    pub(crate) image_resource: Option<ID3D12Resource>,
+    pub(crate) depth_resource: Option<ID3D12Resource>,
 }
 
 /// After the title's program of that role, in `list` with the program's view
-/// heap set. Replaces the list's compute root signature and pipeline; false
-/// if it recorded nothing.
-pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+/// heap set. Replaces the list's compute root signature and pipeline (and,
+/// traced, its view heap); what it recorded.
+pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> Recorded {
     use std::sync::atomic::Ordering;
     let Some(pass) = pass() else {
-        return false;
+        return Recorded::Nothing;
     };
+    let traced = set() == Set::Traced;
     let (level, constant) = match set() {
-        Set::Off => return false,
+        Set::Off => return Recorded::Nothing,
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
+        // (The estimate here is made as for a share of 1; the traced passes
+        // write the light.)
+        Set::Traced => (1.0, 0.0),
     };
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
-        return false;
+        return Recorded::Nothing;
     }
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
-        return false;
+        return Recorded::Nothing;
     }
     let size = u64::from(views.size[0]) << 32 | u64::from(views.size[1]);
-    if role == Role::Specular && (specular() == 0.0 || ESTIMATED.load(Ordering::Relaxed) != size) {
-        return false;
+    // (Traced: no light around per pixel is kept for the reflections' bound.)
+    if role == Role::Specular && (traced || specular() == 0.0 || ESTIMATED.load(Ordering::Relaxed) != size) {
+        return Recorded::Nothing;
     }
     // The first few of each role.
     static SAID: Mutex<[u32; 4]> = Mutex::new([0; 4]);
@@ -661,7 +696,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // The light around each pixel is kept for the reflections' bound, where
     // the picture fits its buffer.
     words[15] = u32::from(
-        specular() > 0.0 && u64::from(views.size[0]) * u64::from(views.size[1]) * 4 <= ESTIMATE_BYTES,
+        !traced && specular() > 0.0 && u64::from(views.size[0]) * u64::from(views.size[1]) * 4 <= ESTIMATE_BYTES,
     );
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -687,6 +722,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                if traced
+                    && let Some(radiance) = &views.image_resource
+                    && traced::keep(list, radiance, &pass.points, &pass.cells)
+                {
+                    return Recorded::Heaps;
+                }
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Specular => run(&pass.specular, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
@@ -696,11 +737,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
+                // Without the traced passes (not built, inputs refused): the
+                // estimate here, raised as for a share of 1.
+                if traced
+                    && let (Some(light), Some(depth)) = (&views.image_resource, &views.depth_resource)
+                    && traced::resolve(list, light, depth, views.size, &pass.points, &pass.cells)
+                {
+                    return Recorded::Heaps;
+                }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }
-    true
+    Recorded::Bindings
 }
 
 #[cfg(test)]
@@ -715,6 +764,8 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+        assert_eq!(parse("traced"), Set::Traced);
+        assert_eq!(parse(" Traced "), Set::Traced);
     }
 
     #[test]
