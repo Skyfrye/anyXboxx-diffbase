@@ -503,14 +503,9 @@ version = 4
                     on(RT_CORES, "1"),
                     on(RT_CORES_TRACE, "1"),
                     on(BVH_BUILDER, "0"),
-                    on(AMBIENT, "0"),
+                    on(AMBIENT, "0.8"),
                     on(BVH_MISS, "1"),
                     on(MERGE_SETTLE, "4"),
-                    on(RT_CORES_HIT, "1"),
-                    on(
-                        RT_CORES_HIT_ONLY,
-                        "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"
-                    ),
                     on(RT_TRACE_MASKS, "1"),
                     on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
                     on(FIRST_UPLOAD_FRONT, "1")
@@ -573,8 +568,8 @@ version = 4
         for (name, value) in anyxboxx::run::RT_CORES {
             assert_eq!(get(&pairs, name), Some(*value), "{name}");
         }
-        assert_eq!(anyxboxx::run::RT_CORES.len(), 9);
-        assert_eq!(get(&pairs, AMBIENT), Some("0"));
+        assert_eq!(anyxboxx::run::RT_CORES.len(), 7);
+        assert_eq!(get(&pairs, AMBIENT), Some("0.8"));
         // The sun shadow traces run with the RT cores: the profile's 0 is left out there only.
         assert_eq!(features.profile_drops(&RTX), &[RT_SHADOW_TRACE]);
         assert!(features.profile_drops(&NO_DXR).is_empty());

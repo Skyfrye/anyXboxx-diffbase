@@ -88,9 +88,7 @@ def test_the_rt_cores_set_is_the_play_sets_ray_tracing():
     # nb3/ports 4f4ceb88): real GI from the closest-hit traces, so no ambient stand-in.
     assert dict(rust_table("RT_CORES")) == {
         "VICTORY_RT_CORES": "1", "VICTORY_RT_CORES_TRACE": "1", "VICTORY_BVH_BUILDER": "0",
-        "VICTORY_AMBIENT": "0", "VICTORY_BVH_MISS": "1", "VICTORY_MERGE_SETTLE": "4",
-        "VICTORY_RT_CORES_HIT": "1",
-        "VICTORY_RT_CORES_HIT_ONLY": "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer",
+        "VICTORY_AMBIENT": "0.8", "VICTORY_BVH_MISS": "1", "VICTORY_MERGE_SETTLE": "4",
         "VICTORY_RT_TRACE_MASKS": "1"}
     # The sun shadow traces stay on with the RT cores: the set never turns them off.
     assert "VICTORY_RT_SHADOW_TRACE" not in dict(rust_table("RT_CORES"))

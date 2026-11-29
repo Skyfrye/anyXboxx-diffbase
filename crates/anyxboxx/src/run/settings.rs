@@ -192,11 +192,11 @@ pub const RT_CORES: &[(&str, &str)] = &[
     ("VICTORY_RT_CORES", "1"),
     ("VICTORY_RT_CORES_TRACE", "1"),
     ("VICTORY_BVH_BUILDER", "0"),
-    ("VICTORY_AMBIENT", "0"),
+    // GI off the hit path again (2026-11-29 afternoon: its dark blots, blinking and device
+    // removals); the ambient stand-in lights what its rays miss.
+    ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_BVH_MISS", "1"),
     ("VICTORY_MERGE_SETTLE", "4"),
-    ("VICTORY_RT_CORES_HIT", "1"),
-    ("VICTORY_RT_CORES_HIT_ONLY", "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"),
     ("VICTORY_RT_TRACE_MASKS", "1"),
 ];
 

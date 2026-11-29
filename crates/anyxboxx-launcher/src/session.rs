@@ -211,7 +211,7 @@ mod tests {
     /// gives (2560x1440, native), and two switches of the harness that VIctory does not read
     /// (`VICTORY_DISCORD`, `VICTORY_TITLE_PRIORITIES`).
     const TEST_BUILD: &[(&str, &str)] = &[
-        ("VICTORY_AMBIENT", "0"),
+        ("VICTORY_AMBIENT", "0.8"),
         ("VICTORY_AMBIENT_SPECULAR", "1.5"),
         ("VICTORY_BACKGROUND_CORES", "1"),
         ("VICTORY_BVH_BUILDER", "0"),
@@ -245,8 +245,6 @@ mod tests {
         ("VICTORY_RENDER_SCALE", "1.0"),
         ("VICTORY_RESIDENCY", "1"),
         ("VICTORY_RT_CORES", "1"),
-        ("VICTORY_RT_CORES_HIT", "1"),
-        ("VICTORY_RT_CORES_HIT_ONLY", "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"),
         ("VICTORY_RT_CORES_TRACE", "1"),
         ("VICTORY_RT_TRACE_MASKS", "1"),
         ("VICTORY_SHARE_PRELUDE", "1"),
