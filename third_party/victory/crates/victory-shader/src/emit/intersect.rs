@@ -118,18 +118,22 @@ pub fn hit_tmax() -> Option<f32> {
 }
 
 /// How the closest-hit traces take geometry that is not opaque
-/// (`VICTORY_RT_CORES_HIT_CULL_ALPHA`):
-/// - `2` (default): as the console does. The hardware hands such a hit to
+/// (`VICTORY_RT_CORES_HIT_CULL_ALPHA`, 1 by default):
+/// - `2` (opt-in): as the console does. The hardware hands such a hit to
 ///   the walk as not opaque, the title's own alpha test takes it or turns it
 ///   down, and a hit turned down is traced on past (glass, leaves, fences).
-/// - `1`: passed by (missing from reflections and indirect light; light came
-///   in through them).
+///   Wrong while pre-built structures are decoded into one geometry in
+///   their own primitive order: the title's test reads another geometry's
+///   material. With it a black blot spread over walls in Mandy's save
+///   (runs bz-2917860f and bz-alpha1, 2026-11-29).
+/// - `1` (default): passed by (missing from reflections and indirect light;
+///   light comes in through them).
 /// - `0`: taken whole as opaque (a leaf card's cut-out parts shaded black).
 pub fn hit_alpha() -> u8 {
     match std::env::var("VICTORY_RT_CORES_HIT_CULL_ALPHA").as_deref() {
         Ok("0") => 0,
-        Ok("1") => 1,
-        _ => 2,
+        Ok("2") => 2,
+        _ => 1,
     }
 }
 
