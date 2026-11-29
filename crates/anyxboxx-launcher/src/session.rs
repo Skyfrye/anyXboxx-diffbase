@@ -448,7 +448,7 @@ mod tests {
                 dxr: Some(true),
                 vram_mb: Some(8 * 1024),
                 threads: Some(12),
-                dlss_card: Some(true),
+                dlss_card: Some(crate::hardware::DlssCard::Current),
             },
         };
         let mut settings = Settings {

@@ -5,9 +5,10 @@
 //! processor. So the card reservations, the texture room and the worker counts follow the card's
 //! dedicated memory and the logical thread count, and are the set's own values at 16 GB and 16
 //! threads (and above: larger machines are not measured). The ray-traced lighting is the default
-//! only with DXR 1.1 and 12 GB or more. DLSS (and its ray reconstruction) runs only on an NVIDIA
-//! RTX of the 40 series or later ([`dlss_class_card`], the engine's own pick); other cards keep the
-//! title's upscaler.
+//! only with DXR 1.1 and 12 GB or more. DLSS runs on any NVIDIA RTX ([`dlss_card`], the engine's
+//! own pick): DLSS 4.5 on the 40 series and later, DLSS 4's transformer (preset K) on the 20 and 30
+//! series; other cards keep the title's upscaler. Cards under 16 GB leave out their textures'
+//! largest levels (`VICTORY_TEXTURE_MIP_SKIP`, about 1.5-2.2 GB less on the card).
 
 use std::collections::BTreeMap;
 
@@ -19,6 +20,8 @@ pub const TEXTURE_ROOM_PERCENT: &str = "VICTORY_TEXTURE_ROOM_PERCENT";
 pub const THIN_THREADS: &str = "VICTORY_THIN_THREADS";
 pub const UNDER_THREADS: &str = "VICTORY_UNDER_THREADS";
 pub const LAND_THREADS: &str = "VICTORY_LAND_THREADS";
+pub const TEXTURE_MIP_SKIP: &str = "VICTORY_TEXTURE_MIP_SKIP";
+pub const DLSS_PRESET: &str = "VICTORY_DLSS_PRESET";
 
 /// The card memory and thread count the set was tuned with: its values are kept there and above.
 pub const TUNED_VRAM_GB: u32 = 16;
@@ -37,9 +40,8 @@ pub struct Hardware {
     pub vram_mb: Option<u64>,
     /// Logical processor threads.
     pub threads: Option<u32>,
-    /// The main card is an NVIDIA RTX of the 40 series or later ([`dlss_class_card`]): DLSS and
-    /// ray reconstruction run there; `None` when no card was read.
-    pub dlss_card: Option<bool>,
+    /// Which DLSS the main card runs ([`dlss_card`]); `None` when no card was read.
+    pub dlss_card: Option<DlssCard>,
 }
 
 impl Hardware {
@@ -49,7 +51,7 @@ impl Hardware {
         dxr: Some(true),
         vram_mb: Some(16 * 1024),
         threads: Some(16),
-        dlss_card: Some(true),
+        dlss_card: Some(crate::hardware::DlssCard::Current),
     };
 
     /// This PC, read once ([`Hardware::detect`]) and remembered: the plan is made every frame the
@@ -67,7 +69,7 @@ impl Hardware {
         Hardware {
             dxr: crate::host::dxr_1_1(),
             vram_mb: main.as_ref().map(|a| a.dedicated_video_memory >> 20),
-            dlss_card: main.as_ref().map(|a| dlss_class_card(a.vendor_id, &a.name)),
+            dlss_card: main.as_ref().map(|a| dlss_card(a.vendor_id, &a.name)),
             threads: std::thread::available_parallelism()
                 .ok()
                 .and_then(|n| u32::try_from(n.get()).ok()),
@@ -87,10 +89,16 @@ impl Hardware {
         self.dxr == Some(true) && self.vram_gb().is_some_and(|gb| gb >= RT_DEFAULT_VRAM_GB)
     }
 
-    /// DLSS runs on this card: an RTX 40 or later, or a card that could not be read (the user's
-    /// choice then stands); not on older NVIDIA cards, AMD or Intel.
+    /// DLSS runs on this card: any RTX, or a card that could not be read (the user's choice then
+    /// stands); not on GTX cards, AMD or Intel.
     pub fn takes_dlss(&self) -> bool {
-        self.dlss_card != Some(false)
+        self.dlss_card != Some(DlssCard::None)
+    }
+
+    /// The DLSS model this card is given when it is not the DLL's newest: DLSS 4's transformer
+    /// (preset K) on the RTX 20 and 30 series, where DLSS 4.5's models cost noticeably more.
+    pub fn dlss_preset(&self) -> Option<&'static str> {
+        (self.dlss_card == Some(DlssCard::Older)).then_some("k")
     }
 
     /// One line for the log and `--print-env`.
@@ -104,35 +112,61 @@ impl Hardware {
         let dxr = self
             .dxr
             .map_or("unknown", |on| if on { "yes" } else { "no" });
-        let dlss = self
-            .dlss_card
-            .map_or("unknown", |on| if on { "yes" } else { "no" });
-        format!("card memory {vram}, {threads} logical threads, DXR 1.1 {dxr}, RTX 40+ {dlss}")
+        let dlss = self.dlss_card.map_or("unknown", |card| match card {
+            DlssCard::Current => "4.5",
+            DlssCard::Older => "4 (preset K)",
+            DlssCard::None => "no",
+        });
+        format!("card memory {vram}, {threads} logical threads, DXR 1.1 {dxr}, DLSS {dlss}")
     }
 }
 
-/// Whether a card of this PCI vendor and name gets DLSS Super Resolution and Ray Reconstruction:
-/// an NVIDIA GeForce/RTX of the 40 series or later (Ada, Blackwell and after; the workstation
-/// "RTX ... Ada" and "RTX PRO" ones too). The engine's own test (`victory-gpu` `dlss.rs`
-/// `dlss_class_card`), so the launcher and the exe's auto pick agree.
-pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+/// Which DLSS a card runs. The engine's own test (`victory-gpu` `dlss.rs` `dlss_card`), so the
+/// launcher and the exe's auto pick agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DlssCard {
+    /// No tensor cores (GTX, AMD, Intel): the title's own upscaler.
+    None,
+    /// An RTX of the 20 or 30 series (Turing, Ampere; Titan RTX, Quadro RTX, RTX A-series): DLSS
+    /// with DLSS 4's transformer (preset K).
+    Older,
+    /// An RTX of the 40 series or later (Ada, Blackwell and after; "RTX ... Ada", "RTX PRO"):
+    /// DLSS 4.5.
+    Current,
+}
+
+/// [`DlssCard`] of a card of this PCI vendor and name.
+pub fn dlss_card(vendor: u32, name: &str) -> DlssCard {
     if vendor != crate::host::VENDOR_NVIDIA {
-        return false;
+        return DlssCard::None;
     }
     let up = name.to_ascii_uppercase();
     if up.contains(" ADA") || up.contains("BLACKWELL") || up.contains("RTX PRO") {
-        return true;
+        return DlssCard::Current;
     }
-    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 4060 Ti": the series is the number's thousands.
+    if up.contains("TITAN RTX") || up.contains("QUADRO RTX") {
+        return DlssCard::Older;
+    }
     let Some(at) = up.find("RTX") else {
-        return false;
+        return DlssCard::None;
     };
-    let digits: String = up[at + 3..]
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.len() == 4 && digits[..2].parse::<u32>().is_ok_and(|series| series >= 40)
+    let rest = up[at + 3..].trim_start();
+    // "RTX A6000": Ampere workstation cards.
+    if rest.starts_with('A') && rest[1..].starts_with(|c: char| c.is_ascii_digit()) {
+        return DlssCard::Older;
+    }
+    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 2060": the series is the number's thousands.
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    match (digits.len(), digits.get(..2).and_then(|s| s.parse::<u32>().ok())) {
+        (4, Some(series)) if series >= 40 => DlssCard::Current,
+        (4, Some(series)) if series >= 20 => DlssCard::Older,
+        _ => DlssCard::None,
+    }
+}
+
+/// Whether a card runs DLSS 4.5 well (an RTX of the 40 series or later).
+pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+    dlss_card(vendor, name) == DlssCard::Current
 }
 
 /// The card reservations for `gb` of card memory: the set's 1536 MB of buffer copies and 1024 MB
@@ -193,6 +227,11 @@ pub fn scaled(profile: &BTreeMap<String, String>, hw: &Hardware) -> Vec<Pair> {
         put(THIN_THREADS, thin);
         put(UNDER_THREADS, under);
         put(LAND_THREADS, land);
+    }
+    // Under 16 GB, the textures' largest levels left out (with the NVIDIA set only): about
+    // 1.5-2.2 GB less on the card, no crash and the same fps on 2026-11-29 (mf106, mw106).
+    if hw.vram_gb().is_some_and(|gb| gb < TUNED_VRAM_GB) && profile.contains_key(CARD_BUFFERS_MB) {
+        pairs.push((TEXTURE_MIP_SKIP.to_string(), "1".to_string()));
     }
     pairs
 }
@@ -300,7 +339,7 @@ mod tests {
             dxr: Some(true),
             vram_mb: Some(12_282),
             threads: Some(12),
-            dlss_card: Some(true),
+            dlss_card: Some(crate::hardware::DlssCard::Current),
         };
         let pairs = scaled(&diffbase(), &rtx_4070);
         assert_eq!(get(&pairs, CARD_BUFFERS_MB), Some(768));
@@ -309,6 +348,8 @@ mod tests {
         assert_eq!(get(&pairs, THIN_THREADS), Some(8));
         assert_eq!(get(&pairs, UNDER_THREADS), Some(6));
         assert_eq!(get(&pairs, LAND_THREADS), Some(4));
+        assert_eq!(get(&pairs, TEXTURE_MIP_SKIP), Some(1));
+        assert_eq!(get(&scaled(&diffbase(), &Hardware::TUNED), TEXTURE_MIP_SKIP), None);
         assert!(rtx_4070.rt_by_default());
         let eight = Hardware {
             vram_mb: Some(8 * 1024),
@@ -343,7 +384,7 @@ mod tests {
             dxr: Some(true),
             vram_mb: Some(8 * 1024),
             threads: Some(8),
-            dlss_card: Some(false),
+            dlss_card: Some(crate::hardware::DlssCard::None),
         };
         assert!(scaled(&amd, &small).is_empty());
     }
@@ -352,11 +393,11 @@ mod tests {
     fn the_description_says_what_was_read() {
         assert_eq!(
             Hardware::TUNED.describe(),
-            "card memory 16 GB, 16 logical threads, DXR 1.1 yes, RTX 40+ yes"
+            "card memory 16 GB, 16 logical threads, DXR 1.1 yes, DLSS 4.5"
         );
         assert_eq!(
             Hardware::default().describe(),
-            "card memory unknown, unknown logical threads, DXR 1.1 unknown, RTX 40+ unknown"
+            "card memory unknown, unknown logical threads, DXR 1.1 unknown, DLSS unknown"
         );
     }
 
@@ -383,11 +424,30 @@ mod tests {
             assert!(!dlss_class_card(nv, name), "{name}");
         }
         assert!(!dlss_class_card(crate::host::VENDOR_AMD, "AMD Radeon RX 7900 XTX"));
+        for name in [
+            "NVIDIA GeForce RTX 3080",
+            "NVIDIA GeForce RTX 2060 SUPER",
+            "NVIDIA TITAN RTX",
+            "Quadro RTX 5000",
+            "NVIDIA RTX A6000",
+        ] {
+            assert_eq!(dlss_card(nv, name), DlssCard::Older, "{name}");
+        }
+        for name in ["NVIDIA GeForce GTX 1080 Ti", "NVIDIA GeForce GTX 1660 SUPER"] {
+            assert_eq!(dlss_card(nv, name), DlssCard::None, "{name}");
+        }
+        let rtx_3080 = Hardware {
+            dlss_card: Some(DlssCard::Older),
+            ..Hardware::TUNED
+        };
+        assert!(rtx_3080.takes_dlss());
+        assert_eq!(rtx_3080.dlss_preset(), Some("k"));
+        assert_eq!(Hardware::TUNED.dlss_preset(), None);
         assert!(Hardware::TUNED.takes_dlss());
         assert!(Hardware::default().takes_dlss());
         assert!(
             !Hardware {
-                dlss_card: Some(false),
+                dlss_card: Some(crate::hardware::DlssCard::None),
                 ..Hardware::TUNED
             }
             .takes_dlss()

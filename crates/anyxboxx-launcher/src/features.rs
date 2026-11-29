@@ -1,5 +1,5 @@
 //! The optional features of this line, each one VIctory switch (or a few), off unless said:
-//! the stats overlay (on by default), NVIDIA DLSS with ray reconstruction (on RTX 40 and later,
+//! the stats overlay (on by default), NVIDIA DLSS (on any RTX: DLSS 4.5 on the 40 series and later, DLSS 4 before,
 //! as the engine picks it), the lighting (ray tracing on the card's RT cores
 //! by default where the card has DXR 1.1, the title's own compute builder, or none), the reflection
 //! bound that gives natural eyes, the skin confetti fix, and the PC key icons (`pc_icons`, whose
@@ -339,7 +339,7 @@ impl Features {
     }
 
     /// DLSS runs on `hw`: on, and the card takes it ([`Hardware::takes_dlss`]: not on cards
-    /// before the RTX 40 series nor other vendors', where the title's own upscaler runs, as the
+    /// without tensor cores (GTX) nor other vendors', where the title's own upscaler runs, as the
     /// engine's own pick does).
     pub fn dlss_on(&self, hw: &Hardware) -> bool {
         self.dlss && hw.takes_dlss()
@@ -407,6 +407,10 @@ impl Features {
             if let Some(mode) = self.dlss_mode.value() {
                 push(DLSS_MODE, mode);
             }
+            // RTX 20 and 30: DLSS 4's model, where DLSS 4.5's cost more.
+            if let Some(preset) = hw.dlss_preset() {
+                push(crate::hardware::DLSS_PRESET, preset);
+            }
             if self.ray_reconstruction
                 && let Some(rr) = self.rr_model()
             {
@@ -415,7 +419,7 @@ impl Features {
             }
         } else {
             // The title's own upscaler: said, so the exe's own pick (DLSS with ray reconstruction
-            // on RTX 40 and later when `VICTORY_DLSS` is unset) does not turn DLSS on behind a
+            // on any RTX when `VICTORY_DLSS` is unset) does not turn DLSS on behind a
             // launcher that has it off.
             push(DLSS, "0");
         }
@@ -687,7 +691,7 @@ version = 4
         );
     }
 
-    /// A card before the RTX 40 series (or another vendor's) keeps the title's upscaler, DLSS on
+    /// A card without tensor cores (GTX, or another vendor's) keeps the title's upscaler, DLSS on
     /// or not; and DLSS off says so, so the exe does not pick it by itself.
     #[test]
     fn dlss_runs_only_on_rtx_40_and_later_and_off_is_said() {
@@ -696,14 +700,23 @@ version = 4
             dlss_dll: "C:\\Games\\nvngx_dlss.dll".to_string(),
             ..Features::default()
         };
-        let rtx_30 = Hardware {
-            dlss_card: Some(false),
+        let gtx = Hardware {
+            dlss_card: Some(crate::hardware::DlssCard::None),
             ..RTX
         };
-        let pairs = on.env_pairs(&rtx_30);
+        let pairs = on.env_pairs(&gtx);
         assert_eq!(get(&pairs, DLSS), Some("0"));
         assert_eq!(get(&pairs, DLSS_DLL), None);
         assert_eq!(get(&pairs, DLSS_RR), None);
+        // RTX 20 and 30: DLSS with DLSS 4's model.
+        let rtx_30 = Hardware {
+            dlss_card: Some(crate::hardware::DlssCard::Older),
+            ..RTX
+        };
+        let pairs = on.env_pairs(&rtx_30);
+        assert_eq!(get(&pairs, DLSS), Some("1"));
+        assert_eq!(get(&pairs, crate::hardware::DLSS_PRESET), Some("k"));
+        assert_eq!(get(&on.env_pairs(&RTX), crate::hardware::DLSS_PRESET), None);
         assert_eq!(get(&on.env_pairs(&RTX), DLSS), Some("1"));
         assert_eq!(get(&Features::default().env_pairs(&RTX), DLSS), Some("0"));
         // A card that could not be read: the user's choice stands.
