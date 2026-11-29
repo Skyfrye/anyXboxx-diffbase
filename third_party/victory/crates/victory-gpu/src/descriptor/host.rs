@@ -5920,20 +5920,39 @@ fn show_prefilled(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
 }
 
 /// The view `desc` of a texture, of a host copy of its levels from `base`
-/// on (`crate::resource::held_only`). What it shows of larger ones, if any,
-/// is left out.
+/// on (`crate::resource::held_only`, `crate::resource::mip_skip`). What it
+/// shows of larger ones, if any, is left out. 2D views and 2D array views
+/// (of the one layer such a copy has): only a 2D texture of one layer and
+/// one sample has such a copy (`crate::resource` `held_layout`), and no
+/// view of another kind can show one.
+///
+/// Sampling stays at the same level of the title's texture: the hardware
+/// picks the level from the texel footprint at the view's first level, a
+/// level smaller here by `base`, so a computed level drops by `base` with
+/// it, and mip biases (the sampler's, `SampleBias`) add to that as before.
+/// Only absolute levels shift by `base` towards the smaller levels: a
+/// sampler's `MinLOD` and `MaxLOD`, `SampleLevel`, and the level of a
+/// `Load`, whose coordinates also count at the title's level 0
+/// (`crate::resource::view_keeps_levels` keeps the views that read so
+/// whole where it can tell).
 fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
-    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
-        return;
+    let rebase = |most: &mut u32, levels: &mut u32, clamp: &mut f32| {
+        let lost = base.saturating_sub(*most);
+        *most = most.saturating_sub(base);
+        if *levels != u32::MAX {
+            *levels = levels.saturating_sub(lost).max(1);
+        }
+        *clamp = (*clamp - base as f32).max(0.0);
+    };
+    if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D {
+        // SAFETY: the member its dimension says.
+        let t = unsafe { &mut desc.Anonymous.Texture2D };
+        rebase(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+    } else if desc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+        // SAFETY: as above.
+        let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+        rebase(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
     }
-    // SAFETY: the member its dimension says.
-    let t = unsafe { &mut desc.Anonymous.Texture2D };
-    let lost = base.saturating_sub(t.MostDetailedMip);
-    t.MostDetailedMip = t.MostDetailedMip.saturating_sub(base);
-    if t.MipLevels != u32::MAX {
-        t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
-    }
-    t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
 }
 
 /// Since the start: host slots made from another record (of a texture view)
@@ -6306,6 +6325,9 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
+    // (Before its host copy is made for the view: one the view reads by the
+    // title's level numbers or texel coordinates keeps all its levels.)
+    crate::resource::no_skip_for_view(texture, resource, desc);
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
