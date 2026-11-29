@@ -1447,6 +1447,9 @@ extern "system" fn resolve(
 ) {
     #[cfg(all(windows, feature = "diagnostics"))]
     pass_copies(this);
+    // (Its subresources count from the title's level 0.)
+    #[cfg(windows)]
+    crate::resource::no_skip(dst);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (

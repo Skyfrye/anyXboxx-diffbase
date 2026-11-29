@@ -10532,6 +10532,19 @@ impl Meter {
                         crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                     );
                 }
+                if crate::resource::held_only() && crate::resource::mip_skip() > 0 {
+                    let [copies, bytes, whole, again, views] =
+                        [0, 1, 2, 3, 4].map(|i| crate::resource::SKIPPED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures with their largest levels left out (VICTORY_TEXTURE_MIP_SKIP={}, VICTORY_TEXTURE_MIP_MIN), since \
+                         the start: {copies} host copies ({} MB on the card, {} MB of title memory whole), {again} made again \
+                         whole for a copy, resolve or outside pass of the title's, {views} textures kept whole for a view of one \
+                         level or of blocks as texels",
+                        crate::resource::mip_skip(),
+                        bytes >> 20,
+                        whole >> 20
+                    );
+                }
                 {
                     let mode = crate::watch::page_writes();
                     let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
