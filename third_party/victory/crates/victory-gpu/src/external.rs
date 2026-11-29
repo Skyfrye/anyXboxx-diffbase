@@ -130,6 +130,8 @@ impl<'a> Pass<'a> {
         if !is_title_texture(texture) {
             return None;
         }
+        // The pass sizes and counts the texture as the title does.
+        crate::resource::no_skip(title);
         let host = crate::resource::host_resource(title)?;
         // What the title fills itself is uploaded first, as for a copy.
         if !write && crate::texture::title_written(host) {

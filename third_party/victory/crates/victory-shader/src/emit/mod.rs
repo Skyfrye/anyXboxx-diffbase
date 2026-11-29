@@ -127,12 +127,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::intersect::{RayQueryMode, bvh_miss, hardware_rt_trace, hit_cull_alpha, hit_diag_key, hit_discard, hit_first, hit_tmax, hit_traces, ray_query_here, ray_query_mask, ray_query_mode, ray_query_switches, set_host_ray_query};
+pub use lower::intersect::{RayQueryMode, bvh_miss, hardware_rt_trace, hit_alpha, hit_headers, hit_cull_alpha, hit_diag_key, hit_discard, hit_first, hit_normals, pack_normal, unpack_normal, hit_tmax, hit_traces, ray_query_here, ray_query_mask, ray_query_mode, ray_query_switches, set_host_ray_query};
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS, SLOT_RT_HITS, RT_HITS_BASE, RT_HITS_FIRST_SLOT, RT_HITS_SLOTS, RT_HITS_STEPS, RT_HITS_TRACES, RT_HITS_TLAS_MARK, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_ROWS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_TLAS, SLOT_TLASES, is_tlas_slot, SLOT_RT_HITS, SLOT_RT_NORMALS, RT_NORMALS_UNIT, RT_HITS_BASE, RT_HITS_COUNTER, RT_HITS_FIRST_SLOT, RT_HITS_SLOTS, RT_HITS_STEPS, RT_HITS_TRACES, RT_HITS_TLAS_MARK, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUP_ROWS, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -1650,6 +1650,162 @@ mod tests {
         let sfi0 = host.part(FourCC::SFI0).unwrap().data;
         let features = u64::from_le_bytes(sfi0.try_into().unwrap());
         assert_ne!(features & 0x200, 0, "SFI0 {features:#x}: no StencilRef");
+    }
+
+    /// The float colours a pixel program writes are held to the console's `[-65408, 65408]`
+    /// (`VICTORY_HDR_CLAMP`, from trustno1-coder/VIctory-NVIDIA #534): an FMax and an FMin of
+    /// each, a NaN left as it is. Off: written as before.
+    #[test]
+    fn pixel_colours_are_held_to_the_consoles_hdr_range() {
+        let translate = |clamp: bool| {
+            let words = [
+                0x7E00_02FFu32,
+                1.0e6f32.to_bits(), // v_mov_b32 v0, 1e6
+                0xF800_180F,
+                0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+                0xBF81_0000,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 2,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let osg1 = container::signature(&[target], false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            lower::TEST_HDR_CLAMP.set(Some(clamp));
+            let out = emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HDR_CLAMP.set(None);
+            let out = out.expect("a colour export translates");
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            out.dxil
+        };
+        let (on, off) = (translate(true), translate(false));
+        assert_ne!(on, off, "the clamp changes a colour export");
+        let (Some(on), Some(off)) = (dump_dxil(&on), dump_dxil(&off)) else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+            return;
+        };
+        // FMin (binary op 36) against 65408 before the store.
+        let clamped = |t: &str| t.contains("6.540800e+04") && t.contains("@dx.op.binary.f32(i32 36");
+        assert!(clamped(&on), "the colour is held to 65408:
+{on}");
+        assert!(!clamped(&off), "no clamp with the switch off");
+    }
+
+    /// A pixel quad read (`ds_swizzle_b32` quad mode) in divergent control flow takes this
+    /// lane's own value where the lane it reads does not run there (`VICTORY_QUAD_GUARD`,
+    /// from trustno1-coder/VIctory-NVIDIA c4cc545): one ballot of the running lanes more. The
+    /// same read where every lane runs, and every read with the switch off, as before.
+    #[test]
+    fn divergent_pixel_quad_reads_take_their_own_value_from_lanes_not_running() {
+        let translate = |divergent: bool, guard: bool| {
+            // v6 = floor(SV_Position.x) & 1; a quad swizzle [1,0,3,2] of v2 into v5, under
+            // a lane branch on v6 == 0 when `divergent`.
+            let swizzle = [0xD8D4_80B1u32, 0x0500_0002]; // ds_swizzle_b32 v5, v2 offset:0x80b1
+            let mut w = vec![
+                0xBEFC_0380u32, // s_mov_b32 m0, 0
+                0x7E0A_02FF,
+                99.0f32.to_bits(), // v_mov_b32 v5, 99.0
+                0x7E0C_0F02,       // v_cvt_u32_f32 v6, v2
+                0x360C_0C81,       // v_and_b32 v6, 1, v6
+            ];
+            if divergent {
+                w.push(0x7D84_0C80); // v_cmp_eq_u32 vcc, 0, v6
+                w.push(0xBE8C_3C6A); // s_and_saveexec_b32 s12, vcc_lo
+                w.push(0xBF88_0002); // s_cbranch_execz +2
+                w.extend_from_slice(&swizzle);
+                w.push(0x887E_0C7E); // s_or_b32 exec_lo, exec_lo, s12
+            } else {
+                w.extend_from_slice(&swizzle);
+            }
+            w.extend_from_slice(&[0xF800_180F, 0x0302_0505]); // exp mrt0 v5, v5, v2, v3 done vm
+            w.push(0xBF81_0000);
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 1 << 1 | 1 << 8 | 1 << 9,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            };
+            let el = |name: &str, kind, interp, usage| SigElement {
+                name: name.into(),
+                index: 0,
+                kind,
+                comp: 9,
+                interp,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage,
+                half: false,
+            };
+            let isg1 = container::signature(&[el("SV_Position", 3, 4, 3)], true);
+            let osg1 = container::signature(&[el("SV_Target", 16, 0, 15)], false);
+            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            lower::TEST_QUAD_GUARD.set(Some(guard));
+            let out = emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_QUAD_GUARD.set(None);
+            let out = out.expect("a pixel quad read translates");
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            out.dxil
+        };
+        let (on, off) = (translate(true, true), translate(true, false));
+        assert_ne!(on, off, "the guard changes a divergent quad read");
+        assert_eq!(translate(false, true), translate(false, false), "no guard where every lane runs");
+        let ballots = |dxil: &[u8]| dump_dxil(dxil).map(|t| t.matches("@dx.op.waveActiveBallot(").count());
+        if let (Some(on), Some(off)) = (ballots(&on), ballots(&off)) {
+            assert!(on > off, "a ballot of the running lanes guards the read ({on} vs {off})");
+        } else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+        }
     }
 
     /// A level query (`image_get_lod`) of a 2D array passes no array slice:

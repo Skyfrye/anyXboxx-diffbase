@@ -683,10 +683,87 @@ fn the_closest_hit_lowering_validates_and_binds_the_hit_window() {
     ray_query_mode(RayQueryMode::ShadowsOnly);
     FORCE_SWITCHES.set(false);
     let (shader, _) = wide.expect("the 64-bit form lowers");
-    assert!(shader.root_srvs.contains(&super::SLOT_TLAS), "binds the TLAS");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLASES[0]), "binds the TLASes");
     assert!(shader.root_uavs.contains(&super::SLOT_RT_HITS), "binds the hit window");
     let (shader, _) = narrow.expect("the 32-bit form lowers");
     assert!(!shader.root_uavs.contains(&super::SLOT_RT_HITS), "the 32-bit form is emulated");
+    assert!(!shader.root_srvs.contains(&super::SLOT_RT_NORMALS), "no normals unless asked");
+}
+
+/// With the hit triangles' normals (`VICTORY_RT_CORES_HIT_NORMALS`) the
+/// closest-hit lowering still validates as DXIL and binds the host's pool of
+/// normals besides the TLASes and the hit window; without, it does not.
+#[test]
+fn the_closest_hit_lowering_with_normals_validates_and_binds_the_pool() {
+    use super::lower::intersect::{FORCE_NORMALS, FORCE_SWITCHES, RayQueryMode, ray_query_mode};
+    FORCE_SWITCHES.set(true);
+    ray_query_mode(RayQueryMode::ClosestHit);
+    FORCE_NORMALS.set(true);
+    let with = build(true, WHOLE);
+    FORCE_NORMALS.set(false);
+    let without = build(true, WHOLE);
+    ray_query_mode(RayQueryMode::ShadowsOnly);
+    FORCE_SWITCHES.set(false);
+    let (shader, _) = with.expect("lowers and validates with normals");
+    assert!(shader.root_srvs.contains(&super::SLOT_RT_NORMALS), "binds the pool of normals");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLASES[0]) && shader.root_uavs.contains(&super::SLOT_RT_HITS));
+    let (shader, _) = without.expect("lowers without normals");
+    assert!(!shader.root_srvs.contains(&super::SLOT_RT_NORMALS), "no pool without normals");
+}
+
+/// The normals' packing: directions come back within a small angle, signs
+/// and the folded lower half included; 0 stays "none".
+#[test]
+fn normals_pack_to_one_dword_and_back() {
+    use super::{pack_normal, unpack_normal};
+    let dirs: [[f32; 3]; 10] = [
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [3.0, -4.0, 12.0],
+        [-0.2, 0.7, -0.68],
+        [1e-6, -2e-6, -3e-6],
+        [-500.0, -500.0, -1.0],
+        [0.577, 0.577, -0.577],
+        [-0.1, 0.0, -0.99],
+    ];
+    for d in dirs {
+        let w = pack_normal(d);
+        assert_ne!(w, 0, "{d:?} packs");
+        let n = unpack_normal(w).expect("unpacks");
+        let len = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        let cos = (n[0] * d[0] + n[1] * d[1] + n[2] * d[2]) / (len(n) * len(d));
+        assert!(cos > 0.99999, "{d:?} came back as {n:?} (cos {cos})");
+        let sum = n[0].abs() + n[1].abs() + n[2].abs();
+        assert!((sum - 1.0).abs() < 1e-3, "unit by the magnitudes' sum: {sum}");
+    }
+    for none in [[0.0, 0.0, 0.0], [f32::NAN, 0.0, 1.0], [f32::INFINITY, 0.0, 0.0]] {
+        assert_eq!(pack_normal(none), 0);
+    }
+    assert_eq!(unpack_normal(0), None);
+}
+
+/// The shadow traces' hardware lowering lowers and validates, with the
+/// largest TLAS alone and with the bindings the TLAS headers name.
+#[test]
+fn the_shadow_lowering_validates_with_and_without_the_headers() {
+    use super::lower::intersect::{FORCE_HEADERS, FORCE_SWITCHES, RayQueryMode, ray_query_mode};
+    FORCE_SWITCHES.set(true);
+    ray_query_mode(RayQueryMode::ShadowsOnly);
+    let plain = build(true, WHOLE);
+    let narrow = build(false, WHOLE);
+    FORCE_HEADERS.set(true);
+    let by_header = build(true, WHOLE);
+    FORCE_HEADERS.set(false);
+    FORCE_SWITCHES.set(false);
+    let (shader, _) = plain.expect("the 64-bit form lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS), "binds the largest TLAS");
+    assert!(!shader.root_srvs.contains(&super::SLOT_TLASES[0]), "no bindings without the headers");
+    let (shader, _) = narrow.expect("the 32-bit form lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS));
+    let (shader, _) = by_header.expect("lowers with the headers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS) && shader.root_srvs.contains(&super::SLOT_TLASES[3]));
 }
 
 #[test]

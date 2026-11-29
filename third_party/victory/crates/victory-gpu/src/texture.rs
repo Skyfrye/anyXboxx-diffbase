@@ -232,7 +232,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    // (All of its levels: the copy is level by level.)
+    // (All of its levels: the copy is level by level, the source's levels
+    // counted from the title's level 0.)
+    crate::resource::no_skip(placed);
     crate::resource::want_level(placed, 0);
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),

@@ -106,6 +106,28 @@ pub(crate) fn nan_scrub() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
 }
 
+/// Whether the float colours a pixel program writes are held to the console's range
+/// `[-65408, 65408]` ([`Lower::clamp_hdr`]). Opt-in (`VICTORY_HDR_CLAMP=1`): no visible change and frame times a little worse in runs rf68/rw68 (2026-11-29).
+/// From trustno1-coder/VIctory-NVIDIA #534 (Wiktorxd-1, from aki-gta6/aki-runtime via
+/// ProjectLeonida/mandy).
+pub(crate) fn hdr_clamp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HDR_CLAMP.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hdr_clamp`], for its thread only.
+    pub(super) static TEST_HDR_CLAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest light the console's HDR targets hold (R9G9B9E5's maximum, also a 16-bit float).
+const HDR_MAX: f32 = 65408.0;
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -1620,6 +1642,25 @@ fn inactive_lanes_on() -> bool {
 thread_local! {
     /// A test's choice for [`inactive_lanes_on`], for its thread only.
     pub(super) static TEST_INACTIVE_LANES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_QUAD_GUARD=0`: a pixel quad read in divergent control flow takes what the host's
+/// quad operation gives, also from a lane of the quad that took the other way, as before.
+/// On (the default), such a read takes this lane's own value where the lane it reads does not
+/// run there ([`Lower::quad_read_guarded`]). Ported from trustno1-coder/VIctory-NVIDIA c4cc545.
+pub(super) fn quad_guard_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_QUAD_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`quad_guard_on`], for its thread only.
+    pub(super) static TEST_QUAD_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
@@ -4737,6 +4778,23 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, bad, zero, f)
     }
 
+    /// `f` held to `[-65408, 65408]` ([`hdr_clamp`]): the console's targets hold no more, while
+    /// the host's 16-bit float targets turn a value over 65504 into an infinity, which the
+    /// title's tonemap and bloom turn into black (black sun, black specks). A NaN is left as it
+    /// is (`VICTORY_NAN_SCRUB` is what changes those).
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp() {
+            return f;
+        }
+        let c = self.cur;
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let nan = self.is_nan_f32(f);
+        self.s.m.select(c, nan, f, hi)
+    }
+
     fn unary(&mut self, op: u32, f: V) -> V {
         self.s.op(
             self.cur,
@@ -5896,7 +5954,49 @@ impl<'a> Lower<'a> {
                 }
             });
         }
-        r.unwrap_or(x)
+        let r = r.unwrap_or(x);
+        self.quad_read_guarded(x, r, lanes)
+    }
+
+    /// In divergent control flow (a block not every lane of the wave runs), `r` (the quad read
+    /// of `x`) where the lane it reads runs this code on the host, else this lane's own `x`. A
+    /// lane of the quad that took the other way gives the host's leftover there: as the other
+    /// half of a derivative that was a garbage normal or mip, and bloom spread the bright or
+    /// NaN pixels over the screen. Its own value makes that derivative 0. A helper lane is not
+    /// in the host's ballot, so a read of one in such code takes its own value too. Pixel
+    /// programs only; `VICTORY_QUAD_GUARD=0` leaves `r` ([`quad_guard_on`]). From
+    /// trustno1-coder/VIctory-NVIDIA c4cc545.
+    fn quad_read_guarded(&mut self, x: V, r: V, lanes: [u8; 4]) -> V {
+        if !self.s.pixel
+            || !quad_guard_on()
+            || all_lane_blocks(self.x.st, false).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+        {
+            return r;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = lanes.iter().enumerate().fold(0u32, |p, (i, &l)| p | u32::from(l) << (2 * i));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let pick = self.s.m.bin(c, Bin::And, pick, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, pick);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
+        let low = self.s.m.cmp(c, pred::IULT, src, k32);
+        let word = self.s.m.select(c, low, lo, hi);
+        let bit = self.s.m.bin(c, Bin::And, src, k31);
+        let t = self.s.m.bin(c, Bin::LShr, word, bit);
+        let t = self.s.m.bin(c, Bin::And, t, one);
+        let ok = self.s.m.cmp(c, pred::NE, t, z);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
@@ -13781,7 +13881,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`, [`Self::scrub_nan`]).
+        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`, [`Self::scrub_nan`];
+        // `VICTORY_HDR_CLAMP`, [`Self::clamp_hdr`]).
         let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
@@ -13803,14 +13904,14 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f })
                 }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
-                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                    (".f32", if colour { let f = self.scrub_nan(f); self.clamp_hdr(f) } else { f })
                 }
                 _ => (".i32", x),
             };

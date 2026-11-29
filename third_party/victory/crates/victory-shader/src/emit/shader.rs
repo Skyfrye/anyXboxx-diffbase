@@ -33,20 +33,49 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// hardware DXR Tier 1.1 top-level acceleration structure (`RaytracingAccelerationStructure`)
 /// bound via `SetComputeRootShaderResourceView(param, tlas_gpu_va)`.
 pub const SLOT_TLAS: u8 = 251;
+/// The root SRVs carrying the host TLASes of the title's top levels for the
+/// closest-hit lowering, one each: the top level whose header says `n`
+/// (1-based) is traced in `SLOT_TLASES[n - 1]`.
+/// (Six: the title keeps five top levels alive in the open world, of which
+/// two hold one instance each; with four bindings those two held two of
+/// them and a real one was never traced.)
+pub const SLOT_TLASES: [u8; 6] = [249, 248, 247, 246, 245, 244];
+/// Whether root SRV `slot` carries a host TLAS ([`SLOT_TLAS`], [`SLOT_TLASES`]).
+pub fn is_tlas_slot(slot: u8) -> bool {
+    slot == SLOT_TLAS || SLOT_TLASES.contains(&slot)
+}
 /// The root UAV `u<SLOT_RT_HITS>` in [`ROOT_CBV_SPACE`] carrying the 16 MiB
 /// per-thread synthetic triangle-hit metadata scratch buffer (262,144 × 64B slots)
 /// written by hardware `RayQuery` closest-hit lowering and read by the shader's
 /// console BVH metadata loads through `SLOT_MEMORY` at `SYNTH_HIT_BASE_VA`.
 pub const SLOT_RT_HITS: u8 = 250;
+/// The root SRV `t<SLOT_RT_NORMALS>` in [`ROOT_CBV_SPACE`]: the host's pool of
+/// per-triangle normals of its BLASes for the closest-hit lowering
+/// (`VICTORY_RT_CORES_HIT_NORMALS`), a raw buffer of blocks, one a BLAS, in
+/// units of [`RT_NORMALS_UNIT`] bytes. A hit's block is at the unit its
+/// instance's `InstanceContributionToHitGroupIndex` names (0: none; inline
+/// ray queries do not use the field). A block (dwords): `G` the geometry
+/// count; `G + 1` starts (dwords from the block's start) of each geometry's
+/// normals, the last the end; then one packed normal a triangle
+/// ([`crate::emit::pack_normal`], 0: none) in the host BLAS's geometry and
+/// primitive order.
+pub const SLOT_RT_NORMALS: u8 = 243;
+/// Bytes of one unit of the [`SLOT_RT_NORMALS`] pool.
+pub const RT_NORMALS_UNIT: u32 = 16;
 /// The title address of the window the closest-hit lowering's synthetic
 /// nodes lie in (`SLOT_RT_HITS`'s buffer, mapped there in title memory's
 /// directory): the last 16 MiB the directory covers.
 pub const RT_HITS_BASE: u64 = 0x1F_F000_0000;
-/// The window's 64-byte nodes (16 MiB).
-pub const RT_HITS_SLOTS: u32 = 1 << 18;
+/// The window's 64-byte nodes (64 MiB; it was 16 MiB, under twice the
+/// lanes a card holds in flight).
+pub const RT_HITS_SLOTS: u32 = 1 << 20;
 /// The first slot the lowering uses: the window's first MiB stays zero
 /// (its header and the bytes its parent-pointer lookups read).
-pub const RT_HITS_FIRST_SLOT: u32 = 1 << 14;
+/// (The parent lookups read 4 bytes a node: the first sixteenth.)
+pub const RT_HITS_FIRST_SLOT: u32 = 1 << 16;
+/// The byte of the window holding the counter that hands out its slots
+/// (dword 14 of slot [`RT_HITS_FIRST_SLOT`], which no lane is given).
+pub const RT_HITS_COUNTER: u32 = RT_HITS_FIRST_SLOT * 64 + 56;
 /// The closest-hit lowering's node tests a lane may make in one invocation
 /// (`VICTORY_RT_CORES_HIT` walks are 3 to 4 tests each; the reflection trace
 /// has 7 walks).
@@ -755,7 +784,7 @@ impl Shader {
                 let mut rtas_tag = None;
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    let is_rtas = slot == SLOT_TLAS;
+                    let is_rtas = is_tlas_slot(slot);
                     let (var_u, shape, extra) = if is_rtas {
                         let u = *rtas_u.get_or_insert_with(|| {
                             let ty = self.m.named_struct(

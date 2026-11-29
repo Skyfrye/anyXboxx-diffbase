@@ -2004,10 +2004,31 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TLAS {
-                        // Ours: the host hardware DXR Tier 1.1 TLAS GPU VA.
-                        if let Some(gpu) = crate::rtcores::primary_tlas_gpu_va() {
+                    if srv && victory_shader::emit::is_tlas_slot(slot) {
+                        // Ours: the host hardware DXR Tier 1.1 TLAS GPU VA
+                        // (the largest, or the top level of a binding).
+                        let gpu = match victory_shader::emit::SLOT_TLASES.iter().position(|&s| s == slot) {
+                            Some(n) => crate::rtcores::slot_tlas_gpu_va(n),
+                            None => crate::rtcores::primary_tlas_gpu_va(),
+                        };
+                        if let Some(gpu) = gpu {
                             // SAFETY: an open list; live TLAS stays alive via retirement.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_RT_NORMALS {
+                        // Ours: the pool of the host BLASes' normals. (None
+                        // yet: no instance names a block, so nothing reads it.)
+                        if let Some(gpu) = crate::dxr_normals::pool_gpu_va() {
+                            // SAFETY: an open list; a pool replaced by a larger
+                            // one is retired.
                             unsafe {
                                 if compute {
                                     l.SetComputeRootShaderResourceView(param, gpu);
@@ -4700,6 +4721,12 @@ impl State {
             && p.stages.iter().any(|s| s.shader.probe.is_some())
         {
             self.light_probe(list, p, false);
+        }
+        if let Some(p) = p
+            && crate::dlss::rr::watching()
+            && p.stages.iter().any(|s| s.shader.gbuffer)
+        {
+            crate::dlss::rr::gbuffer_drawn(&self.targets, self.depth);
         }
         #[cfg(feature = "diagnostics")]
         if let Some(p) = p {

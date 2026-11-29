@@ -180,6 +180,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // Write-combined (0x400): memory the title's CPU writes and does not read
+    // (`VICTORY_WC_NO_BACK`, VIctory-NVIDIA/foxhound 50c15a1).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     // Private memory the title commits itself (the memory line by owner).
     if !at.is_null() && kind & MEM_COMMIT != 0 {
         victory_gpu::title_allocation(at as usize);

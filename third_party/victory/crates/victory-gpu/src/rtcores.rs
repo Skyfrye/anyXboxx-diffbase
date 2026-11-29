@@ -433,10 +433,38 @@ pub fn primary_tlas_gpu_va() -> Option<u64> {
 #[cfg(windows)]
 static PRIMARY_TLAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The TLASes of the closest-hit lowering's bindings
+/// (`victory_shader::emit::SLOT_TLASES`); 0 none yet.
+#[cfg(windows)]
+static SLOT_TLASES: [std::sync::atomic::AtomicU64; crate::dxr_scene::TLAS_BINDINGS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; crate::dxr_scene::TLAS_BINDINGS];
+
 /// Remembers the scene's primary TLAS after a build changed it.
 #[cfg(windows)]
 fn note_primary(va: Option<u64>) {
     PRIMARY_TLAS.store(va.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+
+/// Remembers the scene's TLASes of the bindings after a build.
+#[cfg(windows)]
+fn note_slots(scene: &crate::dxr_scene::DxrScene) {
+    for (n, s) in SLOT_TLASES.iter().enumerate() {
+        s.store(scene.slot_tlas_gpu_va(n).unwrap_or(0), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The host TLAS of the closest-hit lowering's binding `n` (the empty one
+/// when no top level holds it), for `victory_shader::emit::SLOT_TLASES[n]`.
+#[cfg(windows)]
+pub fn slot_tlas_gpu_va(n: usize) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let known = SLOT_TLASES.get(n)?.load(std::sync::atomic::Ordering::Acquire);
+    if known != 0 {
+        return Some(known);
+    }
+    primary_tlas_gpu_va()
 }
 
 /// Writes a `RaytracingAccelerationStructure` SRV for the host TLAS matching
@@ -774,6 +802,7 @@ impl State {
                         match scene.build_tlas(list, build.dest, &instances) {
                             Ok((resolved, keep, old)) => {
                                 note_primary(scene.primary_tlas_gpu_va());
+                                note_slots(scene);
                                 rec.keep(keep.buffers);
                                 let now = crate::frame::current();
                                 if let Some(old) = old {
@@ -1004,6 +1033,10 @@ impl State {
         #[cfg(windows)]
         if let Some(scene) = self.scene.as_ref() {
             let (all, statics, evicted) = scene.blas_bytes();
+            let (alive, held, unbound) = scene.tlas_bindings();
+            tracing::info!(
+                "host TLASes: {alive} alive, the bindings' instances {held:?}, {unbound} builds so far found every binding held"
+            );
             let (static_gone, static_remade) = scene.static_churn();
             tracing::info!(
                 "host BLASes: {} cached, {} MB ({} MB of pre-built ones), {evicted} let go so far ({static_gone} pre-built over the cap, {static_remade} of those made again)",
@@ -1011,6 +1044,14 @@ impl State {
                 all >> 20,
                 statics >> 20
             );
+            if scene.hit_normals {
+                let (pool, used, refused) = scene.normals_bytes();
+                tracing::info!(
+                    "host BLAS normals: a pool of {} MB, {:.1} MB in blocks, {refused} BLASes found no room",
+                    pool >> 20,
+                    used as f64 / 1048576.0
+                );
+            }
         }
         let ms = |slot: usize| TIMES[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames;
         tracing::info!(

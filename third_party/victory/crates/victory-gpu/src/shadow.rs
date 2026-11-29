@@ -48,8 +48,19 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Counted up whenever `copied` or `ranged` change in a way that may
+    /// make a range that was as it was stale again (a refresh's copy, the
+    /// merge under shader writes), under `copied`'s lock, after the change:
+    /// [`Shadow::clean`] holds only while it is the same.
+    version: AtomicU64,
+    /// The last range [`Shadow::nothing_new`] found as it was, with
+    /// `VICTORY_REFRESH_FAST` ([`Clean`]).
+    clean: Mutex<Clean>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Whether all of it is write-combined title memory
+    /// ([`Shadow::write_combined`]): 0 not known yet, 1 no, 2 yes.
+    wc: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
@@ -2729,6 +2740,95 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console; what the CPU reads back goes to cacheable memory).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner()).push((at as u64, at.saturating_add(len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions that touch it are forgotten (all of a region, also
+/// when only part of it is decommitted).
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return;
+    }
+    all.retain(|&(from, to)| if len == 0 { from != at } else { to <= at || from >= end });
+}
+
+/// Whether all of `[start, start + len)` lies in one write-combined region.
+fn is_write_combined(start: u64, len: u64) -> bool {
+    WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether what shaders write into copies in the card's memory of
+/// write-combined title memory stays on the card and is not compared,
+/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
+/// default: an experiment). Ported from VIctory-NVIDIA/foxhound
+/// (readmet3xt-lab, 50c15a1 and 2f81d0c, GPL-3.0); without `VICTORY_WC_BAR`.
+///
+/// No declared range is noted for such a copy either, so a submission that
+/// refreshes it never settles the flights on its account ("title memory
+/// changed under shader writes", `VICTORY_MERGE_SETTLE`), and the card's
+/// hash and compare passes and the landing leave it alone.
+///
+/// What it risks (as they wrote it down):
+/// - The title's CPU reading what shaders wrote there reads older bytes.
+///   With every copy left, their cutscenes went near black (small results
+///   the title reads back, such as exposure): `VICTORY_WC_NO_BACK_MIN_KB`.
+/// - A page the CPU writes goes up from title memory and so takes back what
+///   shaders wrote in the same page since (whole pages; the changed dwords
+///   with `VICTORY_SEND_CHANGED`).
+/// - Another host copy of the same bytes (a texture placed there) does not
+///   see what shaders wrote through title memory.
+///
+/// On by default (`=0` off) with a 16 MiB floor ([`wc_no_back_min`]): Mandy
+/// walk 21.6 -> 29.9 fps, frames over 50 ms 39% -> 14%; first scene 21.0 ->
+/// 25.3 (runs wa73/wb73, fa73/fb73, 2026-11-29). Still frames blinking at the
+/// dock 2% -> 3% (pa71/pc72); with a 1 MiB floor 20% (pb71).
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_none_or(|v| v != "0"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, default 1024: their measurement
+/// says most of the saving is in a few copies of hundreds of MB; 0: all).
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16384) * 1024)
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// MB a frame of [`WC_LEFT`] since the last call, if [`wc_no_back`] is on.
+pub(crate) fn wc_left_mb(frames: f64) -> Option<f64> {
+    wc_no_back().then(|| WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames.max(1.0))
+}
+
+/// The dword runs where `title` and `held` differ ([`dword_runs`] with no
+/// gap), for [`Shadow::take`]'s compare of a refreshed page and
+/// [`put_changed`]'s of what shaders wrote: with AVX2 where it can be
+/// ([`word_runs`], the same runs), else as before (`VICTORY_WIDE_TAKE=0`:
+/// always the scalar compare). Ported from VIctory-NVIDIA PR #145 (Walid ben
+/// miled, a296b05 and 260e446, GPL-3.0): ~11% of the refresh's time per span
+/// there.
+fn changed_words(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
+    if crate::toggled!("VICTORY_WIDE_TAKE") { word_runs(at, title, held) } else { dword_runs(at, title, held, 0) }
+}
+
 /// Whether [`Shadow::merge_under_writes`] puts the title's bytes into the
 /// CPU's side of a copy in the card's memory as it compares, a block of 32
 /// bytes where one of its words differs (`VICTORY_UNDER_FUSED=0`: the runs
@@ -3023,7 +3123,7 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    let mut runs = changed_words(at, title, merged);
     if runs.len() > 64 {
         runs = dword_runs(at, title, merged, 32);
         PUT[3].fetch_add(1, Ordering::Relaxed);
@@ -3062,7 +3162,7 @@ pub(crate) fn land_as_before(start: usize, now: usize, held: usize, n: usize, ti
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PAGE, PIECE, back_piece, changed_runs, dword_runs, note_word, put_changed, word_runs, word_runs_put};
+    use super::{PAGE, PIECE, back_piece, changed_runs, changed_words, dword_runs, note_word, put_changed, word_runs, word_runs_put};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -3272,6 +3372,30 @@ mod merge_tests {
             // At most this many runs of more than 256 bytes (the page's
             // copies of their own, `merge_page_under_writes`).
             assert!(runs.iter().filter(|r| r.1 > 256).count() <= n / 260 + 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn changed_words_are_the_dword_runs_at_any_alignment() {
+        let mut seed = 11u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for round in 0..300 {
+            let n = random() as usize % 700;
+            let at = 0x1000 + random() as usize % 8;
+            let was: Vec<u8> = (0..n).map(|_| random() as u8).collect();
+            let mut now = was.clone();
+            for _ in 0..random() % 40 {
+                if n == 0 {
+                    break;
+                }
+                let i = random() as usize % n;
+                now[i] = now[i].wrapping_add(1 + random() as u8 % 255);
+            }
+            assert_eq!(changed_words(at, &now, &was), dword_runs(at, &now, &was, 0), "round {round}");
+            assert_eq!(changed_words(at, &was, &now), dword_runs(at, &was, &now, 0), "round {round}, swapped");
         }
     }
 
@@ -3958,7 +4082,10 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            version: AtomicU64::new(0),
+            clean: Mutex::new(Clean::NONE),
             watched: AtomicU8::new(0),
+            wc: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_now: std::sync::atomic::AtomicUsize::new(0),
             flights: Mutex::default(),
@@ -4008,7 +4135,35 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        // Write-combined title memory, which the title's CPU writes and does
+        // not read (`VICTORY_WC_NO_BACK`): what shaders write stays on the
+        // card, no write-back, and no flight's declared range there.
+        if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+            WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); found once.
+    fn write_combined(&self) -> bool {
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4428,7 +4583,11 @@ impl Shadow {
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        // None declared: no lock (VIctory-NVIDIA PR #1134, adwen-007's
+        // lock-free `has_pending`; `pending_now` is set under the lock
+        // wherever the ranges change, as `writes_pending` reads it).
+        self.pending_now.load(Ordering::Acquire) != 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4642,6 +4801,9 @@ impl Shadow {
                         *at = now;
                     }
                 }
+                // (A page's note may go down here: what was found as it was
+                // is to be looked at again.)
+                self.version.fetch_add(1, Ordering::Release);
             }
             under_ns(4, t);
             if over.into_inner() {
@@ -4902,6 +5064,56 @@ impl Shadow {
         same
     }
 
+    /// [`Shadow::nothing_new`], and with `VICTORY_REFRESH_FAST` the range
+    /// noted as found as it was ([`Shadow::clean`]) when it is.
+    pub(crate) fn nothing_new_noted(&self, address: usize, len: usize) -> bool {
+        if !refresh_fast() {
+            return self.nothing_new(address, len);
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        // Read before the look: a note or a change of the copy's that the
+        // look does not see changes them (both count up after the change).
+        let version = self.version.load(Ordering::Acquire);
+        let epochs = if from < to { crate::watch::note_epochs(from, to) } else { None };
+        let same = self.nothing_new(address, len);
+        if same && let Some(epochs) = epochs {
+            *self.clean.lock().unwrap_or_else(|e| e.into_inner()) = Clean { from, to, version, epochs };
+        }
+        same
+    }
+
+    /// Whether `[address, address + len)` is known to be as it was without
+    /// the look of [`Shadow::nothing_new`] (`VICTORY_REFRESH_FAST`): it lies
+    /// in the range that look last found as it was, the copy's notes of what
+    /// it took have not changed since ([`Shadow::version`]), no page of that
+    /// range was noted written since (`crate::watch::note_epochs`), and what
+    /// was written there is known now without asking (`known`). Then the
+    /// look would find the same: its inputs are those it had, but the
+    /// standing asking, which found nothing new there. `false` says nothing
+    /// (the look decides).
+    pub(crate) fn clean(&self, address: usize, len: usize, known: &crate::watch::Known) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+            || crate::watch::refreshes_all(crate::watch::ALL_COPIES)
+            || self.pending_now.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let c = *self.clean.lock().unwrap_or_else(|e| e.into_inner());
+        if c.from > from || to > c.to || c.version != self.version.load(Ordering::Acquire) {
+            return false;
+        }
+        crate::watch::note_epochs(c.from, c.to) == Some(c.epochs) && known.known(from, to)
+    }
+
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
@@ -4915,7 +5127,11 @@ impl Shadow {
         // Diagnostic (`VICTORY_REFRESH_ALL`): taken whole, and sent up
         // whole if the copy is in the card's memory, whatever was written.
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED && !crate::watch::refreshes_all(crate::watch::ALL_COPIES) {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            REFRESH_ASKS[0].fetch_add(1, Ordering::Relaxed);
+            REFRESH_ASKS[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -5076,6 +5292,10 @@ impl Shadow {
                 ranged[1] = (from, to, now);
             }
         }
+        // `ranged` may hold another range now: what was found as it was is
+        // looked at again (`copied` is still held).
+        self.version.fetch_add(1, Ordering::Release);
+        drop(copied);
         bytes
     }
 
@@ -5219,7 +5439,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { changed_words(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -6776,6 +6996,30 @@ pub(crate) fn exact_line(frames: f64) {
 }
 
 #[cfg(test)]
+mod write_combined_tests {
+    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+
+    /// A copy counts as write-combined only inside one such region, and not
+    /// after the region is let go (part of it or the whole allocation).
+    #[test]
+    fn write_combined_regions() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f00_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        assert!(!is_write_combined(base as u64 + 0xff_f000, 0x2000), "past its end");
+        assert!(!is_write_combined(base as u64 - 0x1000, 0x2000), "before its start");
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(!is_write_combined(base as u64, 0x1000), "part of it decommitted");
+        let other = base + 0x1000_0000;
+        title_memory_write_combined(other, 0x10_0000);
+        write_combined_freed(other, 0);
+        assert!(!is_write_combined(other as u64, 0x1000), "the allocation released");
+    }
+}
+
+#[cfg(test)]
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
@@ -7308,4 +7552,47 @@ mod exact_costs {
         assert!(placed_us * 10.0 < before, "placed {placed_us:.1} us against {before:.1} us before");
         assert!(new_ask * 4.0 < old_ask, "an asking {new_ask:.2} us against {old_ask:.2} us before");
     }
+}
+
+/// A range of a copy that [`Shadow::nothing_new`] found as it was: the copy's
+/// [`Shadow::version`] and the range's `crate::watch::note_epochs` read
+/// before that look.
+#[derive(Clone, Copy)]
+struct Clean {
+    from: usize,
+    to: usize,
+    version: u64,
+    epochs: u64,
+}
+
+impl Clean {
+    const NONE: Clean = Clean { from: usize::MAX, to: 0, version: u64::MAX, epochs: 0 };
+}
+
+/// Whether refreshes known to copy nothing are told so by what the last
+/// look found ([`Shadow::clean`]), before any lock of the journal's or the
+/// copy's (`VICTORY_REFRESH_FAST=0`: every one looked at whole, as before).
+pub(crate) fn refresh_fast() -> bool {
+    #[cfg(test)]
+    match REFRESH_FAST_TEST.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_FAST").is_none_or(|v| v != "0"))
+}
+
+/// Tests: 1 off, 2 on, 0 as the environment says.
+#[cfg(test)]
+pub(crate) static REFRESH_FAST_TEST: AtomicU8 = AtomicU8::new(0);
+
+/// Since the last frame-rate line: the refreshes' askings of what was
+/// written ([`Shadow::update`], `crate::watch::writes`), and their
+/// nanoseconds, all threads.
+static REFRESH_ASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`REFRESH_ASKS`], taken: askings, nanoseconds.
+pub(crate) fn refresh_asks() -> (u64, u64) {
+    (REFRESH_ASKS[0].swap(0, Ordering::Relaxed), REFRESH_ASKS[1].swap(0, Ordering::Relaxed))
 }

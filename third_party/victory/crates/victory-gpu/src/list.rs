@@ -1007,6 +1007,11 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    #[cfg(windows)]
+    {
+        crate::resource::no_skip(dst);
+        crate::resource::no_skip(src);
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     pass_copies(this);
     #[cfg(windows)]
@@ -1113,6 +1118,8 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
+        crate::resource::no_skip(dst.resource);
+        crate::resource::no_skip(src.resource);
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1440,6 +1447,9 @@ extern "system" fn resolve(
 ) {
     #[cfg(all(windows, feature = "diagnostics"))]
     pass_copies(this);
+    // (Its subresources count from the title's level 0.)
+    #[cfg(windows)]
+    crate::resource::no_skip(dst);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (

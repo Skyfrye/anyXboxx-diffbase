@@ -116,14 +116,18 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
-/// `VICTORY_RT_SHADOW_TRACE=0` without the structure builder: the sun shadow
-/// traces find nothing to hit ([`left_out`]).
+/// `VICTORY_RT_SHADOW_TRACE=0` without the structure builder and without the
+/// RT cores tracing: the sun shadow traces find nothing to hit
+/// ([`left_out`]). With the RT cores they find what they hit, so they run
+/// whatever the switch says (settings made before kept it at 0, and the
+/// title's ray-traced sun shadows were left out with working rays).
 fn skip_shadow() -> bool {
     static SKIP: OnceLock<bool> = OnceLock::new();
     *SKIP.get_or_init(|| {
         std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
-            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0")
-    })
+            && std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "0" || v == "off")
+    }) && (!victory_shader::emit::ray_query_switches()
+        || std::env::var_os("VICTORY_RT_SHADOW_TRACE").is_some_and(|v| v == "off"))
 }
 
 /// What becomes of `CS_TraceShadowRays_Checkerboard` with [`skip_shadow`]
@@ -698,7 +702,7 @@ fn workers() -> bool {
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained(!screens_only);
                         } else if !screens_only {
-                            super::library::save(false);
+                            super::library::save_while_busy();
                         }
                     }
                 });
@@ -749,6 +753,8 @@ mod tests {
                 ambient: None,
                 #[cfg(windows)]
                 probe: None,
+                #[cfg(windows)]
+                gbuffer: false,
                 #[cfg(all(windows, feature = "diagnostics"))]
                 dump: None,
                 #[cfg(windows)]

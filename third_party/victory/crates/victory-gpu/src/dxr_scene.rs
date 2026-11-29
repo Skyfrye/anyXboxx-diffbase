@@ -33,6 +33,9 @@ pub struct CachedBlas {
     pub topology: u64,
     /// The last frame a top level named it or it was built or refit.
     pub used: std::sync::atomic::AtomicU64,
+    /// Its triangles' normals in the pool ([`crate::dxr_normals`]), which
+    /// its instances name; given back when it is dropped.
+    pub normals: Option<crate::dxr_normals::Block>,
 }
 
 /// Frames a BLAS the title builds (not a pre-built one it unpacked, which
@@ -107,6 +110,13 @@ pub fn sanitized(mesh: &DecodedMesh) -> Option<DecodedMesh> {
 /// Whether an instance's object-to-world transform is one the hardware may take.
 fn transform_sane(t: &[f32; 12]) -> bool {
     t.iter().all(|c| c.is_finite() && c.abs() <= 1.0e7)
+}
+
+/// Whether a top level is built over its last build
+/// (`VICTORY_RT_TLAS_IN_PLACE`, on unless `=0`).
+fn tlas_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_TLAS_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
 fn blas_keep_frames() -> u64 {
@@ -191,6 +201,12 @@ const TLAS_STALE_FRAMES: u64 = 60;
 /// The TLAS bound for the title's traces is the largest of those built in the
 /// last this many frames.
 const TLAS_RECENT_FRAMES: u64 = 4;
+/// The closest-hit lowering's bindings (`victory_shader::emit::SLOT_TLASES`).
+pub const TLAS_BINDINGS: usize = victory_shader::emit::SLOT_TLASES.len();
+/// A binding of the closest-hit lowering whose top level was not built for
+/// this many frames may go to another (a list recorded since may still trace
+/// it: well past the frames a list waits).
+const TLAS_SLOT_IDLE: u64 = 16;
 
 /// Buffers that must remain alive until the command list building a BLAS/TLAS
 /// finishes on the GPU.
@@ -214,6 +230,12 @@ pub struct DxrScene {
     evicted_static: u64,
     pub remade: u64,
     tlases: HashMap<u64, HostTlas>,
+    /// The title's top levels (their addresses) the closest-hit lowering's
+    /// bindings hold, one each: a top level keeps its binding while the
+    /// title builds it, so its header names the same one from build to build.
+    tlas_slots: [Option<u64>; TLAS_BINDINGS],
+    /// Top levels built while every binding was held by another.
+    pub tlas_unbound: u64,
     /// Valid 0-instance fallback TLAS so `SLOT_TLAS` is never bound to GPU VA 0.
     empty_tlas: Option<HostTlas>,
     /// A BLAS of one inactive triangle: the structure the inactive
@@ -221,6 +243,11 @@ pub struct DxrScene {
     inactive_blas: Option<AccelerationStructure>,
     /// Geometry uploads of the builds recorded into the open list.
     uploads: crate::dxr::UploadArena,
+    /// Whether BLAS builds fill the pool of normals and instances name their
+    /// blocks ([`crate::dxr_normals::normals_on`]).
+    pub hit_normals: bool,
+    /// The pool of the BLASes' normals (made at the first build that fills it).
+    normals: Option<crate::dxr_normals::NormalsPool>,
 }
 
 // SAFETY: D3D12 devices and resources are free-threaded; `DxrScene` is
@@ -243,10 +270,29 @@ impl DxrScene {
             evicted_static: 0,
             remade: 0,
             tlases: HashMap::new(),
+            tlas_slots: [None; TLAS_BINDINGS],
+            tlas_unbound: 0,
             empty_tlas: None,
             inactive_blas: None,
             uploads: crate::dxr::UploadArena::default(),
+            hit_normals: crate::dxr_normals::normals_on(),
+            normals: None,
         })
+    }
+
+    /// Bytes of the pool of normals and of the blocks in it, and the blocks
+    /// it had no room for.
+    pub fn normals_bytes(&self) -> (u64, u64, u64) {
+        self.normals.as_ref().map_or((0, 0, 0), |p| {
+            let (all, used) = p.bytes();
+            (all, used, p.refused)
+        })
+    }
+
+    /// The GPU address of the pool of normals (tests).
+    #[cfg(test)]
+    fn normals_gpu_va(&self) -> u64 {
+        self.normals.as_ref().map_or(0, |p| p.gpu_va())
     }
 
     /// Ensures a valid 0-instance fallback TLAS has been built on `list` so
@@ -332,6 +378,63 @@ impl DxrScene {
         self.tlases.get(&title_tlas_va).map(|t| t.as_buf.gpu_va)
     }
 
+    /// The host TLAS of binding `n`: that of the top level holding it, or the
+    /// empty one.
+    pub fn slot_tlas_gpu_va(&self, n: usize) -> Option<u64> {
+        self.tlas_slots
+            .get(n)
+            .copied()
+            .flatten()
+            .and_then(|va| self.tlases.get(&va))
+            .or(self.empty_tlas.as_ref())
+            .map(|t| t.as_buf.gpu_va)
+    }
+
+    /// For the log: the top levels alive, the instances of each binding's
+    /// (0: free), and the builds that found every binding held.
+    pub fn tlas_bindings(&self) -> (usize, [u32; TLAS_BINDINGS], u64) {
+        let held = self.tlas_slots.map(|s| s.and_then(|va| self.tlases.get(&va)).map_or(0, |t| t.instances));
+        (self.tlases.len(), held, self.tlas_unbound)
+    }
+
+    /// The binding of the top level at `title_tlas_va` (0-based), taken now if
+    /// it has none: a free one, or one whose top level the title stopped
+    /// building (none for [`TLAS_SLOT_IDLE`] frames). `None` if every binding
+    /// is held.
+    fn tlas_slot(&mut self, title_tlas_va: u64, now: u64) -> Option<usize> {
+        if let Some(n) = self.tlas_slots.iter().position(|s| *s == Some(title_tlas_va)) {
+            return Some(n);
+        }
+        let idle = |s: &Option<u64>| match s {
+            None => true,
+            Some(va) => self.tlases.get(va).is_none_or(|t| t.frame + TLAS_SLOT_IDLE < now),
+        };
+        let mut n = self.tlas_slots.iter().position(idle);
+        // Every binding held: the one of the fewest instances goes to this
+        // top level if it has many more (its header names no binding from
+        // its next build on).
+        if n.is_none() {
+            let size = |s: &Option<u64>| s.and_then(|va| self.tlases.get(&va)).map_or(0, |t| t.instances);
+            let mine = self.tlases.get(&title_tlas_va).map_or(0, |t| t.instances);
+            n = (0..TLAS_BINDINGS)
+                .min_by_key(|&k| size(&self.tlas_slots[k]))
+                .filter(|&k| mine >= 16 && mine > 4 * size(&self.tlas_slots[k]));
+        }
+        match n {
+            Some(n) => {
+                // The top level that held it: its header names no binding
+                // from now (until its next build writes it again), or its
+                // walks would trace this one with its own instance indices.
+                if let Some(old) = self.tlas_slots[n].filter(|&va| va != title_tlas_va) {
+                    clear_binding(old);
+                }
+                self.tlas_slots[n] = Some(title_tlas_va);
+            }
+            None => self.tlas_unbound += 1,
+        }
+        n
+    }
+
     /// Returns the GPU VA of the largest live host TLAS (most resolved instances),
     /// falling back to the valid 0-instance empty TLAS so `SLOT_TLAS` is never null.
     pub fn primary_tlas_gpu_va(&self) -> Option<u64> {
@@ -390,6 +493,8 @@ impl DxrScene {
         let mut shape: Vec<(u32, u32)> = Vec::with_capacity(meshes.len());
         let mut real = 0usize;
         let stand_in = DecodedMesh::inactive();
+        // Each host geometry's triangle normals, in the host's geometry order.
+        let mut normals: Vec<Vec<u32>> = Vec::new();
 
         for mesh in meshes {
             let empty = mesh.vertices.is_empty() || mesh.indices.len() < 3;
@@ -400,6 +505,9 @@ impl DxrScene {
             let mesh = if empty { &stand_in } else { mesh };
             let clean = sanitized(mesh);
             let mesh = clean.as_ref().unwrap_or(mesh);
+            if self.hit_normals {
+                normals.push(crate::dxr_normals::geometry_normals(&mesh.vertices, &mesh.indices));
+            }
             real += usize::from(!inactive);
             // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
             let vbytes = unsafe {
@@ -454,9 +562,15 @@ impl DxrScene {
             }
             h
         };
+        let normals = self.hit_normals.then(|| crate::dxr_normals::block_words(&normals));
         if update && refit_now() {
             if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape && b.topology == topology) {
                 cached.used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+                // The same triangles moved: their normals again, in place
+                // (a list in flight may read some of each, as the structure).
+                if let (Some(block), Some(words), Some(pool)) = (&cached.normals, &normals, self.normals.as_mut()) {
+                    pool.rewrite(block, words);
+                }
                 let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
                 keep.push(scratch);
                 return Ok((BuildKeepAlive { buffers: keep }, None));
@@ -470,6 +584,7 @@ impl DxrScene {
         };
         let (as_buf, scratch) = self.dxr.build_blas(list, &geoms, flags)?;
         keep.push(scratch);
+        let normals = normals.and_then(|words| self.normals.get_or_insert_with(Default::default).place(&self.dxr, &words));
         let old = self.blases.insert(
             title_blas_va,
             Arc::new(CachedBlas {
@@ -479,6 +594,7 @@ impl DxrScene {
                 shape,
                 topology,
                 used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+                normals,
             }),
         );
         Ok((BuildKeepAlive { buffers: keep }, old))
@@ -556,7 +672,14 @@ impl DxrScene {
                 transform: [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]],
                 instance_id: inst.id_mask & 0x00ff_ffff,
                 instance_mask: if sane { (inst.id_mask >> 24) as u8 } else { 0 },
-                hit_group_offset: inst.hit_flags & 0x00ff_ffff,
+                // With the normals, the BLAS's block in the pool (inline ray
+                // queries do not use the field; the title's own value is in
+                // its instance node, which the walk reads).
+                hit_group_offset: if self.hit_normals {
+                    blas.normals.as_ref().map_or(0, |b| b.start)
+                } else {
+                    inst.hit_flags & 0x00ff_ffff
+                },
                 flags: (inst.hit_flags >> 24) as u8,
                 blas_gpu_va: blas_va,
             });
@@ -567,22 +690,43 @@ impl DxrScene {
         // (Only for the closest-hit lowering: otherwise title memory is left
         // alone, as before.) Node `n` is the host's instance `n`, which is the
         // title's instance `n` with `instance_order`.
+        // Built over the top level's last build when it has the room
+        // (`VICTORY_RT_TLAS_IN_PLACE=0`: a new buffer every build, as before).
+        // The lists bind a TLAS by address when they are recorded, and the
+        // instance nodes in title memory are written here, now: a list
+        // recorded before this build and run after it traced the build
+        // before with this one's nodes (another instance's material and
+        // transform for a frame, where the instances had changed). Over the
+        // same buffer, what a list traces when it runs and the nodes it reads
+        // are both the last build's.
+        let before = self.tlases.get(&title_tlas_va).filter(|_| tlas_in_place()).map(|t| AccelerationStructure {
+            buffer: t.as_buf.buffer.clone(),
+            gpu_va: t.as_buf.gpu_va,
+            size: t.as_buf.size,
+            update_scratch: t.as_buf.update_scratch,
+        });
         let (as_buf, scratch, inst_buf) = self.dxr.build_tlas_from(
             list,
             &host_instances,
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
             Some(&mut self.uploads),
+            before.as_ref(),
+            tlas_in_place(),
         )?;
         let frame = crate::frame::current();
         let host_va = as_buf.gpu_va;
         let old = self.tlases.insert(title_tlas_va, HostTlas { as_buf, instances: resolved, blases: used, frame });
         if crate::rtcores::closest_hit() {
-            // Whether the traces' bound TLAS (the largest recent one) is this
-            // one: the header says so, and the lowering traces only from a
-            // header that does (another TLAS's instance indices would name
-            // nodes of this one that are other instances, or none).
-            let primary = self.primary_tlas_gpu_va() == Some(host_va);
-            write_console_tlas_metadata(title_tlas_va, &resolved_src, primary);
+            // The binding this top level is traced in: the header names it, and
+            // the lowering traces a walk of it there (and from no header
+            // without one). It was the largest recent TLAS for every header
+            // that said "bound", written at each one's build: a top level
+            // walked after another grew larger traced that one with its own
+            // instance indices (other instances' nodes), and the others' walks
+            // found nothing.
+            let _ = host_va;
+            let slot = self.tlas_slot(title_tlas_va, frame);
+            write_console_tlas_metadata(title_tlas_va, &resolved_src, slot.map_or(0, |n| n as u32 + 1));
         }
         // TLASes the title stopped building: long past any list that read them
         // (the bound one is always among the recent).
@@ -714,13 +858,35 @@ fn invert_3x4(m: &[f32; 12]) -> ([f32; 3], [f32; 9]) {
     let itx = -(r00 * tx + r01 * ty + r02 * tz);
     let ity = -(r10 * tx + r11 * ty + r12 * tz);
     let itz = -(r20 * tx + r21 * ty + r22 * tz);
-    ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22])
+    let out = ([itx, ity, itz], [r00, r01, r02, r10, r11, r12, r20, r21, r22]);
+    // (A nearly singular transform can leave a finite determinant and an
+    // infinite or NaN inverse: the hit's object ray would carry it.)
+    if out.0.iter().chain(out.1.iter()).any(|x| !x.is_finite()) {
+        return ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+    out
 }
 
 /// Writes the 64-byte console TLAS header (`root_node_ptr = 0x0d` at +48) and
 /// `resolved.len()` 128-byte console instance nodes at `title_tlas_va + 128 + i*128`
 /// (matching the exact offsets read by `CS_ScreenProbes_TraceRays` & `CS_RaytraceVBuffer`).
-fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], primary: bool) {
+/// Writes 0 over the binding (dword 5) of the TLAS header at `title_tlas_va`,
+/// if that memory is still committed and writable.
+fn clear_binding(title_tlas_va: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_READWRITE, VirtualQuery};
+    let at = title_tlas_va + 20;
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: asks about an address.
+    let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let prot = info.Protect & 0xff;
+    if got == 0 || info.State != MEM_COMMIT || !(prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE) || info.Protect & PAGE_GUARD != 0 {
+        return;
+    }
+    // SAFETY: committed, writable, not guarded; 4-byte aligned in a header.
+    unsafe { (at as *mut u32).write_volatile(0) };
+}
+
+fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::Instance)], binding: u32) {
     if title_tlas_va < 0x1_0000 || title_tlas_va >= (1u64 << 47) || resolved.is_empty() {
         return;
     }
@@ -760,7 +926,7 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
     // bound TLAS, and only takes instance indices below the count.
     hdr[2] = victory_shader::emit::RT_HITS_TLAS_MARK;
     hdr[3] = resolved.len() as u32; // element count
-    hdr[5] = u32::from(primary);
+    hdr[5] = binding;
     hdr[12] = 0x0000_000d; // offset +48: root box node pointer ((64 >> 3) | 5)
     // +52, +56: where the parent-pointer array lies, as the walk computes it:
     // `base + 4 * ((pointer >> 3) - (d13 >> 6) + (d14 >> 2))`, here the zeros
@@ -782,9 +948,22 @@ fn write_console_tlas_metadata(title_tlas_va: u64, resolved: &[(u32, rtcores::In
         // every hit as opaque (no any-hit pass of the title's); the walk must
         // too: force-opaque set, force-non-opaque cleared, or it hands the
         // hit to the program's own any-hit loop (alpha test, commit) as a
-        // candidate.
-        let flags = ((inst.hit_flags >> 24) & !0x08) | 0x04;
+        // candidate. And front-counterclockwise (0x02) cleared: the hardware
+        // took it already in the face it reports (the walk's sign), so the
+        // walk taking it again turned the faces of such instances round.
+        // With the title's alpha test (`hit_alpha` 2) the instance's own
+        // opacity flags stay: the hardware took them as the title set them.
+        let flags = if victory_shader::emit::hit_alpha() == 2 {
+            (inst.hit_flags >> 24) & !0x02
+        } else {
+            ((inst.hit_flags >> 24) & !0x0a) | 0x04
+        };
         node[13] = (inst.hit_flags & 0x00ff_ffff) | flags << 24;
+        // +116: the node's parent, the TLAS root: where the walk goes back to
+        // when it leaves the instance without a hit it took, to go on to the
+        // next one. (Left 0, it went to no node and the ray ended: no hit
+        // behind glass, a light volume or one nearer than TMin was found.)
+        node[29] = 0x0000_000d;
         node[14] = 0x0000_0015; // +56: blas_root_ptr sentinel ((128 >> 3) | 5)
         node[15] = synth_base_shifted; // +60: SYNTH_HIT_BASE_VA >> 8
         let (inv_t, inv_r) = invert_3x4(&inst.transform);
@@ -1205,7 +1384,7 @@ mod tests {
         rays[0] = ray([0.5, 0.5, 0.0]);
         rays[1] = ray([11.5, 1.5, 0.0]);
         rays[2] = ray([5.0, 5.0, 0.0]);
-        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3, None);
 
         assert_eq!(out[0][0], 1, "ray 0 hits");
         assert_eq!(out[0][2], 2, "ray 0: the title's instance index");
@@ -1219,8 +1398,130 @@ mod tests {
         assert_eq!(out[2][0], 0, "ray 2 misses");
     }
 
+    /// The hit normals on the card: with the pool filled at the BLAS builds
+    /// and the instances naming their blocks, a traced hit looks up (as the
+    /// closest-hit lowering does) the normal of the triangle the hardware
+    /// hit, by its geometry and primitive in the host BLAS, stand-ins and
+    /// all, under a rotated instance in object space; an instance without a
+    /// block and a miss find none. A refit writes the moved triangles'
+    /// normals into the same block.
+    #[test]
+    fn a_traced_hit_reads_its_triangles_normal_from_the_pool() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+        scene.hit_normals = true;
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let blas_va = 0x7_0000_1000u64;
+        let turned_va = 0x7_0000_2000u64;
+        let bare_va = 0x7_0000_3000u64;
+        let tlas_va = 0x7_0000_9000u64;
+        // Geometry 2: a quad at z = 5 whose second triangle is wound the
+        // other way; geometry 3: a triangle slanted in x and z.
+        let quad = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 5.0]],
+            indices: vec![0, 1, 2, 3, 1, 2],
+            opaque: true,
+        };
+        let slant = DecodedMesh {
+            vertices: vec![[20.0, 0.0, 6.0], [24.0, 0.0, 10.0], [20.0, 4.0, 6.0]],
+            indices: vec![0, 1, 2],
+            opaque: true,
+        };
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), quad.clone(), slant];
+        let (_keep_b, _) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, false).expect("blas");
+        let (_keep_s, _) = scene.build_blas_from_meshes(&list.list, turned_va, &[quad.clone()], false).expect("blas");
+        // One without a block: the switch off for its build.
+        scene.hit_normals = false;
+        let (_keep_n, _) = scene.build_blas_from_meshes(&list.list, bare_va, &[quad], false).expect("blas");
+        scene.hit_normals = true;
+        let block = scene.blases[&blas_va].normals.as_ref().map(|b| b.start).expect("a block");
+        assert!(scene.blases[&bare_va].normals.is_none());
+
+        let ident = |x: f32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let inst = |transform: [f32; 12], structure: u64| rtcores::Instance {
+            transform,
+            id_mask: 0x44 | (0xFF << 24),
+            hit_flags: 0x00ab_cdef,
+            structure,
+        };
+        // Instance 1: the quad alone, turned 90 degrees about y and moved to
+        // x = 100 (object z is world x): its plane is world x = 105.
+        let turned = [0.0, 0.0, 1.0, 100.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0];
+        let instances = [inst(ident(0.0), blas_va), inst(turned, turned_va), inst(ident(50.0), bare_va)];
+        let (resolved, _keep_t, _) = scene.build_tlas(&list.list, tlas_va, &instances).expect("tlas");
+        assert_eq!(resolved, 3);
+        let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
+        let pool = scene.normals_gpu_va();
+        assert_ne!(pool, 0, "the pool is made");
+
+        let ray = |o: [f32; 3], d: [f32; 3]| -> [u32; 12] {
+            let b = |x: f32| x.to_bits();
+            [b(o[0]), b(o[1]), b(o[2]), b(0.001), b(d[0]), b(d[1]), b(d[2]), b(100.0), 0, 0xFF, 0, 0]
+        };
+        let mut rays = [[0u32; 12]; 32];
+        rays[0] = ray([0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[1] = ray([1.5, 1.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[2] = ray([21.0, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        // Into the turned quad from -x: world x = 105, object z = 5.
+        rays[3] = ray([90.0, 0.5, -0.5], [1.0, 0.0, 0.0]);
+        rays[4] = ray([50.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[5] = ray([-5.0, -5.0, 0.0], [0.0, 0.0, 1.0]);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 6, Some(pool));
+        let normal = |r: usize| victory_shader::emit::unpack_normal(out[r][6]);
+        let near = |r: usize, want: [f32; 3]| {
+            let n = normal(r).unwrap_or_else(|| panic!("ray {r} found a normal: {:?}", out[r]));
+            assert!(n.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "ray {r}: {n:?}, not {want:?}");
+        };
+
+        assert_eq!(out[0][0], 1, "ray 0 hits");
+        assert_eq!((out[0][7], out[0][3]), (2, 0), "geometry 2, primitive 0");
+        near(0, [0.0, 0.0, 1.0]);
+        assert_eq!((out[1][7], out[1][3]), (2, 1), "geometry 2, primitive 1");
+        near(1, [0.0, 0.0, -1.0]);
+        assert_eq!((out[2][7], out[2][3]), (3, 0), "geometry 3");
+        // (4, 0, 4) x (0, 4, 0) = (-16, 0, 16).
+        near(2, [-0.5, 0.0, 0.5]);
+        assert_eq!((out[3][0], out[3][2]), (1, 1), "the turned instance");
+        assert!((f32::from_bits(out[3][1]) - 15.0).abs() < 1e-3, "at x = 105");
+        near(3, [0.0, 0.0, 1.0]);
+        assert_eq!((out[4][0], out[4][2]), (1, 2), "the instance without a block hits");
+        assert_eq!(normal(4), None, "and finds no normal");
+        assert_eq!(out[5][0], 0, "ray 5 misses");
+        assert_eq!(normal(5), None);
+
+        // A refit with the quad's far corner raised: geometry 2's second
+        // triangle tilts, in the same block.
+        let raised = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 7.0]],
+            indices: vec![0, 1, 2, 3, 1, 2],
+            opaque: true,
+        };
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), raised, meshes[3].clone()];
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+        let (_keep_r, displaced) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, true).expect("refit");
+        assert!(displaced.is_none(), "refit in place");
+        let again = scene.blases[&blas_va].normals.as_ref().map(|b| b.start);
+        assert_eq!(again, Some(block), "the same block");
+        let words = scene.normals.as_ref().unwrap().words(scene.blases[&blas_va].normals.as_ref().unwrap()).to_vec();
+        let n = victory_shader::emit::unpack_normal(crate::dxr_normals::block_lookup(&words, 2, 1)).unwrap();
+        // (0, -2, -2) x (-2, 0, -2) = (4, 4, -4).
+        assert!((n[0] - 1.0 / 3.0).abs() < 1e-3 && (n[1] - 1.0 / 3.0).abs() < 1e-3 && (n[2] + 1.0 / 3.0).abs() < 1e-3, "tilted: {n:?}");
+        list.close();
+        host.execute(&[&list]);
+    }
+
     /// Runs `probe_trace_ids_cs` over `rays` against `tlas` on `list` and reads
-    /// back the first `n` hit records.
+    /// back the first `n` hit records; with `normals` (the pool's address)
+    /// `probe_trace_normals_cs`, whose dword 6 is the hit's packed normal.
     fn trace_ids(
         host: &crate::host::Host,
         scene: &mut DxrScene,
@@ -1228,6 +1529,7 @@ mod tests {
         tlas: u64,
         rays: &[[u32; 12]; 32],
         n: usize,
+        normals: Option<u64>,
     ) -> Vec<[u32; 8]> {
         let rbytes = unsafe { std::slice::from_raw_parts(rays.as_ptr().cast::<u8>(), size_of_val(rays)) };
         let rbuf = scene.dxr.create_upload_buffer(rbytes).expect("ray upload");
@@ -1277,10 +1579,24 @@ mod tests {
             scene.dxr.device5.CreateShaderResourceView(&rbuf, Some(&rays_srv), slot(1));
             scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), slot(2));
         }
+        // With the normals: the pool as the one root SRV.
+        let pool_param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(victory_shader::emit::SLOT_RT_NORMALS),
+                    RegisterSpace: victory_shader::emit::ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
         let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                 Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: u32::from(normals.is_some()),
+                    pParameters: if normals.is_some() { &pool_param } else { std::ptr::null() },
                     Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
                     ..Default::default()
                 },
@@ -1291,7 +1607,11 @@ mod tests {
         let blob = blob.expect("rs blob");
         let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
         let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
-        let cs_bytes = victory_shader::emit::rayquery::probe_trace_ids_cs();
+        let cs_bytes = if normals.is_some() {
+            victory_shader::emit::rayquery::probe_trace_normals_cs()
+        } else {
+            victory_shader::emit::rayquery::probe_trace_ids_cs()
+        };
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
@@ -1313,6 +1633,9 @@ mod tests {
         unsafe {
             list.list.SetDescriptorHeaps(&[Some(heap)]);
             list.list.SetComputeRootSignature(&rs);
+            if let Some(pool) = normals {
+                list.list.SetComputeRootShaderResourceView(0, pool);
+            }
             list.list.SetPipelineState(&pso);
             list.list.Dispatch(1, 1, 1);
             list.list.ResourceBarrier(&[to_copy]);
