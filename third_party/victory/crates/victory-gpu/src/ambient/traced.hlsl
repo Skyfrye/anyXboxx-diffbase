@@ -119,38 +119,6 @@ void prepare(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef MARCH
-// The light around as the stand-in found it at full-size texel p (`ambient.rs`
-// GATHER): per channel a mean (w) and a direction (xyz), between the four
-// points around, those at its own depth first.
-void around(int2 p, float z, out float4 sr, out float4 sg, out float4 sb) {
-    float2 g = (float2(p) + 0.5) / render_size() * float2(PX, PY) - 0.5;
-    int2 g0 = int2(floor(g));
-    float2 f = g - float2(g0);
-    sr = 0; sg = 0; sb = 0;
-    float sum = 0;
-    [unroll] for (int k = 0; k < 4; k++) {
-        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float qz = seen_full(int2((float2(q) + 0.5) * render_size() / float2(PX, PY))).z;
-        float2 b = float2((k & 1) != 0 ? f.x : 1 - f.x, (k >> 1) != 0 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(qz - z) / z);
-        uint at0 = (q.y * PX + q.x) * 3;
-        sr += w * points[at0];
-        sg += w * points[at0 + 1];
-        sb += w * points[at0 + 2];
-        sum += w;
-    }
-    sr /= sum; sg /= sum; sb /= sum;
-}
-
-// That light coming from direction d (view space), as the stand-in's raise
-// takes it, with a share of the slow mean.
-float3 from_around(float4 sr, float4 sg, float4 sb, float3 d) {
-    float3 mean = float3(sr.w, sg.w, sb.w);
-    float3 l = mean + 1.2 * float3(dot(sr.xyz, d), dot(sg.xyz, d), dot(sb.xyz, d));
-    l = clamp(l, 0.2 * mean, 2.5 * mean);
-    return lerp(l, cells[CELLS].rgb, mean_share);
-}
-
 // A few cosine-weighted rays a texel, marched through the depth at the
 // estimate's size. A ray that meets a surface takes the light that surface
 // sent out the frame before; one that leaves the screen, goes behind the
@@ -186,6 +154,7 @@ void march(uint3 at : SV_DispatchThreadID) {
         if (d.z < 0.0) L = min(L, 0.999 * (1.5 * near - o.z) / d.z);
         bool hit = false, gone = L <= 0.0;
         float3 got = 0;
+        float at_t = 0;
         float jitter = ign(float2(g) + float2(k * 13u, k * 7u));
         for (uint i = 0; i < steps && !hit && !gone; i++) {
             float s = (float(i) + jitter) / float(steps);
@@ -203,6 +172,7 @@ void march(uint3 at : SV_DispatchThreadID) {
             float dz = q.z - h.w;
             if (dz > 0.0 && dz < thickness + 0.02 * h.w) {
                 hit = true;
+                at_t = t;
                 // Its back seen: no light from it.
                 float face = saturate((0.25 - dot(h.xyz, d)) * 2.0);
                 float2 puv = quv;
@@ -216,6 +186,9 @@ void march(uint3 at : SV_DispatchThreadID) {
         }
         if (hit) {
             hits++;
+            // A blocker shades by how near it is: one at the march's end
+            // leaves the ray all but open.
+            open += saturate(at_t / max_dist);
         } else {
             float3 e = from_around(sr, sg, sb, d);
             if (((mask >> k) & 1u) != 0) {
@@ -239,6 +212,31 @@ void march(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef TEMPORAL
+// The history at the previous frame's place puv: its weighted sum (the
+// four texels around that are the same surface: depth and normal agree).
+float history_at(float2 puv, float4 c, bool take, inout float4 acc, inout float vacc) {
+    float2 gs = gi_size();
+    float wsum = 0;
+    if ((flags & HISTORY) == 0 || any(puv < 0.0) || any(puv >= 1.0)) return 0.0;
+    float2 pp = puv * gs - 0.5;
+    int2 p0 = int2(floor(pp));
+    float2 f = pp - float2(p0);
+    [unroll] for (int k = 0; k < 4; k++) {
+        int2 q = p0 + int2(k & 1, k >> 1);
+        if (any(q < 0) || q.x >= int(gw) || q.y >= int(gh)) continue;
+        float4 h = geo_prev[q];
+        float w = ((k & 1) != 0 ? f.x : 1 - f.x) * ((k >> 1) != 0 ? f.y : 1 - f.y);
+        bool same = h.w > 0.0 && abs(h.w - c.w) < 0.08 * c.w + 0.05 && dot(h.xyz, c.xyz) > 0.6;
+        w = same ? w : 0.0;
+        if (take) {
+            acc += w * hist_prev[q];
+            vacc += w * vish_prev[q].x;
+        }
+        wsum += w;
+    }
+    return wsum;
+}
+
 // This frame's rays added to the history where it is the same surface
 // (reprojected by the title's motion; refused where depth or normal
 // disagree), the history kept within a wide band of the neighbourhood.
@@ -256,26 +254,19 @@ void temporal(uint3 at : SV_DispatchThreadID) {
     }
     float2 gs = gi_size();
     float2 uv = (float2(g) + 0.5) / gs;
-    float2 puv = uv;
-    if ((flags & HAS_MOTION) != 0) puv += motion.Load(int3(full_of(g), 0)) * float2(mv_x, mv_y);
+    float2 shift = 0;
+    if ((flags & HAS_MOTION) != 0) shift = motion.Load(int3(full_of(g), 0)) * float2(mv_x, mv_y);
     float4 acc = 0;
     float vacc = 0;
-    float wsum = 0;
-    if ((flags & HISTORY) != 0 && all(puv >= 0.0) && all(puv < 1.0)) {
-        float2 pp = puv * gs - 0.5;
-        int2 p0 = int2(floor(pp));
-        float2 f = pp - float2(p0);
-        [unroll] for (int k = 0; k < 4; k++) {
-            int2 q = p0 + int2(k & 1, k >> 1);
-            if (any(q < 0) || q.x >= int(gw) || q.y >= int(gh)) continue;
-            float4 h = geo_prev[q];
-            float w = ((k & 1) != 0 ? f.x : 1 - f.x) * ((k >> 1) != 0 ? f.y : 1 - f.y);
-            bool same = h.w > 0.0 && abs(h.w - c.w) < 0.08 * c.w + 0.05 && dot(h.xyz, c.xyz) > 0.6;
-            w = same ? w : 0.0;
-            acc += w * hist_prev[q];
-            vacc += w * vish_prev[q].x;
-            wsum += w;
-        }
+    float wsum = history_at(uv + shift, c, true, acc, vacc);
+    // Which way the motion goes, for the log (and the host's choice of its
+    // sign): how many texels the history would miss with it turned round,
+    // and without it.
+    if (counted(g) && (flags & HISTORY) != 0) {
+        float4 a2 = 0;
+        float v2 = 0;
+        if (history_at(uv - shift, c, false, a2, v2) <= 0.05) count(ST_RESETS_FLIP, 1);
+        if (history_at(uv, c, false, a2, v2) <= 0.05) count(ST_RESETS_STILL, 1);
     }
     float3 before = 0;
     float len = 0, vis = 0;
@@ -390,6 +381,11 @@ void compose(uint3 at : SV_DispatchThreadID) {
     }
     float4 gi = wsum > 1e-3 ? sum / wsum : filtered[nearest];
     float3 found = gi.rgb * strength;
+    // The stand-in's own estimate at this pixel, as its raise writes it (no
+    // creases: the rays' openness stands for them).
+    float4 sr, sg, sb;
+    around(p, z, sr, sg, sb);
+    float3 standin = from_around(sr, sg, sb, geo[nearest].xyz) * strength;
     float3 written;
     if (show == SHOW_GI) {
         written = found;
@@ -401,13 +397,15 @@ void compose(uint3 at : SV_DispatchThreadID) {
         float hit = float(countbits(hwmask[nearest])) / float(max(rays, 1u));
         written = float3(1.0 - hit, 1.0 - hit, 1.0 - hit);
     } else if (keep > 0.0) {
-        // What the title's resolve left counts up to `keep` times the
-        // estimate (its rays find nothing: the sky's light, unoccluded).
+        // What the title's resolve left (its rays find nothing: the sky's
+        // light, unoccluded) counts as the stand-in lets it, up to `keep`
+        // times the stand-in's estimate, then shaded by the share of rays
+        // nothing near stopped.
         float3 was = unpack(light[p]);
         float has = dot(was, LUMA);
-        float top = max(dot(found, LUMA) * keep, 1e-6);
+        float top = max(dot(standin, LUMA) * keep, 1e-6);
         was *= min(1.0, top / max(has, 1e-6));
-        written = max(was, found);
+        written = max(was * saturate(gi.a), found);
     } else {
         written = found;
     }

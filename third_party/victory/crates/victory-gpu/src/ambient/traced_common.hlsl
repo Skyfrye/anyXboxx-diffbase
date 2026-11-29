@@ -87,6 +87,8 @@ RWTexture2D<float2> vish_prev : register(u14);
 #define ST_RESETS 32
 #define ST_PIXELS 36
 #define ST_FRAMES 40
+#define ST_RESETS_FLIP 44
+#define ST_RESETS_STILL 48
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 static const float PI = 3.14159265;
@@ -208,3 +210,35 @@ void count(uint at, uint n) {
 
 // Whether texel g is one of those the counters sample.
 bool counted(uint2 g) { return (g.x & 7u) == 0 && (g.y & 7u) == 0; }
+
+// The light around as the stand-in found it at full-size texel p (`ambient.rs`
+// GATHER): per channel a mean (w) and a direction (xyz), between the four
+// points around, those at its own depth first.
+void around(int2 p, float z, out float4 sr, out float4 sg, out float4 sb) {
+    float2 g = (float2(p) + 0.5) / render_size() * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    sr = 0; sg = 0; sb = 0;
+    float sum = 0;
+    [unroll] for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float qz = seen_full(int2((float2(q) + 0.5) * render_size() / float2(PX, PY))).z;
+        float2 b = float2((k & 1) != 0 ? f.x : 1 - f.x, (k >> 1) != 0 ? f.y : 1 - f.y);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(qz - z) / z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += w * points[at0];
+        sg += w * points[at0 + 1];
+        sb += w * points[at0 + 2];
+        sum += w;
+    }
+    sr /= sum; sg /= sum; sb /= sum;
+}
+
+// That light coming from direction d (view space), as the stand-in's raise
+// takes it, with a share of the slow mean.
+float3 from_around(float4 sr, float4 sg, float4 sb, float3 d) {
+    float3 mean = float3(sr.w, sg.w, sb.w);
+    float3 l = mean + 1.2 * float3(dot(sr.xyz, d), dot(sg.xyz, d), dot(sb.xyz, d));
+    l = clamp(l, 0.2 * mean, 2.5 * mean);
+    return lerp(l, cells[CELLS].rgb, mean_share);
+}

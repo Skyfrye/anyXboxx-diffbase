@@ -42,9 +42,13 @@
 //! 6. a 5x5 filter that keeps to surfaces;
 //! 7. at full size: the four texels around (by depth), times the strength
 //!    (`VICTORY_AMBIENT_TRACED_STRENGTH`, 0.8: the play set's level),
-//!    written over the title's light (`VICTORY_AMBIENT_TRACED_KEEP=<k>`:
-//!    what the title left counts up to k times the estimate, as the
-//!    stand-in's raise does; 0, the default: the estimate alone).
+//!    written over the title's light: the larger of it and what the
+//!    title's resolve left (the sky's light, unoccluded: its rays find
+//!    nothing) bounded by `VICTORY_AMBIENT_TRACED_KEEP` (4, as the
+//!    stand-in's raise) times the stand-in's own estimate and shaded by the
+//!    share of rays nothing near stopped (a blocker shades by its nearness).
+//!    0: the estimate alone (outdoors in shade: dark and grey, the title's
+//!    sky light gone).
 //!
 //! The hardware part (`VICTORY_AMBIENT_TRACED_HW`): its rays need the eye's
 //! place in the structure's space, and no view matrix reaches us (the
@@ -129,7 +133,7 @@ impl Default for Settings {
             distance: 6.0,
             thickness: 0.5,
             bounce: 0.25,
-            keep: 0.0,
+            keep: 4.0,
             steps: 12,
             history: 32.0,
             hw: Hw::Off,
@@ -459,6 +463,9 @@ static FRAME: AtomicU32 = AtomicU32::new(0);
 static FRESH: AtomicBool = AtomicBool::new(true);
 /// The check of the eye: 0 not yet said, 1 holds (applied), 2 refused.
 static TRUST: AtomicU8 = AtomicU8::new(0);
+/// The motion's sign: set when the history, reprojected the other way,
+/// finds its surfaces far more often (the log says so).
+static FLIPPED: AtomicBool = AtomicBool::new(false);
 /// The counters as read at the last line.
 static LAST: Mutex<[u32; STAT_WORDS as usize]> = Mutex::new([0; STAT_WORDS as usize]);
 
@@ -729,7 +736,8 @@ pub(crate) fn resolve(
     .fold(0, |f, (_, bit)| f | bit);
     let b = Bound { depth: Some(depth), gnormals, motion, image: (light, DXGI_FORMAT_R32_UINT), points, cells };
     let (srvs, uavs) = views(p, &t, &b, cur);
-    let w = words(size, gi, lens, flags, mv.unwrap_or([0.0; 2]));
+    let sign = if FLIPPED.load(Ordering::Relaxed) { -1.0 } else { 1.0 };
+    let w = words(size, gi, lens, flags, mv.map_or([0.0; 2], |m| [m[0] * sign, m[1] * sign]));
     if n.is_multiple_of(LOOK_EVERY) && n > 0 {
         look(p, s);
     }
@@ -829,6 +837,9 @@ struct Look {
     eye_hit: f32,
     eye_agree: f32,
     resets: f32,
+    /// As `resets`, with the motion turned round, and without motion.
+    resets_flipped: f32,
+    resets_still: f32,
 }
 
 fn looked(now: &[u32], before: &[u32]) -> Look {
@@ -846,7 +857,15 @@ fn looked(now: &[u32], before: &[u32]) -> Look {
         eye_hit: share(d(6), d(5)),
         eye_agree: share(d(7), d(5)),
         resets: share(d(8), pixels),
+        resets_flipped: share(d(11), pixels),
+        resets_still: share(d(12), pixels),
     }
+}
+
+/// Whether the motion's sign is better the other way: with it turned round
+/// the history misses under half as often, by two points at least.
+fn flip_motion(l: &Look) -> bool {
+    l.frames >= 30 && l.resets_flipped < 0.5 * l.resets && l.resets - l.resets_flipped > 0.02
 }
 
 /// What the check of the eye makes of a look: `Some(true)` holds, `Some(false)`
@@ -883,7 +902,7 @@ fn look(p: &Pass, s: &Settings) {
     let holds = fit[FIT_VALID] != 0;
     tracing::info!(?l, fit_solves = fit[FIT_SOLVES], agreement, holds, "traced GI");
     println!(
-        "traced GI      {} frames: {:.1} rays a texel, on screen {:.0}%, off screen {:.0}%, hardware hits {:.0}%, eye check {}: {:.0}% hit, {:.0}% at the depth, history resets {:.1}%, normals fit {agreement:.3} ({})",
+        "traced GI      {} frames: {:.1} rays a texel, on screen {:.0}%, off screen {:.0}%, hardware hits {:.0}%, eye check {}: {:.0}% hit, {:.0}% at the depth, history resets {:.1}% (motion turned round {:.1}%, none {:.1}%), normals fit {agreement:.3} ({})",
         l.frames,
         l.rays_per_pixel,
         l.screen_hits * 100.0,
@@ -893,8 +912,15 @@ fn look(p: &Pass, s: &Settings) {
         l.eye_hit * 100.0,
         l.eye_agree * 100.0,
         l.resets * 100.0,
+        l.resets_flipped * 100.0,
+        l.resets_still * 100.0,
         if holds { "holds" } else { "too poor: depth normals, no hardware traces" }
     );
+    if s.motion.is_none() && flip_motion(&l) {
+        let now = !FLIPPED.fetch_xor(true, Ordering::Relaxed);
+        tracing::warn!(flipped = now, "traced GI: the history finds its surfaces far more often with the motion turned round: turned");
+        println!("traced GI      motion turned round (history resets {:.1}% against {:.1}%)", l.resets_flipped * 100.0, l.resets * 100.0);
+    }
     if s.hw != Hw::Check {
         return;
     }
@@ -1171,11 +1197,17 @@ mod tests {
             eye_hit: 0.9,
             eye_agree: 0.8,
             resets: 0.01,
+            resets_flipped: 0.02,
+            resets_still: 0.05,
         };
         assert_eq!(verdict(&base), Some(true));
         assert_eq!(verdict(&Look { eye_agree: 0.1, ..base }), Some(false));
         assert_eq!(verdict(&Look { eye_agree: 0.45, ..base }), None);
         assert_eq!(verdict(&Look { eye_rays: 10, ..base }), None);
+        assert!(!flip_motion(&base));
+        assert!(flip_motion(&Look { resets: 0.18, resets_flipped: 0.04, ..base }));
+        assert!(!flip_motion(&Look { resets: 0.18, resets_flipped: 0.12, ..base }));
+        assert!(!flip_motion(&Look { resets: 0.18, resets_flipped: 0.04, frames: 5, ..base }));
         let now = [40, 12, 16, 4, 20, 100, 90, 80, 1, 10, 150, 0, 0, 0, 0, 0];
         let l = looked(&now, &[0; 16]);
         assert_eq!((l.frames, l.eye_rays), (150, 100));
