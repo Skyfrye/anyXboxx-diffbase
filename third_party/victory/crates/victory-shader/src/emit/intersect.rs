@@ -167,8 +167,17 @@ pub fn hit_headers() -> bool {
 pub fn hit_face() -> u8 {
     match std::env::var("VICTORY_RT_CORES_HIT_FACE").as_deref() {
         Ok("hw") => 0,
+        Ok("front") => 1,
         Ok("back") => 2,
         Ok("flip") => 3,
+        // `mixed` (opt-in): the hardware's face for the
+        // structures the title builds, front for the pre-built ones it
+        // unpacked (decoded into one geometry: the title's two-sided lookup
+        // by geometry is another surface's there). With `front` for all a
+        // dark blot stayed on the dock's door; with `hw` for all it went
+        // and 39% of still frames blinked (pg76, pi76, 2026-11-29). Mixed: the
+        // device was removed at the dock twice (pj79, pj80): opt-in.
+        Ok("mixed") if hit_normals() => 4,
         _ => 1,
     }
 }
@@ -1092,6 +1101,17 @@ impl<'a> Lower<'a> {
         let ray_t_bits = self.s.m.cast(b, Cast::Bitcast, ray_t_f, i32t);
         let bary_u_bits = self.s.m.cast(b, Cast::Bitcast, bary_u_f, i32t);
         let bary_v_bits = self.s.m.cast(b, Cast::Bitcast, bary_v_f, i32t);
+        // The hit triangle's normal from the host's pool (0: none) and whether
+        // its structure is a pre-built one ([`hit_normals`]), looked up first:
+        // the face below depends on it.
+        let (b, looked) = if hit_normals() {
+            let block = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
+            let (end, packed, prebuilt) = self.s.hit_normal_lookup_flagged(b, block, geom_idx, prim_idx);
+            (end, Some((packed, prebuilt)))
+        } else {
+            (b, None)
+        };
+        let store_hit_end = b;
         // (`VICTORY_RT_CORES_HIT_FACE`: `front` every hit a front face,
         // `back` every hit a back face, `flip` the hardware's turned round;
         // diagnostics of the face the walk is told.)
@@ -1099,6 +1119,16 @@ impl<'a> Lower<'a> {
             1 => k0,
             2 => sign_bit,
             3 => self.s.m.select(b, front, sign_bit, k0),
+            4 => {
+                let hw = self.s.m.select(b, front, k0, sign_bit);
+                match looked {
+                    Some((_, prebuilt)) => {
+                        let is_pre = self.s.m.cmp(b, pred::NE, prebuilt, k0);
+                        self.s.m.select(b, is_pre, k0, hw)
+                    }
+                    None => k0,
+                }
+            }
             _ => self.s.m.select(b, front, k0, sign_bit),
         };
         let t_num = self.s.m.bin(b, Bin::Xor, ray_t_bits, flip);
@@ -1136,14 +1166,11 @@ impl<'a> Lower<'a> {
         // in a variable of the lane's as the slot is: the walk tests the
         // triangle of the last trace.
         let normal_var = self.s.m.private_global("rt_hits_normal", k0);
-        let store_end = if hit_normals() {
-            let block = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
-            let (end, packed) = self.s.hit_normal_lookup(b, block, geom_idx, prim_idx);
-            self.s.m.store(end, normal_var, packed);
-            end
-        } else {
-            b
-        };
+        if let Some((packed, _)) = looked {
+            self.s.m.store(b, normal_var, packed);
+        }
+        let _ = store_hit_end;
+        let store_end = b;
         self.s.m.terminate(store_end, Term::Br(join));
 
         // 2) The window's BLAS root: this lane's triangle.
