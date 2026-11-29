@@ -107,7 +107,7 @@ pub(crate) fn nan_scrub() -> bool {
 }
 
 /// Whether the float colours a pixel program writes are held to the console's range
-/// `[-65408, 65408]` ([`Lower::clamp_hdr`]). `VICTORY_HDR_CLAMP=0`: as written, as before.
+/// `[-65408, 65408]` ([`Lower::clamp_hdr`]). Opt-in (`VICTORY_HDR_CLAMP=1`): no visible change and frame times a little worse in runs rf68/rw68 (2026-11-29).
 /// From trustno1-coder/VIctory-NVIDIA #534 (Wiktorxd-1, from aki-gta6/aki-runtime via
 /// ProjectLeonida/mandy).
 pub(crate) fn hdr_clamp() -> bool {
@@ -116,7 +116,7 @@ pub(crate) fn hdr_clamp() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -1654,7 +1654,7 @@ pub(super) fn quad_guard_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
