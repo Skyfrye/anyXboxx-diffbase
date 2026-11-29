@@ -509,25 +509,54 @@ fn check_rr(
     }))
 }
 
-/// Whether a card of this vendor and name runs DLSS Super Resolution and
-/// Ray Reconstruction well enough to be picked for the user: an NVIDIA
-/// GeForce/RTX of the 40 series or later (Ada, Blackwell and after; the
-/// workstation "RTX ... Ada" and "RTX PRO" ones too).
-pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+/// Which DLSS a card runs well enough to be picked for the user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DlssCard {
+    /// No tensor cores (GTX, AMD, Intel): the title's own upscaler.
+    None,
+    /// An RTX of the 20 or 30 series (Turing, Ampere; Titan RTX, Quadro RTX,
+    /// RTX A-series): DLSS with DLSS 4's transformer (preset K). DLSS 4.5's
+    /// second-generation models lean on FP8, which these cards lack, and
+    /// cost them noticeably more.
+    Older,
+    /// An RTX of the 40 series or later (Ada, Blackwell and after; the
+    /// workstation "RTX ... Ada" and "RTX PRO" ones too): DLSS 4.5 (preset M).
+    Current,
+}
+
+/// [`DlssCard`] of a card of this vendor and name.
+pub fn dlss_card(vendor: u32, name: &str) -> DlssCard {
     if vendor != 0x10de {
-        return false;
+        return DlssCard::None;
     }
     let up = name.to_ascii_uppercase();
     if up.contains(" ADA") || up.contains("BLACKWELL") || up.contains("RTX PRO") {
-        return true;
+        return DlssCard::Current;
     }
-    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 4060 Ti": the series is the
-    // number's thousands (40, 50, 60...).
+    if up.contains("TITAN RTX") || up.contains("QUADRO RTX") {
+        return DlssCard::Older;
+    }
     let Some(at) = up.find("RTX") else {
-        return false;
+        return DlssCard::None;
     };
-    let digits: String = up[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
-    digits.len() == 4 && digits[..2].parse::<u32>().is_ok_and(|series| series >= 40)
+    let rest = up[at + 3..].trim_start();
+    // "RTX A6000", "RTX A4000": Ampere workstation cards.
+    if rest.starts_with('A') && rest[1..].starts_with(|c: char| c.is_ascii_digit()) {
+        return DlssCard::Older;
+    }
+    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 2060": the series is the
+    // number's thousands (20, 30, 40, 50...).
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    match (digits.len(), digits.get(..2).and_then(|s| s.parse::<u32>().ok())) {
+        (4, Some(series)) if series >= 40 => DlssCard::Current,
+        (4, Some(series)) if series >= 20 => DlssCard::Older,
+        _ => DlssCard::None,
+    }
+}
+
+/// Whether a card runs DLSS 4.5 well (the 40 series and later).
+pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+    dlss_card(vendor, name) == DlssCard::Current
 }
 
 /// The card DXGI lists first (the one the host draws with when no other is
@@ -553,30 +582,38 @@ fn first_card() -> Option<(u32, String)> {
 }
 
 /// What the exe picks by itself when the switches leave it open
-/// (`VICTORY_DLSS` unset): on a [`dlss_class_card`], DLSS Quality with Ray
-/// Reconstruction, the models found next to the exe or in
+/// (`VICTORY_DLSS` unset), by [`dlss_card`]: DLSS Quality on any RTX (DLSS
+/// 4.5's model on the 40 series and later, DLSS 4's transformer, preset K,
+/// on the 20 and 30 series), the model found next to the exe or in
 /// `%LOCALAPPDATA%/victory/dlss`; on any other card the title's own
 /// upscaler (AMD FidelityFX). `VICTORY_DLSS=0` keeps the title's.
-fn auto_dlss() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+fn auto_dlss() -> DlssCard {
+    static ON: OnceLock<DlssCard> = OnceLock::new();
     *ON.get_or_init(|| {
         if std::env::var_os("VICTORY_DLSS").is_some() {
-            return false;
+            return DlssCard::None;
         }
         #[cfg(windows)]
         let card = first_card();
         #[cfg(not(windows))]
         let card: Option<(u32, String)> = None;
-        let on = card.as_ref().is_some_and(|(v, n)| dlss_class_card(*v, n));
+        let class = card.as_ref().map_or(DlssCard::None, |(v, n)| dlss_card(*v, n));
         let name = card.as_ref().map_or("no card found", |(_, n)| n.as_str());
-        if on {
-            tracing::info!(card = name, "upscaler: picked DLSS Quality for this card");
-            println!("upscaler       auto: {name}: DLSS Quality");
-        } else {
-            tracing::info!(card = name, "upscaler: the title's own (AMD FidelityFX) for this card");
-            println!("upscaler       auto: {name}: the title's own (AMD FidelityFX)");
+        match class {
+            DlssCard::Current => {
+                tracing::info!(card = name, "upscaler: picked DLSS Quality (DLSS 4.5) for this card");
+                println!("upscaler       auto: {name}: DLSS Quality (DLSS 4.5)");
+            }
+            DlssCard::Older => {
+                tracing::info!(card = name, "upscaler: picked DLSS Quality with DLSS 4's model (preset K) for this card");
+                println!("upscaler       auto: {name}: DLSS Quality (DLSS 4, preset K: DLSS 4.5's models cost this card more)");
+            }
+            DlssCard::None => {
+                tracing::info!(card = name, "upscaler: the title's own (AMD FidelityFX) for this card");
+                println!("upscaler       auto: {name}: the title's own (AMD FidelityFX)");
+            }
         }
-        on
+        class
     })
 }
 
@@ -597,10 +634,12 @@ pub(crate) fn switch(name: &str) -> Option<String> {
     if let Some(v) = std::env::var_os(name) {
         return Some(v.to_string_lossy().into_owned());
     }
-    if !auto_dlss() {
+    let class = auto_dlss();
+    if class == DlssCard::None {
         return None;
     }
     match name {
+        "VICTORY_DLSS_PRESET" if class == DlssCard::Older => Some("k".into()),
         // (Ray reconstruction not picked: no visible gain over the title's
         // own denoisers in the runs of 2026-11-29; `VICTORY_DLSS_RR=1` asks.)
         "VICTORY_DLSS" => Some("1".into()),
@@ -1362,6 +1401,19 @@ mod tests {
         }
         assert!(!dlss_class_card(0x1002, "AMD Radeon RX 7900 XTX"));
         assert!(!dlss_class_card(0x8086, "Intel(R) Arc(TM) A770"));
+    }
+
+    #[test]
+    fn older_rtx_cards_get_dlss_4_and_cards_without_tensor_cores_none() {
+        let nv = 0x10de;
+        for name in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA GeForce RTX 2060 SUPER", "NVIDIA TITAN RTX", "Quadro RTX 5000", "NVIDIA RTX A6000"] {
+            assert_eq!(dlss_card(nv, name), DlssCard::Older, "{name}");
+        }
+        for name in ["NVIDIA GeForce GTX 1080 Ti", "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce MX450"] {
+            assert_eq!(dlss_card(nv, name), DlssCard::None, "{name}");
+        }
+        assert_eq!(dlss_card(nv, "NVIDIA GeForce RTX 5080"), DlssCard::Current);
+        assert_eq!(dlss_card(0x1002, "AMD Radeon RX 7900 XTX"), DlssCard::None);
     }
 
     #[test]
