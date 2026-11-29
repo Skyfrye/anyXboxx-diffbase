@@ -2758,11 +2758,26 @@ fn late_exact() -> bool {
 ///
 /// What is left out with it: the look whether the presented frame is black
 /// (diagnostics; it reads the frame back at once). A frame that is saved
-/// or listed is presented the old way. Once every second and a half a
+/// or listed is presented the old way. Now and then (`Host::sweep_every_ms`) a
 /// submission settles the flights all the same, for the sweep that lets
 /// idle host objects go (it needs nothing in the air).
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
+}
+
+/// `VICTORY_SWEEP_EVERY_MS`: the milliseconds between sweeps behind flights while memory is
+/// not pressed (`Host::sweep_every_ms`); 15,000 unset or unreadable.
+fn sweep_every(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(15_000)
+}
+
+#[cfg(test)]
+#[test]
+fn sweeps_behind_flights_come_every_15_s_unless_told() {
+    assert_eq!(sweep_every(None), 15_000);
+    assert_eq!(sweep_every(Some("1500")), 1500);
+    assert_eq!(sweep_every(Some(" 30000 ")), 30_000);
+    assert_eq!(sweep_every(Some("often")), 15_000);
 }
 
 /// The relay's first stage (`VICTORY_RELAY=1`; off by default; it turns
@@ -6250,7 +6265,7 @@ impl Host {
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + self.sweep_every_ms() {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
@@ -11128,6 +11143,35 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// How long between sweeps made behind flights ([`late_free_present`]). Each settles
+    /// everything in the air first, and that frame took 36 to 100 ms instead of ~31 (measured
+    /// by VIctory-NVIDIA on an RTX 5070 Ti): at every 1.5 s, a stutter. So while memory is not
+    /// pressed they come every `VICTORY_SWEEP_EVERY_MS` (15,000 by default; 1500 as before),
+    /// and every 1.5 s while it is: the PC's memory under the residency thresholds
+    /// ([`crate::residency::pressured`]) or no room for more texture copies on the card
+    /// ([`crate::resource::room`]), where the sweep is what lets idle ones go. Looked at twice
+    /// a second. From trustno1-coder/VIctory-NVIDIA #340 (bentsignal).
+    fn sweep_every_ms(&self) -> u64 {
+        const PRESSED_MS: u64 = 1500;
+        static EVERY: OnceLock<u64> = OnceLock::new();
+        let every = *EVERY.get_or_init(|| sweep_every(std::env::var("VICTORY_SWEEP_EVERY_MS").ok().as_deref()));
+        if every <= PRESSED_MS {
+            return every;
+        }
+        static LOOKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        let now = now_ms();
+        if now >= LOOKED.load(Ordering::Relaxed) + 500 {
+            LOOKED.store(now, Ordering::Relaxed);
+            crate::residency::refresh();
+            let pressed = crate::residency::pressured() || !crate::resource::room(self.video_memory());
+            if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+                tracing::info!(pressed, every_ms = if pressed { PRESSED_MS } else { every }, "sweeps behind flights");
+            }
+        }
+        if PRESSED.load(Ordering::Relaxed) { PRESSED_MS } else { every }
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
