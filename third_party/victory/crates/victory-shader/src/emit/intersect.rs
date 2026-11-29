@@ -94,6 +94,11 @@ thread_local! {
     /// The instance inclusion mask the ray-query lowering traces with
     /// ([`ray_query_mask`]).
     static RAY_QUERY_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0xff) };
+    /// The closest-hit lowering's walk sites so far on this thread: each
+    /// site's number goes into its ray key, so two walks of one program that
+    /// trace the same ray in the same TLAS (a GI program's first walk and its
+    /// back-face walk) never take each other's last hit as their own.
+    static HIT_SITE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The hardware traces a lane may make in one invocation in the closest-hit
@@ -177,6 +182,9 @@ pub fn hit_face() -> u8 {
         // dark blot stayed on the dock's door; with `hw` for all it went
         // and 39% of still frames blinked (pg76, pi76, 2026-11-29). Mixed: the
         // device was removed at the dock twice (pj79, pj80): opt-in.
+        // With each walk site's own key the hardware's face clears the door's
+        // blot (rec-dock3) but still blinks 25-28% of still frames, the whole
+        // picture darkening at times (pw93, pw94); front stays at 2% (pf95).
         Ok("mixed") if hit_normals() => 4,
         _ => 1,
     }
@@ -1003,8 +1011,19 @@ impl<'a> Lower<'a> {
         // that visit traced again from 0, found the nearer surface the walk
         // had turned down, and wrote it over the lane's slot that held the
         // hit the walk took.)
+        // (And the walk site: walks 1 and 4 of the probe program, 1 and 7 of
+        // the gathers, trace the same ray in the same TLAS; with one key the
+        // back-face walk started past the first walk's hit, found the back of
+        // a thin railing, and the probe went black, every update.)
+        let site = HIT_SITE.with(|c| {
+            let n = c.get().wrapping_add(1);
+            c.set(n);
+            n
+        });
+        let k_site = k(self, site.wrapping_mul(0x27d4_eb2f) | 1);
         let k_bind = k(self, 0x85eb_ca6b);
         let bind_mix = self.s.m.bin(tlas_blk, Bin::Mul, binding, k_bind);
+        let bind_mix = self.s.m.bin(tlas_blk, Bin::Xor, bind_mix, k_site);
         let key = self.s.m.bin(tlas_blk, Bin::Xor, bind_mix, ox);
         let key = self.s.m.bin(tlas_blk, Bin::Xor, key, dy);
         let k_rot = k(self, 0x9e37_79b9);

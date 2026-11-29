@@ -212,7 +212,7 @@ fn key(container: &[u8]) -> [u8; 32] {
             // With the translator's own build: an entry of an earlier build
             // is served as it is (see the module's notes), which for these
             // few programs would hide every change of their lowering.
-            salt.extend_from_slice(b"rt cores closest hit 9;");
+            salt.extend_from_slice(b"rt cores closest hit 11;");
             salt.extend_from_slice(SOURCE.as_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_traces().to_le_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_diag_key());
@@ -267,6 +267,14 @@ const CLOSEST_HIT_TRACES: [&[u8]; 5] = [
 /// the hardware finds the nearest instance the program takes (with 0xff it
 /// found ones the program then rejected, losing the hit behind them).
 fn closest_hit_mask(container: &[u8]) -> u8 {
+    // All instances by default: a program's walks do not share one mask (the
+    // probe program's back-face walks take every instance, its first walks
+    // 0xDA; the gathers' seventh 0xFF, the rest 0x58), and the walk tests each
+    // instance's mask itself; an instance it turns down is traced past.
+    // `VICTORY_RT_HIT_PROGRAM_MASK=1`: one mask a program, as before.
+    if std::env::var_os("VICTORY_RT_HIT_PROGRAM_MASK").is_some_and(|v| v == "0") {
+        return 0xff;
+    }
     let named = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
     if named(b"ScreenProbes_TraceRays") {
         0xda

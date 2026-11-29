@@ -236,7 +236,13 @@ pub struct NormalsPool {
     pub in_card: bool,
     /// Blocks that found no room.
     pub refused: u64,
+    /// Grown-out buffers and the frame they were replaced in: retired
+    /// [`OLD_FRAMES`] frames later.
+    old: std::collections::VecDeque<(u64, ID3D12Resource)>,
 }
+
+/// Frames a grown-out pool buffer is kept before it is retired.
+const OLD_FRAMES: u64 = 10;
 
 // SAFETY: the mapping is only written under the scene's lock.
 unsafe impl Send for NormalsPool {}
@@ -259,6 +265,7 @@ impl NormalsPool {
             va: 0,
             in_card: false,
             refused: 0,
+            old: std::collections::VecDeque::new(),
         }
     }
 
@@ -276,7 +283,17 @@ impl NormalsPool {
 
     /// A block holding `words` (whole units), written; `None` when the pool
     /// has no room or cannot grow.
+    /// Retires the grown-out buffers kept [`OLD_FRAMES`] frames.
+    fn retire_old(&mut self) {
+        let now = crate::frame::current();
+        while self.old.front().is_some_and(|(at, _)| at + OLD_FRAMES < now) {
+            let (_, gone) = self.old.pop_front().expect("an old buffer");
+            crate::host::retire_resource(gone);
+        }
+    }
+
     pub fn place(&mut self, dxr: &DxrContext, words: &[u32]) -> Option<Block> {
+        self.retire_old();
         for (start, units) in std::mem::take(&mut *self.freed.lock().unwrap_or_else(|e| e.into_inner())) {
             self.alloc.free(start, units);
         }
@@ -348,9 +365,14 @@ impl NormalsPool {
         unsafe { std::ptr::copy_nonoverlapping(self.mirror.as_ptr(), data.cast::<u32>(), live.min(words)) };
         // SAFETY: a live buffer.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
+        // The old buffer: kept some frames before it is retired. Lists the
+        // title recorded and has not sent yet still bind it, and retiring
+        // counts only what was sent (the device was removed seconds after a
+        // growth, runs pj79 and pj80).
         if let Some((old, _)) = self.buffer.replace((buffer, data)) {
-            crate::host::retire_resource(old);
+            self.old.push_back((crate::frame::current(), old));
         }
+        self.retire_old();
         self.va = va;
         self.in_card = in_card;
         POOL_VA.store(va, Ordering::Release);
