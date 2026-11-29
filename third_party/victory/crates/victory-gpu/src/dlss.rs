@@ -393,6 +393,19 @@ pub struct Frame {
     /// What the colour was multiplied by (1 for none).
     pub pre_exposure: f32,
     pub frame_ms: f32,
+    /// The camera as the title described it to its upscaler, if it did
+    /// (ray reconstruction's projection, `VICTORY_DLSS_RR_CAMERA=title`).
+    pub camera: Option<Camera>,
+}
+
+/// The camera of FidelityFX's dispatch description: its near and far
+/// planes' distances (in either order, as FidelityFX takes them) and the
+/// vertical field of view, in radians.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Camera {
+    pub near: f32,
+    pub far: f32,
+    pub fov_y: f32,
 }
 
 /// The title's textures for one evaluation (null for an optional one left

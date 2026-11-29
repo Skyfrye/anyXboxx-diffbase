@@ -159,8 +159,16 @@ fn checkerboard() -> Checkerboard {
 /// the dispatch and all that goes with it was dropped: what it writes was not
 /// declared, nor brought back to title memory, and the open world stuttered
 /// ([`left_out`]).
+///
+/// Also the title's denoisers of its ray-traced light, for DLSS ray
+/// reconstruction to see the frame without them
+/// (`VICTORY_DLSS_RR_SKIP_DENOISE`, off by default:
+/// `crate::dlss::rr::skips_denoiser`).
 fn idle(shaders: &[Arc<Shader>]) -> bool {
     skip_shadow() && checkerboard() == Checkerboard::Idle && named(shaders, b"CS_TraceShadowRays")
+        || shaders
+            .iter()
+            .any(|s| s.stage == "compute" && crate::dlss::rr::skips_denoiser(&s.container))
 }
 
 /// Whether `p`'s dispatches run no groups ([`idle`]).
