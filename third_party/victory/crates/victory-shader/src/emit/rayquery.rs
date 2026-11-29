@@ -162,6 +162,13 @@ impl Shader {
     /// and the packed normal, 0 when the instance has no block or the
     /// indices lie past it (nothing read then).
     pub fn hit_normal_lookup(&mut self, from: usize, block: V, geometry: V, primitive: V) -> (usize, V) {
+        let (end, packed, _) = self.hit_normal_lookup_flagged(from, block, geometry, primitive);
+        (end, packed)
+    }
+
+    /// [`Self::hit_normal_lookup`], and whether the block is of a pre-built
+    /// structure the title unpacked (bit 31 of its count; 0 with no block).
+    pub fn hit_normal_lookup_flagged(&mut self, from: usize, block: V, geometry: V, primitive: V) -> (usize, V, V) {
         use super::bitcode::Ty;
         let pool = self.root_srv_handle(super::SLOT_RT_NORMALS);
         let i32t: Ty = self.t.i32;
@@ -178,7 +185,10 @@ impl Shader {
         // The geometry count.
         let base = self.m.bin(count_blk, Bin::Shl, block, unit_shift);
         let got = self.op(count_blk, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[pool, base, undef, mask_x, align4]);
-        let count = self.m.extract(count_blk, got, 0);
+        let count_word = self.m.extract(count_blk, got, 0);
+        let (low31, k31) = (self.m.i32(0x7fff_ffff), self.m.i32(31));
+        let count = self.m.bin(count_blk, Bin::And, count_word, low31);
+        let prebuilt = self.m.bin(count_blk, Bin::LShr, count_word, k31);
         let known = self.m.cmp(count_blk, super::bitcode::pred::IULT, geometry, count);
         self.m.terminate(count_blk, Term::CondBr(known, starts_blk, end));
         // The geometry's start and the next one's.
@@ -200,7 +210,9 @@ impl Shader {
         self.m.terminate(read_blk, Term::Br(end));
         let out = self.m.phi(end, i32t);
         self.m.set_phi(out, vec![(k0, from), (k0, count_blk), (k0, starts_blk), (packed, read_blk)]);
-        (end, out)
+        let flag = self.m.phi(end, i32t);
+        self.m.set_phi(flag, vec![(k0, from), (prebuilt, count_blk), (prebuilt, starts_blk), (prebuilt, read_blk)]);
+        (end, out, flag)
     }
 }
 

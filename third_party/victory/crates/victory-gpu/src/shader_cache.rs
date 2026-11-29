@@ -212,7 +212,7 @@ fn key(container: &[u8]) -> [u8; 32] {
             // With the translator's own build: an entry of an earlier build
             // is served as it is (see the module's notes), which for these
             // few programs would hide every change of their lowering.
-            salt.extend_from_slice(b"rt cores closest hit 8;");
+            salt.extend_from_slice(b"rt cores closest hit 9;");
             salt.extend_from_slice(SOURCE.as_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_traces().to_le_bytes());
             salt.extend_from_slice(&victory_shader::emit::hit_diag_key());
