@@ -10680,6 +10680,15 @@ impl Meter {
                         whole >> 20
                     );
                 }
+                if crate::resource::held_only() {
+                    let [cut, refused, uav_cut, uav_refused, based] =
+                        [0, 1, 2, 3, 4].map(|i| crate::descriptor::host::legal::ILLEGAL[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "views of host textures D3D12 does not allow, since the start: {cut} shader views cut to what their \
+                         texture holds, {refused} refused (null); {uav_cut} unordered access views cut, {uav_refused} refused; \
+                         {based} of them of host copies that begin at a later level than the title's"
+                    );
+                }
                 {
                     let mode = crate::watch::page_writes();
                     let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));

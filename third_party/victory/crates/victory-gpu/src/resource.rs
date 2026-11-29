@@ -5453,6 +5453,96 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(skipped_levels(&desc(1024, 1024, 3), 4, s(2, 512)), 1);
     }
 
+    /// Every host copy the skip and the held levels make of a 2D texture is
+    /// a texture D3D12 allows (block-compressed sides in whole blocks, no
+    /// more levels than its sides have), and every view the title may make
+    /// of the texture, rebased to the copy (`descriptor::host::from_base`),
+    /// names only levels the copy has: `descriptor::host::legal` finds
+    /// nothing to cut. Sides of every kind, five block formats, each level
+    /// count, both skips, each first level viewed; views of each first
+    /// level and count, 2D and 2D array.
+    #[cfg(windows)]
+    #[test]
+    fn mip_skip_copies_and_their_rebased_views_are_legal() {
+        use crate::descriptor::host::legal::{Legal, view_is_legal};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let sides = [256u32, 260, 384, 500, 512, 640, 768, 1000, 1024, 1080, 1280, 1536, 1920, 2048, 4096];
+        let (mut copies, mut skipped, mut views) = (0u64, 0u64, 0u64);
+        for skip in [1, 2] {
+            let _on = ForcedSkip::new(skip, 512);
+            for format in [71u32, 77, 83, 95, 98] {
+                for &w in &sides {
+                    for &h in &sides {
+                        let chain = 32 - w.max(h).leading_zeros();
+                        for levels in 2..=chain {
+                            let desc = ResourceDesc {
+                                dimension: 3,
+                                alignment: 0,
+                                width: u64::from(w),
+                                height: h,
+                                depth_or_array_size: 1,
+                                mip_levels: levels as u16,
+                                format,
+                                sample_count: 1,
+                                sample_quality: 0,
+                                layout: 0x105,
+                                flags: 0,
+                            };
+                            for first in 0..levels {
+                                let base = base_level(&desc, first, true);
+                                assert!(base < levels, "{desc:?} {first}: base {base}");
+                                skipped += u64::from(base > base_level(&desc, first, false));
+                                copies += 1;
+                                let d = desc.from_level(base);
+                                let (cw, ch, cl) = (d.width as u32, d.height, u32::from(d.mip_levels));
+                                if base > 0 {
+                                    assert!(cw % 4 == 0 && ch % 4 == 0, "{desc:?} from {base}: {cw}x{ch}");
+                                }
+                                assert!(cl >= 1 && cl <= 32 - cw.max(ch).leading_zeros(), "{desc:?} from {base}: {cl} levels of {cw}x{ch}");
+                                assert_eq!(cl, levels - base);
+                                let host = D3D12_RESOURCE_DESC {
+                                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                    Width: u64::from(cw),
+                                    Height: ch,
+                                    DepthOrArraySize: 1,
+                                    MipLevels: cl as u16,
+                                    Format: DXGI_FORMAT(pc_format(format) as i32),
+                                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                                    ..Default::default()
+                                };
+                                if base == 0 {
+                                    continue;
+                                }
+                                for dimension in [4u32, 5] {
+                                    for most in 0..levels {
+                                        for count in (1..=levels - most).chain([u32::MAX]) {
+                                            let words = if dimension == 4 {
+                                                [format, 4, 5768, 0, most, count, 0, 0, 0, 0]
+                                            } else {
+                                                [format, 5, 5768, 0, most, count, 0, 1, 0, 0]
+                                            };
+                                            let mut view = crate::descriptor::host::srv_desc(&words);
+                                            crate::descriptor::host::from_base(&mut view, base);
+                                            views += 1;
+                                            assert_eq!(
+                                                view_is_legal(&mut view, &host),
+                                                Legal::Yes,
+                                                "{desc:?} copy from {base}, view {words:?}"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // (The rule left levels out of a good part of them.)
+        assert!(skipped > 1000 && views > 100_000, "{copies} copies, {skipped} skipped, {views} views");
+    }
+
     /// Views that read a texture by the title's level numbers or texel
     /// coordinates: one level alone among those left out, or blocks as
     /// texels.
