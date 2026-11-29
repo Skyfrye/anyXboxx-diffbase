@@ -71,7 +71,7 @@ pub struct App {
     pub hardware: crate::hardware::Hardware,
     /// The first start's search for a DLSS model, on a thread of its own (it takes some seconds):
     /// what it found, once it is done ([`App::poll_dlss`]).
-    dlss_search: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    dlss_search: Option<std::sync::mpsc::Receiver<crate::dlss_find::Models>>,
     /// The PC key icons being made ([`App::make_pc_icons`]), and what the card says of them.
     pc_icons_rx: Option<Receiver<Result<crate::pc_icons::Made, String>>>,
     pub pc_icons: crate::pc_icons::State,
@@ -211,16 +211,20 @@ impl App {
         app.find_game_folder();
         app.refresh_pc_icons();
         // DLSS without anyone looking for its model: on an NVIDIA card, the first time, the newest
-        // nvngx_dlss.dll a game installed turns DLSS on in DLAA (what was measured on this line).
+        // nvngx_dlss.dll a game installed turns DLSS on (in the render preset, Quality by default),
+        // and the newest nvngx_dlssd.dll is ray reconstruction's (looked for once too, so files from
+        // before version 6 that searched for DLSS alone look for it on their next start).
         // The search walks the game folders of every drive (about 7 s on an RTX 5080 PC with many
         // games), so on a thread: the window opens at once ([`App::poll_dlss`]).
         let features = &app.settings.options.features;
-        if !features.dlss_searched && app.gpu == GpuVendor::Nvidia && features.dlss_dll.trim().is_empty() {
+        let dlss_wanted = !features.dlss_searched && features.dlss_dll.trim().is_empty();
+        let rr_wanted = !features.rr_searched && features.rr_dll.trim().is_empty();
+        if app.gpu == GpuVendor::Nvidia && (dlss_wanted || rr_wanted) {
             let (to, from) = std::sync::mpsc::channel();
             let started = std::thread::Builder::new()
                 .name("dlss-search".into())
                 .spawn(move || {
-                    let _ = to.send(crate::dlss_find::find_model());
+                    let _ = to.send(crate::dlss_find::find_models());
                 })
                 .is_ok();
             if started {
@@ -567,7 +571,7 @@ impl App {
         self.poll_job();
     }
 
-    /// The first start's DLSS search, when it is done: a model found turns DLSS on in DLAA, unless
+    /// The first start's DLSS search, when it is done: a model found turns DLSS on, unless
     /// the user picked one meanwhile; either way it is not searched for again.
     fn poll_dlss(&mut self) {
         let Some(from) = &self.dlss_search else {
@@ -576,7 +580,7 @@ impl App {
         let found = match from.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Default::default(),
         };
         self.dlss_search = None;
         self.take_dlss_found(found);
@@ -588,19 +592,31 @@ impl App {
         }
     }
 
-    /// What the first start's DLSS search found: DLSS on in DLAA with that model, unless a model
-    /// was picked meanwhile; the search is not run again.
-    fn take_dlss_found(&mut self, found: Option<PathBuf>) {
+    /// What the first start's DLSS search found: DLSS on with that model, in the render preset
+    /// as it is (Quality by default), unless a model was picked meanwhile or the search for it was
+    /// done before (DLSS turned off stays off); ray reconstruction's model kept the same way. The
+    /// search is not run again.
+    fn take_dlss_found(&mut self, found: crate::dlss_find::Models) {
         let features = &mut self.settings.options.features;
-        if let Some(model) = found
+        if let Some(model) = found.dlss
+            && !features.dlss_searched
             && features.dlss_dll.trim().is_empty()
         {
             features.dlss = true;
             features.dlss_dll = model.display().to_string();
-            features.dlss_mode = crate::features::DlssMode::Dlaa;
-            self.notice = Some(format!("DLSS (DLAA) is on, with the model at {}.", model.display()));
+            self.notice = Some(format!(
+                "DLSS ({}) is on, with the model at {}.",
+                features.dlss_mode.label(),
+                model.display()
+            ));
+        }
+        if let Some(model) = found.rr
+            && features.rr_dll.trim().is_empty()
+        {
+            features.rr_dll = model.display().to_string();
         }
         features.dlss_searched = true;
+        features.rr_searched = true;
     }
 
     /// The values `profile`'s switches take from this PC's hardware, as one line.
@@ -613,7 +629,7 @@ impl App {
     /// saying the profile, the screen and the card. Nothing is launched and nothing is saved.
     pub fn print_env(&mut self, out: &std::path::Path) -> Result<(), String> {
         if let Some(from) = self.dlss_search.take() {
-            self.take_dlss_found(from.recv().ok().flatten());
+            self.take_dlss_found(from.recv().unwrap_or_default());
         }
         // The PC key icons, made now when they are on and missing (as Play would).
         let mut icons_line = "# pc key icons: off".to_string();

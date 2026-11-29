@@ -5,7 +5,9 @@
 //! processor. So the card reservations, the texture room and the worker counts follow the card's
 //! dedicated memory and the logical thread count, and are the set's own values at 16 GB and 16
 //! threads (and above: larger machines are not measured). The ray-traced lighting is the default
-//! only with DXR 1.1 and 12 GB or more.
+//! only with DXR 1.1 and 12 GB or more. DLSS (and its ray reconstruction) runs only on an NVIDIA
+//! RTX of the 40 series or later ([`dlss_class_card`], the engine's own pick); other cards keep the
+//! title's upscaler.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +37,9 @@ pub struct Hardware {
     pub vram_mb: Option<u64>,
     /// Logical processor threads.
     pub threads: Option<u32>,
+    /// The main card is an NVIDIA RTX of the 40 series or later ([`dlss_class_card`]): DLSS and
+    /// ray reconstruction run there; `None` when no card was read.
+    pub dlss_card: Option<bool>,
 }
 
 impl Hardware {
@@ -44,6 +49,7 @@ impl Hardware {
         dxr: Some(true),
         vram_mb: Some(16 * 1024),
         threads: Some(16),
+        dlss_card: Some(true),
     };
 
     /// This PC, read once ([`Hardware::detect`]) and remembered: the plan is made every frame the
@@ -55,12 +61,13 @@ impl Hardware {
 
     /// Reads this PC: DXR 1.1 of the default adapter, the main adapter's memory, the threads.
     pub fn detect() -> Hardware {
-        let vram_mb = crate::host::enumerate_adapters().ok().and_then(|adapters| {
-            crate::host::main_adapter(&adapters).map(|a| a.dedicated_video_memory >> 20)
-        });
+        let main = crate::host::enumerate_adapters()
+            .ok()
+            .and_then(|adapters| crate::host::main_adapter(&adapters).cloned());
         Hardware {
             dxr: crate::host::dxr_1_1(),
-            vram_mb,
+            vram_mb: main.as_ref().map(|a| a.dedicated_video_memory >> 20),
+            dlss_card: main.as_ref().map(|a| dlss_class_card(a.vendor_id, &a.name)),
             threads: std::thread::available_parallelism()
                 .ok()
                 .and_then(|n| u32::try_from(n.get()).ok()),
@@ -80,6 +87,12 @@ impl Hardware {
         self.dxr == Some(true) && self.vram_gb().is_some_and(|gb| gb >= RT_DEFAULT_VRAM_GB)
     }
 
+    /// DLSS runs on this card: an RTX 40 or later, or a card that could not be read (the user's
+    /// choice then stands); not on older NVIDIA cards, AMD or Intel.
+    pub fn takes_dlss(&self) -> bool {
+        self.dlss_card != Some(false)
+    }
+
     /// One line for the log and `--print-env`.
     pub fn describe(&self) -> String {
         let vram = self
@@ -91,8 +104,35 @@ impl Hardware {
         let dxr = self
             .dxr
             .map_or("unknown", |on| if on { "yes" } else { "no" });
-        format!("card memory {vram}, {threads} logical threads, DXR 1.1 {dxr}")
+        let dlss = self
+            .dlss_card
+            .map_or("unknown", |on| if on { "yes" } else { "no" });
+        format!("card memory {vram}, {threads} logical threads, DXR 1.1 {dxr}, RTX 40+ {dlss}")
     }
+}
+
+/// Whether a card of this PCI vendor and name gets DLSS Super Resolution and Ray Reconstruction:
+/// an NVIDIA GeForce/RTX of the 40 series or later (Ada, Blackwell and after; the workstation
+/// "RTX ... Ada" and "RTX PRO" ones too). The engine's own test (`victory-gpu` `dlss.rs`
+/// `dlss_class_card`), so the launcher and the exe's auto pick agree.
+pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+    if vendor != crate::host::VENDOR_NVIDIA {
+        return false;
+    }
+    let up = name.to_ascii_uppercase();
+    if up.contains(" ADA") || up.contains("BLACKWELL") || up.contains("RTX PRO") {
+        return true;
+    }
+    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 4060 Ti": the series is the number's thousands.
+    let Some(at) = up.find("RTX") else {
+        return false;
+    };
+    let digits: String = up[at + 3..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.len() == 4 && digits[..2].parse::<u32>().is_ok_and(|series| series >= 40)
 }
 
 /// The card reservations for `gb` of card memory: the set's 1536 MB of buffer copies and 1024 MB
@@ -260,6 +300,7 @@ mod tests {
             dxr: Some(true),
             vram_mb: Some(12_282),
             threads: Some(12),
+            dlss_card: Some(true),
         };
         let pairs = scaled(&diffbase(), &rtx_4070);
         assert_eq!(get(&pairs, CARD_BUFFERS_MB), Some(768));
@@ -302,6 +343,7 @@ mod tests {
             dxr: Some(true),
             vram_mb: Some(8 * 1024),
             threads: Some(8),
+            dlss_card: Some(false),
         };
         assert!(scaled(&amd, &small).is_empty());
     }
@@ -310,11 +352,45 @@ mod tests {
     fn the_description_says_what_was_read() {
         assert_eq!(
             Hardware::TUNED.describe(),
-            "card memory 16 GB, 16 logical threads, DXR 1.1 yes"
+            "card memory 16 GB, 16 logical threads, DXR 1.1 yes, RTX 40+ yes"
         );
         assert_eq!(
             Hardware::default().describe(),
-            "card memory unknown, unknown logical threads, DXR 1.1 unknown"
+            "card memory unknown, unknown logical threads, DXR 1.1 unknown, RTX 40+ unknown"
+        );
+    }
+
+    /// The engine's cards: RTX 40 and later (and the Ada and Blackwell workstation cards) take
+    /// DLSS; RTX 30 and older, GTX, the RTX A series and other vendors keep the title's upscaler.
+    #[test]
+    fn dlss_runs_on_rtx_40_and_later() {
+        let nv = crate::host::VENDOR_NVIDIA;
+        for name in [
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA GeForce RTX 4060 Ti",
+            "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "NVIDIA RTX 6000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell",
+        ] {
+            assert!(dlss_class_card(nv, name), "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce RTX 3080",
+            "NVIDIA GeForce RTX 2060",
+            "NVIDIA GeForce GTX 1080 Ti",
+            "NVIDIA RTX A6000",
+        ] {
+            assert!(!dlss_class_card(nv, name), "{name}");
+        }
+        assert!(!dlss_class_card(crate::host::VENDOR_AMD, "AMD Radeon RX 7900 XTX"));
+        assert!(Hardware::TUNED.takes_dlss());
+        assert!(Hardware::default().takes_dlss());
+        assert!(
+            !Hardware {
+                dlss_card: Some(false),
+                ..Hardware::TUNED
+            }
+            .takes_dlss()
         );
     }
 }

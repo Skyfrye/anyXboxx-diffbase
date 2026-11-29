@@ -87,6 +87,11 @@ pub fn card(app: &mut App, ui: &mut Ui) {
         });
         if !nvidia {
             hint(ui, "DLSS needs an NVIDIA RTX card.");
+        } else if !hw.takes_dlss() {
+            hint(
+                ui,
+                "DLSS runs on RTX 40 cards and later: on this card the title's own upscaler runs, as the engine picks it.",
+            );
         }
         if features.dlss && nvidia {
             hint(ui, "The DLSS preset (how much is rendered before DLSS upscales it) is picked on the Display card.");
@@ -100,6 +105,24 @@ pub fn card(app: &mut App, ui: &mut Ui) {
             });
             if features::dlss_model_found(&features.dlss_dll) {
                 hint(ui, "DLSS model found.");
+                ui.add_space(tokens::S);
+                toggle_row(
+                    ui,
+                    "Ray reconstruction (DLSS denoises the ray-traced light)",
+                    &mut features.ray_reconstruction,
+                );
+                if features.ray_reconstruction {
+                    if let Some(model) = features.rr_model() {
+                        hint(ui, &format!("Ray reconstruction model: {}", model.display()));
+                    } else {
+                        ui.label(
+                            tokens::caption(
+                                "No nvngx_dlssd.dll beside the DLSS model or in %LOCALAPPDATA%\\victory\\dlss: DLSS runs without ray reconstruction. Put the one of a game you own there.",
+                            )
+                            .color(theme::WARN),
+                        );
+                    }
+                }
             } else {
                 ui.label(
                     tokens::caption(

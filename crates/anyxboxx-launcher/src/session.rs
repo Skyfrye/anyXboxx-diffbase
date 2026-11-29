@@ -86,6 +86,13 @@ pub fn make_plan_on(
     host: Machine,
 ) -> Result<Plan, SessionError> {
     let game_dir = settings.game_path().ok_or(SessionError::NoGameFolder)?;
+    // The profile's switches the lighting leaves out (the sun shadow traces' 0 with the RT cores);
+    // the user's own overrides can still set them.
+    let mut profile = profile.clone();
+    for name in settings.options.features.profile_drops(&host.hw) {
+        profile.env.remove(*name);
+    }
+    let profile = &profile;
     // The hardware's values first: the Play page's choices (a card preset) and the user's own
     // overrides come after them and win.
     let mut overrides = hardware::scaled(&profile.env, &host.hw);
@@ -197,13 +204,14 @@ mod tests {
         assert!(plan.env.iter().any(|(k, _)| k == "VICTORY_RELAY"));
     }
 
-    /// The test build of 2026-11-28 (the set played and measured on an RTX 5080), with the blinking
-    /// fix of that evening (`VICTORY_MERGE_SETTLE=4`, RT mode only), less what is the
-    /// player's own (the game folder, the DLSS model's path), what the screen gives (2560x1440,
-    /// native), and two switches of the harness that VIctory does not read (`VICTORY_DISCORD`,
-    /// `VICTORY_TITLE_PRIORITIES`).
+    /// The play set of 2026-11-29 (nb3/ports 4f4ceb88, played on an RTX 5080): the NVIDIA set
+    /// with the RT cores' closest-hit GI and reflections (`VICTORY_AMBIENT=0`), the sun shadow
+    /// traces on (no `VICTORY_RT_SHADOW_TRACE`), and DLSS Quality with ray reconstruction, less
+    /// what is the player's own (the game folder, the two DLSS models' paths), what the screen
+    /// gives (2560x1440, native), and two switches of the harness that VIctory does not read
+    /// (`VICTORY_DISCORD`, `VICTORY_TITLE_PRIORITIES`).
     const TEST_BUILD: &[(&str, &str)] = &[
-        ("VICTORY_AMBIENT", "0.8"),
+        ("VICTORY_AMBIENT", "0"),
         ("VICTORY_AMBIENT_SPECULAR", "1.5"),
         ("VICTORY_BACKGROUND_CORES", "1"),
         ("VICTORY_BVH_BUILDER", "0"),
@@ -215,7 +223,7 @@ mod tests {
         ("VICTORY_CARD_STEPS", "2"),
         ("VICTORY_CARD_WINDOWS_MB", "1024"),
         ("VICTORY_DLSS", "1"),
-        ("VICTORY_DLSS_MODE", "dlaa"),
+        ("VICTORY_DLSS_RR", "1"),
         ("VICTORY_FIRST_UPLOAD_FRONT", "1"),
         ("VICTORY_HELPERS_ABOVE", "1"),
         ("VICTORY_INDIRECT_BATCH", "2"),
@@ -238,8 +246,10 @@ mod tests {
         ("VICTORY_RENDER_SCALE", "1.0"),
         ("VICTORY_RESIDENCY", "1"),
         ("VICTORY_RT_CORES", "1"),
+        ("VICTORY_RT_CORES_HIT", "1"),
+        ("VICTORY_RT_CORES_HIT_ONLY", "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"),
         ("VICTORY_RT_CORES_TRACE", "1"),
-        ("VICTORY_RT_SHADOW_TRACE", "0"),
+        ("VICTORY_RT_TRACE_MASKS", "1"),
         ("VICTORY_SHARE_PRELUDE", "1"),
         ("VICTORY_SHOW_AFTER", "1"),
         ("VICTORY_SLOT_WAIT", "1"),
@@ -279,6 +289,9 @@ mod tests {
         let dir = game_folder();
         let model = dir.path().join("nvngx_dlss.dll");
         std::fs::write(&model, b"MZ").expect("write");
+        // Ray reconstruction's model beside it, as games ship them.
+        let rr = dir.path().join("nvngx_dlssd.dll");
+        std::fs::write(&rr, b"MZ").expect("write");
         let mut settings = Settings {
             game_dir: dir.path().display().to_string(),
             ..Settings::default()
@@ -288,11 +301,11 @@ mod tests {
         features.dlss_dll = model.display().to_string();
         let plan =
             make_plan_on(&settings, Path::new("repo"), None, &profile(), RTX_1440).expect("plan");
-        // The test build renders native with DLAA; the launcher's defaults render at two thirds
-        // with DLSS Quality (the engine's default mode, so no mode is set), all else the same.
+        // The play set renders native; the launcher's defaults render at two thirds with DLSS
+        // Quality (the engine's default mode, so no mode is set), all else the same.
         let mut expected: Vec<(String, String)> = TEST_BUILD
             .iter()
-            .filter(|(k, _)| !matches!(*k, "VICTORY_RENDER_SCALE" | "VICTORY_DLSS_MODE"))
+            .filter(|(k, _)| !matches!(*k, "VICTORY_RENDER_SCALE"))
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
         expected.push((
@@ -300,6 +313,7 @@ mod tests {
             dir.path().display().to_string(),
         ));
         expected.push(("VICTORY_DLSS_DLL".to_string(), model.display().to_string()));
+        expected.push(("VICTORY_DLSS_RR_DLL".to_string(), rr.display().to_string()));
         expected.sort();
         assert_eq!(sorted_env(&plan), expected);
     }
@@ -325,7 +339,10 @@ mod tests {
         assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
         assert_eq!(value(&env, "VICTORY_RT_CORES_TRACE"), None);
         assert_eq!(value(&env, "VICTORY_MERGE_SETTLE"), None);
+        assert_eq!(value(&env, "VICTORY_RT_CORES_HIT"), None);
         assert_eq!(value(&env, "VICTORY_AMBIENT").as_deref(), Some("0.8"));
+        // Without the RT cores the profile's 0 keeps the sun shadow traces out (no builder).
+        assert_eq!(value(&env, "VICTORY_RT_SHADOW_TRACE").as_deref(), Some("0"));
         assert_eq!(value(&env, "VICTORY_OUTPUT").as_deref(), Some("2560x1440"));
     }
 
@@ -398,6 +415,10 @@ mod tests {
         assert_eq!(value(&env, "VICTORY_BVH_BUILDER").as_deref(), Some("1"));
         assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
         assert_eq!(value(&env, "VICTORY_AMBIENT").as_deref(), Some("0.8"));
+        // A user override still sets what the RT cores leave out of the profile.
+        let env = plan_of(&|s: &mut Settings| s.overrides = "VICTORY_RT_SHADOW_TRACE=off".to_string());
+        assert_eq!(value(&env, "VICTORY_RT_SHADOW_TRACE").as_deref(), Some("off"));
+        assert_eq!(value(&plan_of(&|_: &mut Settings| {}), "VICTORY_RT_SHADOW_TRACE"), None);
         let env = plan_of(&|s: &mut Settings| s.options.features.lighting = Some(Lighting::Off));
         assert_eq!(value(&env, "VICTORY_RT_CORES"), None);
         assert_eq!(value(&env, "VICTORY_BVH_BUILDER"), None);
@@ -430,6 +451,7 @@ mod tests {
                 dxr: Some(true),
                 vram_mb: Some(8 * 1024),
                 threads: Some(12),
+                dlss_card: Some(true),
             },
         };
         let mut settings = Settings {

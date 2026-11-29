@@ -1,9 +1,12 @@
 //! The optional features of this line, each one VIctory switch (or a few), off unless said:
-//! the stats overlay (on by default), NVIDIA DLSS, the lighting (ray tracing on the card's RT cores
+//! the stats overlay (on by default), NVIDIA DLSS with ray reconstruction (on RTX 40 and later,
+//! as the engine picks it), the lighting (ray tracing on the card's RT cores
 //! by default where the card has DXR 1.1, the title's own compute builder, or none), the reflection
 //! bound that gives natural eyes, the skin confetti fix, and the PC key icons (`pc_icons`, whose
 //! variables the plan adds once the icons are made for the game folder). `FEATURE_NAMES` lists
 //! every variable this module may set; a test checks each against VIctory's sources.
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +19,11 @@ pub const DLSS: &str = "VICTORY_DLSS";
 /// The user's own `nvngx_dlss.dll`, or the folder holding it: never shipped here.
 pub const DLSS_DLL: &str = "VICTORY_DLSS_DLL";
 pub const DLSS_MODE: &str = "VICTORY_DLSS_MODE";
+/// DLSS ray reconstruction (denoising and upscaling at once, in place of the title's denoisers),
+/// with DLSS on and its model found.
+pub const DLSS_RR: &str = "VICTORY_DLSS_RR";
+/// The user's own `nvngx_dlssd.dll` (ray reconstruction's model): never shipped here.
+pub const DLSS_RR_DLL: &str = "VICTORY_DLSS_RR_DLL";
 /// The title's own BVH builder: ray-traced indirect light (interiors lit right), slower.
 pub const BVH_BUILDER: &str = "VICTORY_BVH_BUILDER";
 /// Ray tracing on the card's RT cores (`anyxboxx::run::RT_CORES` sets these, the builder's switch
@@ -31,6 +39,18 @@ pub const AMBIENT: &str = "VICTORY_AMBIENT";
 #[cfg(test)]
 pub const MERGE_SETTLE: &str = "VICTORY_MERGE_SETTLE";
 pub const BVH_MISS: &str = "VICTORY_BVH_MISS";
+/// Closest-hit traces on the RT cores, for the programs `VICTORY_RT_CORES_HIT_ONLY` names, with
+/// each program's own instance masks (`VICTORY_RT_TRACE_MASKS`): the real GI and reflections.
+#[cfg(test)]
+pub const RT_CORES_HIT: &str = "VICTORY_RT_CORES_HIT";
+#[cfg(test)]
+pub const RT_CORES_HIT_ONLY: &str = "VICTORY_RT_CORES_HIT_ONLY";
+#[cfg(test)]
+pub const RT_TRACE_MASKS: &str = "VICTORY_RT_TRACE_MASKS";
+/// The profile's `0` for the sun shadow traces (no blocks of light without a builder): left out
+/// with the RT cores, whose traces find what they hit (the engine runs them there whatever it
+/// says short of `off`).
+pub const RT_SHADOW_TRACE: &str = "VICTORY_RT_SHADOW_TRACE";
 /// The ambient stand-in's bound on the reflections: natural eyes with ray tracing off.
 pub const AMBIENT_SPECULAR: &str = "VICTORY_AMBIENT_SPECULAR";
 pub const AMBIENT_SPECULAR_VALUE: &str = "1.5";
@@ -38,9 +58,11 @@ pub const AMBIENT_SPECULAR_VALUE: &str = "1.5";
 pub const FIRST_UPLOAD_FRONT: &str = "VICTORY_FIRST_UPLOAD_FRONT";
 /// The file NGX looks for (VIctory's `dlss::MODEL_FILE`).
 pub const DLSS_MODEL_FILE: &str = "nvngx_dlss.dll";
+/// Ray reconstruction's model file (VIctory's `dlss::RR_MODEL_FILE`).
+pub const RR_MODEL_FILE: &str = "nvngx_dlssd.dll";
 
 #[cfg(test)]
-pub const FEATURE_NAMES: [&str; 15] = [
+pub const FEATURE_NAMES: [&str; 20] = [
     crate::pc_icons::FILE_OVERLAY,
     crate::pc_icons::FILE_REPLACE,
     crate::pc_icons::PAD_KEYS,
@@ -48,12 +70,17 @@ pub const FEATURE_NAMES: [&str; 15] = [
     DLSS,
     DLSS_DLL,
     DLSS_MODE,
+    DLSS_RR,
+    DLSS_RR_DLL,
     BVH_BUILDER,
     RT_CORES,
     RT_CORES_TRACE,
     AMBIENT,
     BVH_MISS,
     MERGE_SETTLE,
+    RT_CORES_HIT,
+    RT_CORES_HIT_ONLY,
+    RT_TRACE_MASKS,
     AMBIENT_SPECULAR,
     FIRST_UPLOAD_FRONT,
 ];
@@ -63,8 +90,8 @@ pub const FEATURE_NAMES: [&str; 15] = [
 #[serde(rename_all = "snake_case")]
 pub enum Lighting {
     /// The title's structures built and traced on the card's own ray-tracing hardware (DXR 1.1):
-    /// `anyxboxx::run::RT_CORES`. Measured on an RTX 5080 walking the open world at 2560x1440
-    /// native (DLAA): 19.3 fps median, 15.4 with the blinking fix (`VICTORY_MERGE_SETTLE=4`).
+    /// `anyxboxx::run::RT_CORES`: GI and reflections from closest-hit traces (no ambient
+    /// stand-in), the sun shadow traces on, and the blinking fix (`VICTORY_MERGE_SETTLE=4`).
     #[default]
     RtCores,
     /// The title's own BVH builder in compute programs (`VICTORY_BVH_BUILDER=1`): interiors lit
@@ -88,7 +115,7 @@ impl Lighting {
     pub fn description(self) -> &'static str {
         match self {
             Lighting::RtCores => {
-                "Ray tracing on the card's own RT hardware (DXR 1.1), with the fix for blinking plants and blocks. Walking the open world on an RTX 5080 at 2560x1440 native (DLAA): 19.3 fps median before that fix, 15.4 with it. Reflections and GI are not on the RT cores yet."
+                "Ray tracing on the card's own RT hardware (DXR 1.1): GI, reflections and sun shadows traced there, with the fix for blinking plants and blocks."
             }
             Lighting::Builder => {
                 "The title's own structure builder run as compute programs: interiors lit right, slower (about 14 fps)."
@@ -202,12 +229,22 @@ pub struct Features {
     /// turned off stays off.
     #[serde(default)]
     pub dlss_searched: bool,
+    /// DLSS ray reconstruction with DLSS, where its model is found ([`Self::rr_model`]); on by
+    /// default.
+    pub ray_reconstruction: bool,
+    /// Ray reconstruction's model (`nvngx_dlssd.dll`) or its folder, as the first search found it;
+    /// empty: looked for next to the DLSS model and in `%LOCALAPPDATA%\victory\dlss`.
+    pub rr_dll: String,
+    /// The launcher looked for ray reconstruction's model once.
+    #[serde(default)]
+    pub rr_searched: bool,
 }
 
 /// [`Features::version`] now (3: [`Features::lighting`], RT cores by default where the hardware
 /// takes them; 4: DLSS Quality and the title's two-thirds render size by default; 5: the output
-/// is always the screen's size, the render preset picks how much of it is rendered).
-pub const FEATURES_VERSION: u32 = 5;
+/// is always the screen's size, the render preset picks how much of it is rendered; 6: real GI on
+/// the RT cores, no ambient stand-in with them, and DLSS ray reconstruction on).
+pub const FEATURES_VERSION: u32 = 6;
 
 impl Default for Features {
     fn default() -> Self {
@@ -230,23 +267,38 @@ impl Default for Features {
             pc_icons: false,
             version: FEATURES_VERSION,
             dlss_searched: false,
+            ray_reconstruction: true,
+            rr_dll: String::new(),
+            rr_searched: false,
         }
     }
 }
 
 /// Whether `text` names a DLSS model VIctory can use: the file itself or a folder holding it.
 pub fn dlss_model_found(text: &str) -> bool {
-    let path = std::path::Path::new(text.trim().trim_matches('"'));
-    if text.trim().is_empty() {
-        return false;
+    model_in(text, DLSS_MODEL_FILE).is_some()
+}
+
+/// The model file `file` that `text` names: the file itself or a folder holding it.
+fn model_in(text: &str, file: &str) -> Option<PathBuf> {
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() {
+        return None;
     }
+    let path = Path::new(text);
     if path.is_dir() {
-        return path.join(DLSS_MODEL_FILE).is_file();
+        let inside = path.join(file);
+        return inside.is_file().then_some(inside);
     }
-    path.is_file()
-        && path
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(DLSS_MODEL_FILE))
+    (path.is_file() && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+        .then(|| path.to_path_buf())
+}
+
+/// The folder the engine also takes its DLSS models from (`%LOCALAPPDATA%\victory\dlss`).
+pub fn engine_model_dir(local_app_data: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    local_app_data
+        .filter(|v| !v.is_empty())
+        .map(|root| PathBuf::from(root).join("victory").join("dlss"))
 }
 
 impl Features {
@@ -269,7 +321,50 @@ impl Features {
         if self.version < 4 && self.dlss_mode == DlssMode::Dlaa {
             self.dlss_mode = DlssMode::Quality;
         }
+        // Before version 6 the RT cores ran with the ambient stand-in at 0.8 (their GI rays found
+        // nothing) and DLSS without ray reconstruction. The ambient value is not saved (it comes
+        // from `anyxboxx::run::RT_CORES`, now 0, over the profile's 0.8), so an RT user's next
+        // launch has the real GI with nothing to move. Ray reconstruction is turned on, as the
+        // engine picks it on RTX 40 and later.
+        if self.version < 6 {
+            self.ray_reconstruction = true;
+        }
         self.version = FEATURES_VERSION;
+    }
+
+    /// DLSS runs on `hw`: on, and the card takes it ([`Hardware::takes_dlss`]: not on cards
+    /// before the RTX 40 series nor other vendors', where the title's own upscaler runs, as the
+    /// engine's own pick does).
+    pub fn dlss_on(&self, hw: &Hardware) -> bool {
+        self.dlss && hw.takes_dlss()
+    }
+
+    /// Ray reconstruction's model: the one found ([`Self::rr_dll`]), else the one next to the
+    /// DLSS model, else the engine's folder (`%LOCALAPPDATA%\victory\dlss`).
+    pub fn rr_model(&self) -> Option<PathBuf> {
+        self.rr_model_in(engine_model_dir(std::env::var_os("LOCALAPPDATA").as_deref()))
+    }
+
+    fn rr_model_in(&self, engine_dir: Option<PathBuf>) -> Option<PathBuf> {
+        if let Some(found) = model_in(&self.rr_dll, RR_MODEL_FILE) {
+            return Some(found);
+        }
+        let dlss = model_in(&self.dlss_dll, DLSS_MODEL_FILE);
+        let beside = dlss.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        [beside, engine_dir]
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(RR_MODEL_FILE))
+            .find(|path| path.is_file())
+    }
+
+    /// The profile's switches this lighting leaves out on `hw`: the sun shadow traces' `0` with
+    /// the RT cores (they find what they hit there, and the play set runs them).
+    pub fn profile_drops(&self, hw: &Hardware) -> &'static [&'static str] {
+        match self.lighting_on(hw) {
+            Lighting::RtCores => &[RT_SHADOW_TRACE],
+            Lighting::Builder | Lighting::Off => &[],
+        }
     }
 
     /// The lighting that runs on `hw`. Not picked: the RT cores where they are the default
@@ -297,7 +392,7 @@ impl Features {
         if self.overlay {
             push(PANEL, "1");
         }
-        if self.dlss {
+        if self.dlss_on(hw) {
             push(DLSS, "1");
             let dll = self.dlss_dll.trim().trim_matches('"');
             if !dll.is_empty() {
@@ -306,6 +401,17 @@ impl Features {
             if let Some(mode) = self.dlss_mode.value() {
                 push(DLSS_MODE, mode);
             }
+            if self.ray_reconstruction
+                && let Some(rr) = self.rr_model()
+            {
+                push(DLSS_RR, "1");
+                push(DLSS_RR_DLL, &rr.display().to_string());
+            }
+        } else {
+            // The title's own upscaler: said, so the exe's own pick (DLSS with ray reconstruction
+            // on RTX 40 and later when `VICTORY_DLSS` is unset) does not turn DLSS on behind a
+            // launcher that has it off.
+            push(DLSS, "0");
         }
         match self.lighting_on(hw) {
             Lighting::RtCores => {
@@ -387,12 +493,19 @@ version = 4
                 features.env_pairs(&hw),
                 vec![
                     on(PANEL, "1"),
+                    on(DLSS, "0"),
                     on(RT_CORES, "1"),
                     on(RT_CORES_TRACE, "1"),
                     on(BVH_BUILDER, "0"),
-                    on(AMBIENT, "0.8"),
+                    on(AMBIENT, "0"),
                     on(BVH_MISS, "1"),
                     on(MERGE_SETTLE, "4"),
+                    on(RT_CORES_HIT, "1"),
+                    on(
+                        RT_CORES_HIT_ONLY,
+                        "ScreenProbes_TraceRays,IrradianceCache_GatherVBuffer,GatherAlphaVBuffer,Primary_GatherVBuffer"
+                    ),
+                    on(RT_TRACE_MASKS, "1"),
                     on(AMBIENT_SPECULAR, AMBIENT_SPECULAR_VALUE),
                     on(FIRST_UPLOAD_FRONT, "1")
                 ]
@@ -425,7 +538,17 @@ version = 4
         let features = Features::default();
         assert_eq!(features.lighting_on(&NO_DXR), Lighting::Off);
         let pairs = features.env_pairs(&NO_DXR);
-        for name in [RT_CORES, RT_CORES_TRACE, BVH_BUILDER, AMBIENT, BVH_MISS, MERGE_SETTLE] {
+        for name in [
+            RT_CORES,
+            RT_CORES_TRACE,
+            BVH_BUILDER,
+            AMBIENT,
+            BVH_MISS,
+            MERGE_SETTLE,
+            RT_CORES_HIT,
+            RT_CORES_HIT_ONLY,
+            RT_TRACE_MASKS,
+        ] {
             assert_eq!(get(&pairs, name), None, "{name}");
         }
         assert_eq!(get(&pairs, AMBIENT_SPECULAR), Some(AMBIENT_SPECULAR_VALUE));
@@ -444,7 +567,12 @@ version = 4
         for (name, value) in anyxboxx::run::RT_CORES {
             assert_eq!(get(&pairs, name), Some(*value), "{name}");
         }
-        assert_eq!(anyxboxx::run::RT_CORES.len(), 6);
+        assert_eq!(anyxboxx::run::RT_CORES.len(), 9);
+        assert_eq!(get(&pairs, AMBIENT), Some("0"));
+        // The sun shadow traces run with the RT cores: the profile's 0 is left out there only.
+        assert_eq!(features.profile_drops(&RTX), &[RT_SHADOW_TRACE]);
+        assert!(features.profile_drops(&NO_DXR).is_empty());
+        assert!(anyxboxx::run::RT_CORES.iter().all(|(k, _)| *k != RT_SHADOW_TRACE));
         let off = Features {
             lighting: Some(Lighting::Off),
             ..Features::default()
@@ -556,6 +684,86 @@ version = 4
             get(&features.env_pairs(&UNKNOWN), FIRST_UPLOAD_FRONT),
             Some("1")
         );
+    }
+
+    /// A card before the RTX 40 series (or another vendor's) keeps the title's upscaler, DLSS on
+    /// or not; and DLSS off says so, so the exe does not pick it by itself.
+    #[test]
+    fn dlss_runs_only_on_rtx_40_and_later_and_off_is_said() {
+        let on = Features {
+            dlss: true,
+            dlss_dll: "C:\\Games\\nvngx_dlss.dll".to_string(),
+            ..Features::default()
+        };
+        let rtx_30 = Hardware {
+            dlss_card: Some(false),
+            ..RTX
+        };
+        let pairs = on.env_pairs(&rtx_30);
+        assert_eq!(get(&pairs, DLSS), Some("0"));
+        assert_eq!(get(&pairs, DLSS_DLL), None);
+        assert_eq!(get(&pairs, DLSS_RR), None);
+        assert_eq!(get(&on.env_pairs(&RTX), DLSS), Some("1"));
+        assert_eq!(get(&Features::default().env_pairs(&RTX), DLSS), Some("0"));
+        // A card that could not be read: the user's choice stands.
+        let unread = Hardware {
+            dlss_card: None,
+            ..RTX
+        };
+        assert_eq!(get(&on.env_pairs(&unread), DLSS), Some("1"));
+    }
+
+    /// Ray reconstruction's model: the one found, else beside the DLSS model, else the engine's
+    /// folder; with DLSS on and the box on, both its switches are said.
+    #[test]
+    fn ray_reconstruction_takes_the_model_found_beside_dlss_or_in_the_engines_folder() {
+        let game = tempfile::tempdir().expect("tempdir");
+        let dlss = game.path().join(DLSS_MODEL_FILE);
+        std::fs::write(&dlss, b"MZ").expect("write");
+        let engine = tempfile::tempdir().expect("tempdir");
+        let mut features = Features {
+            dlss: true,
+            dlss_dll: dlss.display().to_string(),
+            ..Features::default()
+        };
+        assert!(features.ray_reconstruction);
+        assert_eq!(features.rr_model_in(None), None);
+        let in_engine = engine.path().join(RR_MODEL_FILE);
+        std::fs::write(&in_engine, b"MZ").expect("write");
+        assert_eq!(features.rr_model_in(Some(engine.path().to_path_buf())), Some(in_engine.clone()));
+        let beside = game.path().join(RR_MODEL_FILE);
+        std::fs::write(&beside, b"MZ").expect("write");
+        assert_eq!(features.rr_model_in(Some(engine.path().to_path_buf())), Some(beside.clone()));
+        let other = tempfile::tempdir().expect("tempdir");
+        let found = other.path().join(RR_MODEL_FILE);
+        std::fs::write(&found, b"MZ").expect("write");
+        features.rr_dll = other.path().display().to_string();
+        assert_eq!(features.rr_model_in(None), Some(found.clone()));
+        let pairs = features.env_pairs(&RTX);
+        assert_eq!(get(&pairs, DLSS_RR), Some("1"));
+        assert_eq!(get(&pairs, DLSS_RR_DLL), Some(found.display().to_string().as_str()));
+        features.ray_reconstruction = false;
+        let pairs = features.env_pairs(&RTX);
+        assert_eq!(get(&pairs, DLSS), Some("1"));
+        assert_eq!(get(&pairs, DLSS_RR), None);
+        assert_eq!(get(&pairs, DLSS_RR_DLL), None);
+    }
+
+    /// Version 6: ray reconstruction turned on in older files; a box turned off since stays off.
+    #[test]
+    fn version_6_turns_ray_reconstruction_on_once() {
+        let mut old: Features =
+            toml::from_str("ray_reconstruction = false\nversion = 5\n").unwrap();
+        old.migrate();
+        assert!(old.ray_reconstruction);
+        assert_eq!(old.version, 6);
+        let mut now: Features =
+            toml::from_str("ray_reconstruction = false\nversion = 6\n").unwrap();
+        now.migrate();
+        assert!(!now.ray_reconstruction);
+        let mut missing: Features = toml::from_str("version = 5\n").unwrap();
+        missing.migrate();
+        assert!(missing.ray_reconstruction);
     }
 
     #[test]

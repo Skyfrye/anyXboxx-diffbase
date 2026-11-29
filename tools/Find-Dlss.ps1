@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Finds NVIDIA's DLSS model (nvngx_dlss.dll) that PC games installed on this computer, and can set
-    it in the AnyXboxX-diffbase launcher (DLSS on, Quality).
+    Finds NVIDIA's DLSS model (nvngx_dlss.dll) and ray reconstruction's (nvngx_dlssd.dll) that PC
+    games installed on this computer, and can set them in the AnyXboxX-diffbase launcher (DLSS on,
+    Quality, ray reconstruction on).
 
 .DESCRIPTION
     The DLSS model is NVIDIA's file and is not shipped with this project: VIctory uses the copy a
@@ -12,8 +13,9 @@
     Nothing is copied: the launcher is only told where the file is.
 
 .PARAMETER Apply
-    Writes the file found into the launcher's settings (%LOCALAPPDATA%\AnyXboxX-diffbase\launcher\
-    settings.toml): DLSS on, mode Quality (two thirds of the output size), that model. Close the launcher first; a backup of the file is
+    Writes the files found into the launcher's settings (%LOCALAPPDATA%\AnyXboxX-diffbase\launcher\
+    settings.toml): DLSS on, mode Quality (two thirds of the output size), that model, and ray
+    reconstruction on with the newest nvngx_dlssd.dll when one is found. Close the launcher first; a backup of the file is
     kept beside it (settings.toml.bak).
 
 .PARAMETER All
@@ -34,6 +36,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $model = 'nvngx_dlss.dll'
+$rrModel = 'nvngx_dlssd.dll'
 $minimum = [version]'310.5.0.0'
 
 # Steam libraries: Steam's own list of them, from its install folder in the registry.
@@ -84,7 +87,9 @@ function Get-ModelVersion([System.IO.FileInfo]$file) {
     try { [version]$text } catch { [version]'0.0' }
 }
 
-$folders = @(Get-SteamLibraries) + @(Get-GameFolders) + $Root |
+# The engine's own folder first: a model there is the one victory.exe takes by itself.
+$engineDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory\dlss' } else { $null }
+$folders = @($engineDir) + @(Get-SteamLibraries) + @(Get-GameFolders) + $Root |
     Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
     ForEach-Object { (Resolve-Path -LiteralPath $_).Path } |
     Select-Object -Unique
@@ -97,6 +102,13 @@ $found = foreach ($folder in $folders) {
 $found = $found | Sort-Object FullName -Unique | ForEach-Object {
     [pscustomobject]@{ Version = Get-ModelVersion $_; Path = $_.FullName }
 } | Sort-Object Version -Descending
+# Ray reconstruction's model, in the same folders.
+$rrFound = foreach ($folder in $folders) {
+    Get-ChildItem -LiteralPath $folder -Filter $rrModel -File -Recurse -Depth 6 -Force -ErrorAction SilentlyContinue
+}
+$rrBest = $rrFound | Sort-Object FullName -Unique | ForEach-Object {
+    [pscustomobject]@{ Version = Get-ModelVersion $_; Path = $_.FullName }
+} | Sort-Object Version -Descending | Select-Object -First 1
 
 if (-not $found) {
     Write-Host ''
@@ -114,6 +126,11 @@ $best = $found | Select-Object -First 1
 Write-Host ''
 Write-Host "Newest: $($best.Path)"
 Write-Host "Version: $($best.Version)"
+if ($rrBest) {
+    Write-Host "Ray reconstruction: $($rrBest.Path) ($($rrBest.Version))"
+} else {
+    Write-Host "No $rrModel found: DLSS runs without ray reconstruction."
+}
 if ($best.Version -lt $minimum) {
     Write-Host "Older than $minimum : DLSS runs, but preset M (DLSS 4.5) needs $minimum or later; the model's own preset is used."
 }
@@ -147,7 +164,9 @@ $wanted = [ordered]@{
     'dlss'      = 'true'
     'dlss_dll'  = "'" + $best.Path + "'"
     'dlss_mode' = '"quality"'
+    'ray_reconstruction' = 'true'
 }
+if ($rrBest) { $wanted['rr_dll'] = "'" + $rrBest.Path + "'" }
 $start = [Array]::IndexOf(($lines | ForEach-Object { $_.Trim() }), '[options.features]')
 if ($start -lt 0) {
     $lines += ''
@@ -172,5 +191,6 @@ if ($start -lt 0) {
 [System.IO.File]::WriteAllLines($file, [string[]]$lines, (New-Object System.Text.UTF8Encoding $false))
 Write-Host ''
 Write-Host "Set in the launcher ($file): DLSS on, Quality, $($best.Path)"
+if ($rrBest) { Write-Host "Ray reconstruction on, $($rrBest.Path)" }
 Write-Host 'Start the launcher: the DLSS feature shows the model, mode Quality. Without a usable model the title''s own anti-aliasing runs.'
 exit 0

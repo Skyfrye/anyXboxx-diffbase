@@ -108,7 +108,7 @@ mod tests {
     use crate::output::Output;
 
     /// What `tools/Find-Dlss.ps1 -Apply` writes to a file that had only a game folder: DLSS on,
-    /// Quality, its model; the game folder kept.
+    /// Quality, its model, ray reconstruction on with its model; the game folder kept.
     #[test]
     fn the_dlss_finders_settings_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -121,6 +121,8 @@ mod tests {
             r"dlss = true",
             r"dlss_dll = 'C:\Games\Other Game\nvngx_dlss.dll'",
             r#"dlss_mode = "quality""#,
+            r"ray_reconstruction = true",
+            r"rr_dll = 'C:\Games\Other Game\nvngx_dlssd.dll'",
         ]
         .join("\r\n");
         std::fs::write(&path, text).unwrap();
@@ -130,6 +132,8 @@ mod tests {
         assert!(features.dlss);
         assert_eq!(features.dlss_dll, r"C:\Games\Other Game\nvngx_dlss.dll");
         assert_eq!(features.dlss_mode, crate::features::DlssMode::Quality);
+        assert!(features.ray_reconstruction);
+        assert_eq!(features.rr_dll, r"C:\Games\Other Game\nvngx_dlssd.dll");
         assert!(features.overlay, "the other features keep their defaults");
     }
 
