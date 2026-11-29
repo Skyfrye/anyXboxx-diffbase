@@ -1,6 +1,7 @@
 //! The NVIDIA NGX runtime that comes with the NVIDIA driver (`_nvngx.dll`,
 //! in the driver store; the registry names its folder), loaded at run time.
-//! The DLSS model it loads (`nvngx_dlss.dll`) comes from the user.
+//! The DLSS models it loads (`nvngx_dlss.dll`, and `nvngx_dlssd.dll` for
+//! ray reconstruction) come from the user.
 //!
 //! The declarations here are ours, written from the interface that NVIDIA's
 //! public DLSS SDK documents (github.com/NVIDIA/DLSS, `include/nvsdk_ngx.h`,
@@ -28,6 +29,9 @@ const VERSION_API: u32 = 0x15;
 const ENGINE_CUSTOM: i32 = 0;
 /// `NVSDK_NGX_Feature_SuperSampling`: DLSS.
 pub(super) const FEATURE_SUPER_SAMPLING: u32 = 1;
+/// `NVSDK_NGX_Feature_RayReconstruction`: DLSS ray reconstruction (the
+/// "DLSS-D" model, `nvngx_dlssd.dll`), which denoises and upscales at once.
+pub(super) const FEATURE_RAY_RECONSTRUCTION: u32 = 13;
 /// The project id NGX is given (any GUID for a project without an id from
 /// NVIDIA, as its programming guide says), and our version.
 const PROJECT_ID: &CStr = c"1305440c-c937-4558-b3a8-6276764ffeb7";
@@ -360,17 +364,22 @@ impl Runtime {
         }
     }
 
-    /// Starts the runtime on `device`, looking for the model in `models`
-    /// first; NGX writes its own files into `data`.
+    /// Starts the runtime on `device`, looking for the models in `models`
+    /// first, in that order; NGX writes its own files into `data`.
     pub(super) fn init(
         &self,
         device: *mut c_void,
-        models: &Path,
+        models: &[&Path],
         data: &Path,
     ) -> Result<(), String> {
         // NGX may keep the pointers after the call: they live for the run.
-        let folder: &'static [u16] = Box::leak(wide(models).into_boxed_slice());
-        let paths: &'static [*const u16; 1] = Box::leak(Box::new([folder.as_ptr()]));
+        let paths: &'static [*const u16] = Box::leak(
+            models
+                .iter()
+                .map(|m| Box::leak(wide(m).into_boxed_slice()).as_ptr())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let data = wide(data);
         let verbose = std::env::var("VICTORY_DLSS_LOG").ok();
         let minimum = match verbose.as_deref() {
@@ -381,7 +390,7 @@ impl Runtime {
         let info = CommonInfo {
             paths: PathList {
                 paths: paths.as_ptr(),
-                len: 1,
+                len: paths.len() as u32,
             },
             internal: std::ptr::null_mut(),
             logging: Logging {
@@ -426,15 +435,17 @@ impl Runtime {
         }
     }
 
-    /// `NVSDK_NGX_D3D12_CreateFeature` of DLSS on `list` with `params`.
+    /// `NVSDK_NGX_D3D12_CreateFeature` of `feature` (DLSS or its ray
+    /// reconstruction) on `list` with `params`.
     pub(super) fn create(
         &self,
         list: *mut c_void,
+        feature: u32,
         params: &Params,
     ) -> Result<*mut c_void, NgxResult> {
         let mut handle = std::ptr::null_mut();
         // SAFETY: an open list of the device NGX runs on, its parameters.
-        let result = unsafe { (self.create)(list, FEATURE_SUPER_SAMPLING, params.0, &mut handle) };
+        let result = unsafe { (self.create)(list, feature, params.0, &mut handle) };
         if succeeded(result) && !handle.is_null() {
             Ok(handle)
         } else {
@@ -469,6 +480,56 @@ pub(super) mod name {
     pub(crate) const MIN_DRIVER_MINOR: &CStr = c"SuperSampling.MinDriverVersionMinor";
     pub(crate) const INIT_RESULT: &CStr = c"SuperSampling.FeatureInitResult";
     pub(crate) const OPTIMAL_SETTINGS: &CStr = c"DLSSOptimalSettingsCallback";
+    /// Ray reconstruction's capability (`SuperSamplingDenoising`), as for
+    /// DLSS above.
+    pub(crate) const RR_AVAILABLE: &CStr = c"SuperSamplingDenoising.Available";
+    pub(crate) const RR_NEEDS_UPDATED_DRIVER: &CStr = c"SuperSamplingDenoising.NeedsUpdatedDriver";
+    pub(crate) const RR_MIN_DRIVER_MAJOR: &CStr = c"SuperSamplingDenoising.MinDriverVersionMajor";
+    pub(crate) const RR_MIN_DRIVER_MINOR: &CStr = c"SuperSamplingDenoising.MinDriverVersionMinor";
+    pub(crate) const RR_INIT_RESULT: &CStr = c"SuperSamplingDenoising.FeatureInitResult";
+    pub(crate) const RR_OPTIMAL_SETTINGS: &CStr = c"DLSSDOptimalSettingsCallback";
+    pub(crate) const RR_STATS: &CStr = c"DLSSDGetStatsCallback";
+    /// Ray reconstruction's creation: the denoiser (`NVSDK_NGX_DLSS_Denoise_Mode`,
+    /// 1: the unified network), where roughness is (`NVSDK_NGX_DLSS_Roughness_Mode`,
+    /// 1: in the normals' alpha), what depth is (`NVSDK_NGX_DLSS_Depth_Type`,
+    /// 1: the hardware's, not linear).
+    pub(crate) const DENOISE_MODE: &CStr = c"DLSS.Denoise.Mode";
+    pub(crate) const ROUGHNESS_MODE: &CStr = c"DLSS.Roughness.Mode";
+    pub(crate) const USE_HW_DEPTH: &CStr = c"DLSS.Use.HW.Depth";
+    /// Ray reconstruction's guides: the surfaces' diffuse and specular
+    /// albedo, their normals (roughness in alpha when packed), roughness
+    /// alone (unpacked), the reflections' hit distance; the camera's
+    /// matrices (pointers to 16 floats).
+    pub(crate) const DIFFUSE_ALBEDO: &CStr = c"DLSS.Input.DiffuseAlbedo";
+    pub(crate) const SPECULAR_ALBEDO: &CStr = c"DLSS.Input.SpecularAlbedo";
+    pub(crate) const NORMALS: &CStr = c"GBuffer.Normals";
+    pub(crate) const ROUGHNESS: &CStr = c"GBuffer.Roughness";
+    pub(crate) const SPECULAR_HIT_DISTANCE: &CStr = c"DLSSD.SpecularHitDistance";
+    pub(crate) const WORLD_TO_VIEW: &CStr = c"WorldToViewMatrix";
+    pub(crate) const VIEW_TO_CLIP: &CStr = c"ViewToClipMatrix";
+    /// The ray reconstruction model asked for each quality mode
+    /// (`NVSDK_NGX_RayReconstruction_Hint_Render_Preset` values).
+    pub(crate) const RR_PRESET_HINTS: [&CStr; 6] = [
+        c"RayReconstruction.Hint.Render.Preset.DLAA",
+        c"RayReconstruction.Hint.Render.Preset.Quality",
+        c"RayReconstruction.Hint.Render.Preset.Balanced",
+        c"RayReconstruction.Hint.Render.Preset.Performance",
+        c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+        c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+    ];
+    /// Where the guides' parts used begin (all at the origin here).
+    pub(crate) const RR_SUBRECT_BASES: [&CStr; 10] = [
+        c"DLSS.Input.DiffuseAlbedo.Subrect.Base.X",
+        c"DLSS.Input.DiffuseAlbedo.Subrect.Base.Y",
+        c"DLSS.Input.SpecularAlbedo.Subrect.Base.X",
+        c"DLSS.Input.SpecularAlbedo.Subrect.Base.Y",
+        c"DLSS.Input.Normals.Subrect.Base.X",
+        c"DLSS.Input.Normals.Subrect.Base.Y",
+        c"DLSS.Input.Roughness.Subrect.Base.X",
+        c"DLSS.Input.Roughness.Subrect.Base.Y",
+        c"DLSSD.SpecularHitDistance.Subrect.Base.X",
+        c"DLSSD.SpecularHitDistance.Subrect.Base.Y",
+    ];
     /// What DLSS holds on the card, by its stats callback, in `SIZE_IN_BYTES`.
     pub(crate) const STATS: &CStr = c"DLSSGetStatsCallback";
     pub(crate) const SIZE_IN_BYTES: &CStr = c"SizeInBytes";

@@ -17,10 +17,23 @@
 //! feature is made ([`Preset`]): by default DLSS 4.5's second-generation
 //! transformer (preset M) where the model DLL has it (310.5.0 and later),
 //! else the DLL's own pick.
+//!
+//! `VICTORY_DLSS_RR=1` (with `VICTORY_DLSS=1`; off by default) adds DLSS
+//! ray reconstruction ([`Kind::RayReconstruction`], NGX's "DLSS-D" feature),
+//! which denoises and upscales at once, at the same place: where the title
+//! dispatches its upscaler. Its model is a second DLL of the user's,
+//! `nvngx_dlssd.dll` (`VICTORY_DLSS_RR_DLL`, the file or its folder);
+//! `VICTORY_DLSS_RR_PRESET` picks its model (D, E or default). It needs
+//! guides the upscaler does not: the surfaces' diffuse and specular albedo,
+//! normals and roughness. [`rr`] makes them before each evaluation and says
+//! which of them are stand-ins. Without the DLL, without NGX's ray
+//! reconstruction on this card, or once an evaluation fails, DLSS's super
+//! resolution upscales as without the switch.
 
 #[cfg(test)]
 mod device_tests;
 mod ngx;
+pub(crate) mod rr;
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -207,6 +220,82 @@ impl Preset {
     }
 }
 
+/// Ray reconstruction's presets (`NVSDK_NGX_RayReconstruction_Hint_Render_Preset`):
+/// the transformer models the 310 DLLs document for use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RrPreset {
+    /// The DLL's own pick.
+    Default,
+    /// The first transformer model.
+    D,
+    /// Its successor.
+    E,
+}
+
+impl RrPreset {
+    /// `VICTORY_DLSS_RR_PRESET`'s values (unset: the DLL's own pick).
+    pub fn pick(spec: Option<&str>) -> Result<RrPreset, String> {
+        let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(RrPreset::Default);
+        };
+        let lower = spec.to_ascii_lowercase();
+        Ok(
+            match lower.strip_prefix("preset").unwrap_or(&lower).trim() {
+                "default" | "dll" | "0" => RrPreset::Default,
+                "d" => RrPreset::D,
+                "e" => RrPreset::E,
+                _ => {
+                    return Err(format!(
+                        "VICTORY_DLSS_RR_PRESET={spec}: expected D, E or default"
+                    ));
+                }
+            },
+        )
+    }
+
+    fn ngx(self) -> u32 {
+        match self {
+            RrPreset::Default => 0,
+            RrPreset::D => 4,
+            RrPreset::E => 5,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RrPreset::Default => "the DLL's default",
+            RrPreset::D => "D (transformer)",
+            RrPreset::E => "E (transformer)",
+        }
+    }
+}
+
+/// What a feature does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// DLSS: upscaling and antialiasing (`nvngx_dlss.dll`).
+    SuperResolution,
+    /// DLSS ray reconstruction: denoising too, with guides
+    /// (`nvngx_dlssd.dll`).
+    RayReconstruction(RrPreset),
+}
+
+impl Kind {
+    fn feature(self) -> u32 {
+        match self {
+            Kind::SuperResolution => ngx::FEATURE_SUPER_SAMPLING,
+            Kind::RayReconstruction(_) => ngx::FEATURE_RAY_RECONSTRUCTION,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::SuperResolution => "DLSS",
+            Kind::RayReconstruction(_) => "DLSS ray reconstruction",
+        }
+    }
+}
+
 /// The size the title renders at for `output` and `scale`: it multiplies in
 /// single precision and truncates.
 pub fn render_size(output: (u32, u32), scale: f32) -> (u32, u32) {
@@ -344,19 +433,177 @@ pub struct Setup {
     pub version: Option<Version>,
     /// The driver's `_nvngx.dll`.
     pub core: PathBuf,
+    /// Ray reconstruction, if asked for and its model is there.
+    pub rr: Option<RrSetup>,
+}
+
+/// Ray reconstruction as asked for (`VICTORY_DLSS_RR=1`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RrSetup {
+    /// The user's `nvngx_dlssd.dll`.
+    pub model: PathBuf,
+    pub version: Option<Version>,
+    pub preset: RrPreset,
 }
 
 /// The model's file name: NGX looks for no other.
 pub const MODEL_FILE: &str = "nvngx_dlss.dll";
+/// Ray reconstruction's model's file name.
+pub const RR_MODEL_FILE: &str = "nvngx_dlssd.dll";
+
+/// Ray reconstruction from its switches: `VICTORY_DLSS_RR=1`,
+/// `VICTORY_DLSS_RR_DLL` (the model or its folder), `VICTORY_DLSS_RR_PRESET`.
+/// `Ok(None)` if not asked for; why not, if asked for and unusable.
+fn check_rr(
+    switch: Option<&str>,
+    model: Option<&Path>,
+    preset: Option<&str>,
+    version: impl FnOnce(&Path) -> Option<Version>,
+) -> Result<Option<RrSetup>, String> {
+    if switch.map(str::trim) != Some("1") {
+        return Ok(None);
+    }
+    let Some(model) = model else {
+        return Err(format!(
+            "VICTORY_DLSS_RR_DLL is not set: it names your {RR_MODEL_FILE} (DLSS ray reconstruction's model, from a game of yours) or its folder"
+        ));
+    };
+    let model = if model.is_dir() {
+        model.join(RR_MODEL_FILE)
+    } else {
+        model.to_owned()
+    };
+    if !model
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case(RR_MODEL_FILE))
+    {
+        return Err(format!(
+            "VICTORY_DLSS_RR_DLL={}: NGX loads only a file named {RR_MODEL_FILE}",
+            model.display()
+        ));
+    }
+    if !model.is_file() {
+        return Err(format!(
+            "VICTORY_DLSS_RR_DLL: {} is not there",
+            model.display()
+        ));
+    }
+    let preset = RrPreset::pick(preset)?;
+    Ok(Some(RrSetup {
+        version: version(&model),
+        model,
+        preset,
+    }))
+}
+
+/// Whether a card of this vendor and name runs DLSS Super Resolution and
+/// Ray Reconstruction well enough to be picked for the user: an NVIDIA
+/// GeForce/RTX of the 40 series or later (Ada, Blackwell and after; the
+/// workstation "RTX ... Ada" and "RTX PRO" ones too).
+pub fn dlss_class_card(vendor: u32, name: &str) -> bool {
+    if vendor != 0x10de {
+        return false;
+    }
+    let up = name.to_ascii_uppercase();
+    if up.contains(" ADA") || up.contains("BLACKWELL") || up.contains("RTX PRO") {
+        return true;
+    }
+    // "RTX 4090", "RTX 5080 Laptop GPU", "RTX 4060 Ti": the series is the
+    // number's thousands (40, 50, 60...).
+    let Some(at) = up.find("RTX") else {
+        return false;
+    };
+    let digits: String = up[at + 3..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.len() == 4 && digits[..2].parse::<u32>().is_ok_and(|series| series >= 40)
+}
+
+/// The card DXGI lists first (the one the host draws with when no other is
+/// asked for): its vendor and name.
+#[cfg(windows)]
+fn first_card() -> Option<(u32, String)> {
+    use windows::Win32::Graphics::Dxgi::*;
+    // SAFETY: plain DXGI object creation and queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        for n in 0.. {
+            let adapter = factory.EnumAdapters1(n).ok()?;
+            let desc = adapter.GetDesc1().ok()?;
+            // (Not the software one.)
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches(char::from(0)).to_string();
+            return Some((desc.VendorId, name));
+        }
+        None
+    }
+}
+
+/// What the exe picks by itself when the switches leave it open
+/// (`VICTORY_DLSS` unset): on a [`dlss_class_card`], DLSS Quality with Ray
+/// Reconstruction, the models found next to the exe or in
+/// `%LOCALAPPDATA%/victory/dlss`; on any other card the title's own
+/// upscaler (AMD FidelityFX). `VICTORY_DLSS=0` keeps the title's.
+fn auto_dlss() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if std::env::var_os("VICTORY_DLSS").is_some() {
+            return false;
+        }
+        #[cfg(windows)]
+        let card = first_card();
+        #[cfg(not(windows))]
+        let card: Option<(u32, String)> = None;
+        let on = card.as_ref().is_some_and(|(v, n)| dlss_class_card(*v, n));
+        let name = card.as_ref().map_or("no card found", |(_, n)| n.as_str());
+        if on {
+            tracing::info!(card = name, "upscaler: picked DLSS Quality with ray reconstruction for this card");
+            println!("upscaler       auto: {name}: DLSS Quality + ray reconstruction");
+        } else {
+            tracing::info!(card = name, "upscaler: the title's own (AMD FidelityFX) for this card");
+            println!("upscaler       auto: {name}: the title's own (AMD FidelityFX)");
+        }
+        on
+    })
+}
+
+/// A model file `file` next to the exe or in `%LOCALAPPDATA%/victory/dlss`.
+fn found_model(file: &str) -> Option<String> {
+    let mut places = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        places.push(dir);
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        places.push(PathBuf::from(local).join("victory").join("dlss"));
+    }
+    places.into_iter().map(|d| d.join(file)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// A DLSS switch as set, or as [`auto_dlss`] picks it.
+pub(crate) fn switch(name: &str) -> Option<String> {
+    if let Some(v) = std::env::var_os(name) {
+        return Some(v.to_string_lossy().into_owned());
+    }
+    if !auto_dlss() {
+        return None;
+    }
+    match name {
+        "VICTORY_DLSS" | "VICTORY_DLSS_RR" => Some("1".into()),
+        "VICTORY_DLSS_MODE" => Some("quality".into()),
+        "VICTORY_DLSS_DLL" => found_model("nvngx_dlss.dll"),
+        "VICTORY_DLSS_RR_DLL" => found_model("nvngx_dlssd.dll"),
+        _ => None,
+    }
+}
 
 /// [`Readiness`] from the switches: `VICTORY_DLSS=1`, `VICTORY_DLSS_DLL`
-/// (the model or its folder), `VICTORY_DLSS_MODE`, `VICTORY_DLSS_PRESET`;
-/// said once.
+/// (the model or its folder), `VICTORY_DLSS_MODE`, `VICTORY_DLSS_PRESET`
+/// (or what [`switch`] picks for the card); said once.
 pub fn readiness() -> &'static Readiness {
     static READY: OnceLock<Readiness> = OnceLock::new();
     READY.get_or_init(|| {
-        let env = |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
-        let ready = check(
+        let env = |name: &str| switch(name);
+        let mut ready = check(
             env("VICTORY_DLSS").as_deref(),
             env("VICTORY_DLSS_MODE").as_deref(),
             env("VICTORY_DLSS_PRESET").as_deref(),
@@ -364,6 +611,34 @@ pub fn readiness() -> &'static Readiness {
             ngx::file_version,
             ngx::core_path,
         );
+        let rr = check_rr(
+            env("VICTORY_DLSS_RR").as_deref(),
+            env("VICTORY_DLSS_RR_DLL").map(PathBuf::from).as_deref(),
+            env("VICTORY_DLSS_RR_PRESET").as_deref(),
+            ngx::file_version,
+        );
+        match (&mut ready, rr) {
+            (Readiness::Ready(setup), Ok(Some(rr))) => {
+                let version = rr.version.map_or("no version".into(), |v| v.to_string());
+                tracing::info!(model = %rr.model.display(), %version, preset = rr.preset.name(), "DLSS ray reconstruction: asked for");
+                println!(
+                    "dlss rr        asked: model {} ({version}), preset {}",
+                    rr.model.display(),
+                    rr.preset.name()
+                );
+                rr::started();
+                setup.rr = Some(rr);
+            }
+            (_, Ok(None)) => {}
+            (Readiness::Ready(_), Err(why)) => {
+                tracing::warn!(%why, "DLSS ray reconstruction: not used; DLSS upscales as without VICTORY_DLSS_RR");
+                println!("dlss rr        off: {why}; DLSS upscales as without VICTORY_DLSS_RR");
+            }
+            (_, _) => {
+                tracing::warn!("DLSS ray reconstruction: not used: it needs VICTORY_DLSS=1 and DLSS usable");
+                println!("dlss rr        off: it needs VICTORY_DLSS=1 and DLSS usable");
+            }
+        }
         match &ready {
             Readiness::Off => {}
             Readiness::Unusable(why) => {
@@ -452,6 +727,7 @@ fn check(
             model,
             version,
             core,
+            rr: None,
         }),
         Err(why) => Readiness::Unusable(why),
     }
@@ -465,6 +741,9 @@ struct Ngx {
     lock: Mutex<()>,
     /// The model asked for every feature.
     preset: Preset,
+    /// Ray reconstruction: its preset if NGX runs it here, else why not
+    /// (also when not asked for).
+    rr: Result<RrPreset, String>,
 }
 
 static NGX: OnceLock<Result<Ngx, String>> = OnceLock::new();
@@ -494,13 +773,21 @@ fn start(setup: &Setup) -> Result<Ngx, String> {
         crate::pipeline::sampler_order::start(&host.device);
     }
     let runtime = ngx::Runtime::load(&setup.core)?;
-    let models = setup.model.parent().unwrap_or(Path::new("."));
+    // The super resolution model's folder first: a folder of ray
+    // reconstruction's may hold another nvngx_dlss.dll.
+    let mut models = vec![setup.model.parent().unwrap_or(Path::new("."))];
+    if let Some(rr) = &setup.rr
+        && let Some(folder) = rr.model.parent()
+        && !models.contains(&folder)
+    {
+        models.push(folder);
+    }
     let data = victory_core::Config::load()
         .ok()
         .and_then(|c| c.cache_subdir("ngx").ok())
         .unwrap_or_else(|| std::env::temp_dir().join("victory-ngx"));
     let _ = std::fs::create_dir_all(&data);
-    runtime.init(device, models, &data)?;
+    runtime.init(device, &models, &data)?;
     let params = runtime.capability()?;
     params.check()?;
     let available = params.get_i(ngx::name::AVAILABLE).unwrap_or(0);
@@ -521,11 +808,53 @@ fn start(setup: &Setup) -> Result<Ngx, String> {
         });
     }
     tracing::info!(core = %setup.core.display(), model = %setup.model.display(), data = %data.display(), "DLSS: NGX started on the host device");
+    let rr = match &setup.rr {
+        None => Err("ray reconstruction is not asked for (VICTORY_DLSS_RR)".to_owned()),
+        Some(rr) => rr_available(&params, &rr.model).map(|()| rr.preset),
+    };
+    if setup.rr.is_some() {
+        match &rr {
+            Ok(preset) => {
+                tracing::info!(
+                    preset = preset.name(),
+                    "DLSS ray reconstruction: NGX runs it here"
+                );
+            }
+            Err(why) => {
+                tracing::warn!(%why, "DLSS ray reconstruction: not used; DLSS upscales");
+                println!("dlss rr        off: {why}; DLSS upscales as without VICTORY_DLSS_RR");
+            }
+        }
+    }
     Ok(Ngx {
         runtime,
         params,
         lock: Mutex::new(()),
         preset: setup.preset,
+        rr,
+    })
+}
+
+/// Whether NGX runs ray reconstruction here (its capability, after the
+/// runtime looked for `model`).
+fn rr_available(params: &ngx::Params, model: &Path) -> Result<(), String> {
+    use ngx::name::*;
+    if params.get_i(RR_AVAILABLE).unwrap_or(0) == 1 {
+        return Ok(());
+    }
+    let driver = params.get_i(RR_NEEDS_UPDATED_DRIVER).unwrap_or(0);
+    let (major, minor) = (
+        params.get_ui(RR_MIN_DRIVER_MAJOR).unwrap_or(0),
+        params.get_ui(RR_MIN_DRIVER_MINOR).unwrap_or(0),
+    );
+    let result = params.get_i(RR_INIT_RESULT).unwrap_or(0);
+    Err(if driver != 0 {
+        format!("ray reconstruction needs a newer NVIDIA driver ({major}.{minor} or later)")
+    } else {
+        format!(
+            "NGX runs no ray reconstruction here ({} did not load: result {result:#x})",
+            model.display()
+        )
     })
 }
 
@@ -538,7 +867,9 @@ fn held(m: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
 pub struct Feature {
     handle: usize,
     pub create: Create,
-    /// The model asked for.
+    /// Super resolution or ray reconstruction (with its preset).
+    pub kind: Kind,
+    /// The model asked for (super resolution's).
     pub preset: Preset,
     /// DLSS's own render size for the mode and output, for the log.
     pub optimal: Option<(u32, u32)>,
@@ -557,6 +888,17 @@ impl Feature {
         Self::made(ngx, create)
     }
 
+    /// [`Feature::new`] of ray reconstruction (`VICTORY_DLSS_RR=1`): why
+    /// not, if NGX does not run it here or it was not asked for; then DLSS's
+    /// super resolution goes on.
+    pub fn new_rr(create: Create) -> Result<Arc<Feature>, String> {
+        let ngx = ngx()?;
+        let preset = ngx.rr.clone()?;
+        let feature = Self::made_as(ngx, create, Kind::RayReconstruction(preset), ngx.preset)?;
+        rr::watch();
+        Ok(feature)
+    }
+
     fn made(ngx: &'static Ngx, create: Create) -> Result<Arc<Feature>, String> {
         Self::made_with(ngx, create, ngx.preset)
     }
@@ -566,6 +908,15 @@ impl Feature {
         create: Create,
         preset: Preset,
     ) -> Result<Arc<Feature>, String> {
+        Self::made_as(ngx, create, Kind::SuperResolution, preset)
+    }
+
+    fn made_as(
+        ngx: &'static Ngx,
+        create: Create,
+        kind: Kind,
+        preset: Preset,
+    ) -> Result<Arc<Feature>, String> {
         let (w, h) = create.render;
         if w == 0 || h == 0 || create.display.0 < w || create.display.1 < h {
             return Err(format!(
@@ -573,8 +924,8 @@ impl Feature {
                 create.display.0, create.display.1
             ));
         }
-        let optimal = optimal_size(ngx, create.display, create.mode);
-        let before = vram_bytes(ngx);
+        let optimal = optimal_size(ngx, kind, create.display, create.mode);
+        let before = vram_bytes(ngx, kind);
         let made = crate::external::run_now(|pass| {
             use ngx::name::*;
             // (Released before the card runs it: other lists' evaluations
@@ -590,27 +941,49 @@ impl Feature {
             p.set_i(PERF_QUALITY, create.mode.perf_quality());
             p.set_i(CREATE_FLAGS, create.flags.ngx());
             p.set_i(OUTPUT_SUBRECTS, 0);
-            // Every mode's hint: NGX reads the one of the mode made.
-            for hint in PRESET_HINTS {
-                p.set_ui(hint, preset.ngx());
+            match kind {
+                Kind::SuperResolution => {
+                    // Every mode's hint: NGX reads the one of the mode made.
+                    for hint in PRESET_HINTS {
+                        p.set_ui(hint, preset.ngx());
+                    }
+                }
+                Kind::RayReconstruction(rr) => {
+                    // The unified denoiser; roughness in the normals' alpha;
+                    // the title's depth as the hardware wrote it.
+                    p.set_i(DENOISE_MODE, 1);
+                    p.set_i(ROUGHNESS_MODE, 1);
+                    p.set_i(USE_HW_DEPTH, 1);
+                    for hint in RR_PRESET_HINTS {
+                        p.set_ui(hint, rr.ngx());
+                    }
+                }
             }
-            ngx.runtime.create(pass.command_list(), p)
+            ngx.runtime.create(pass.command_list(), kind.feature(), p)
         })
         .ok_or("no host GPU")?;
-        let handle = made
-            .map_err(|result| format!("NGX did not make the DLSS feature (result {result:#x})"))?;
+        let handle = made.map_err(|result| {
+            format!(
+                "NGX did not make the {} feature (result {result:#x})",
+                kind.name()
+            )
+        })?;
         // What the feature took on the card tells the model (`vram_bytes`).
-        let vram = vram_bytes(ngx);
+        let vram = vram_bytes(ngx, kind);
         let added = vram
             .zip(before)
             .map(|(after, before)| after.saturating_sub(before));
         let mib = |b: Option<u64>| b.map_or("?".into(), |b| format!("{:.1}", b as f64 / 1048576.0));
+        let model = match kind {
+            Kind::SuperResolution => format!("preset {} (hint {})", preset.name(), preset.ngx()),
+            Kind::RayReconstruction(rr) => format!("preset {} (hint {})", rr.name(), rr.ngx()),
+        };
         tracing::info!(
+            kind = kind.name(),
             render = format_args!("{w}x{h}"),
             output = format_args!("{}x{}", create.display.0, create.display.1),
             mode = create.mode.name(),
-            preset = preset.name(),
-            preset_value = preset.ngx(),
+            %model,
             flags = format_args!("{:#x}", create.flags.ngx()),
             ?optimal,
             vram_mib = %mib(vram),
@@ -618,18 +991,18 @@ impl Feature {
             "DLSS: feature made"
         );
         println!(
-            "dlss           feature made: {w}x{h} to {}x{} ({}), preset {} asked (hint {}); DLSS holds {} MiB on the card, {} MiB of it added by this feature",
+            "dlss           {} feature made: {w}x{h} to {}x{} ({}), {model} asked; it holds {} MiB on the card, {} MiB of it added by this feature",
+            kind.name(),
             create.display.0,
             create.display.1,
             create.mode.name(),
-            preset.name(),
-            preset.ngx(),
             mib(vram),
             mib(added)
         );
         Ok(Arc::new(Feature {
             handle: handle as usize,
             create,
+            kind,
             preset,
             optimal,
             vram: added,
@@ -637,7 +1010,8 @@ impl Feature {
         }))
     }
 
-    /// Records the evaluation on `list` with host textures `t` and `frame`.
+    /// Records the evaluation on `list` with host textures `t` and `frame`
+    /// (ray reconstruction: with `t.guides`).
     fn record(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -648,6 +1022,13 @@ impl Feature {
         let ngx = ngx()?;
         let raw = |r: Option<&ID3D12Resource>| r.map_or(std::ptr::null_mut(), Interface::as_raw);
         let (w, h) = clamp_render(frame.render, self.create.render);
+        let guides = match (self.kind, &t.guides) {
+            (Kind::SuperResolution, _) => None,
+            (Kind::RayReconstruction(_), Some(g)) => Some(g),
+            (Kind::RayReconstruction(_), None) => {
+                return Err("ray reconstruction was given no guides".into());
+            }
+        };
         let _held = held(&ngx.lock);
         let p = &ngx.params;
         p.set_resource(COLOR, t.color.as_raw());
@@ -673,13 +1054,31 @@ impl Feature {
         p.set_i(INVERT_X, 0);
         p.set_i(INVERT_Y, 0);
         p.set_f(FRAME_MS, frame.frame_ms);
+        // NGX reads the matrices during the call: they live through it.
+        let matrices = guides.map(|g| (g.world_to_view, g.view_to_clip));
+        if let (Some(g), Some((to_view, to_clip))) = (guides, &matrices) {
+            p.set_resource(DIFFUSE_ALBEDO, g.diffuse.as_raw());
+            p.set_resource(SPECULAR_ALBEDO, g.specular.as_raw());
+            p.set_resource(NORMALS, g.normals.as_raw());
+            // (Packed: in the normals' alpha.)
+            p.set_resource(ROUGHNESS, std::ptr::null_mut());
+            p.set_resource(SPECULAR_HIT_DISTANCE, raw(g.hit_distance));
+            for base in RR_SUBRECT_BASES {
+                p.set_ui(base, 0);
+            }
+            p.set_ptr(WORLD_TO_VIEW, to_view.as_ptr().cast_mut().cast());
+            p.set_ptr(VIEW_TO_CLIP, to_clip.as_ptr().cast_mut().cast());
+        }
         let result = ngx
             .runtime
             .evaluate(list.as_raw(), self.handle as *mut c_void, p);
         if ngx::succeeded(result) {
             Ok(())
         } else {
-            Err(format!("NGX did not evaluate DLSS (result {result:#x})"))
+            Err(format!(
+                "NGX did not evaluate {} (result {result:#x})",
+                self.kind.name()
+            ))
         }
     }
 }
@@ -706,13 +1105,17 @@ impl Drop for Feature {
 }
 
 /// DLSS's own render size for `display` and `mode` (its optimal-settings
-/// call), for the log.
-fn optimal_size(ngx: &Ngx, display: (u32, u32), mode: Mode) -> Option<(u32, u32)> {
+/// call, of the kind's model), for the log.
+fn optimal_size(ngx: &Ngx, kind: Kind, display: (u32, u32), mode: Mode) -> Option<(u32, u32)> {
     use ngx::name::*;
     type Callback = unsafe extern "C" fn(*mut ngx::Param) -> ngx::NgxResult;
     let _held = held(&ngx.lock);
     let p = &ngx.params;
-    let callback = p.get_ptr(OPTIMAL_SETTINGS).filter(|f| !f.is_null())?;
+    let name = match kind {
+        Kind::SuperResolution => OPTIMAL_SETTINGS,
+        Kind::RayReconstruction(_) => RR_OPTIMAL_SETTINGS,
+    };
+    let callback = p.get_ptr(name).filter(|f| !f.is_null())?;
     p.set_ui(WIDTH, display.0);
     p.set_ui(HEIGHT, display.1);
     p.set_i(PERF_QUALITY, mode.perf_quality());
@@ -725,16 +1128,20 @@ fn optimal_size(ngx: &Ngx, display: (u32, u32), mode: Mode) -> Option<(u32, u32)
     Some((p.get_ui(OUT_WIDTH)?, p.get_ui(OUT_HEIGHT)?))
 }
 
-/// What DLSS holds on the card for its features and its cache, in bytes
-/// (its stats callback). The model shows in it: NVIDIA's programming guide
-/// gives about 144 MB for presets J and K at 2560x1440 on RTX 40 and 50
-/// cards, 201 MB for L, 204 MB for M.
-fn vram_bytes(ngx: &Ngx) -> Option<u64> {
+/// What the kind's model holds on the card for its features and its cache,
+/// in bytes (its stats callback). The model shows in it: NVIDIA's
+/// programming guide gives about 144 MB for presets J and K at 2560x1440 on
+/// RTX 40 and 50 cards, 201 MB for L, 204 MB for M.
+fn vram_bytes(ngx: &Ngx, kind: Kind) -> Option<u64> {
     use ngx::name::*;
     type Callback = unsafe extern "C" fn(*mut ngx::Param) -> ngx::NgxResult;
     let _held = held(&ngx.lock);
     let p = &ngx.params;
-    let callback = p.get_ptr(STATS).filter(|f| !f.is_null())?;
+    let name = match kind {
+        Kind::SuperResolution => STATS,
+        Kind::RayReconstruction(_) => RR_STATS,
+    };
+    let callback = p.get_ptr(name).filter(|f| !f.is_null())?;
     // SAFETY: NGX's callback of this signature, with its parameter object.
     let result = unsafe { std::mem::transmute::<*mut c_void, Callback>(callback)(p.0) };
     if !ngx::succeeded(result) {
@@ -762,13 +1169,32 @@ struct Textures<'a> {
     exposure: Option<&'a ID3D12Resource>,
     reactive: Option<&'a ID3D12Resource>,
     output: &'a ID3D12Resource,
+    /// Ray reconstruction's (none for super resolution).
+    guides: Option<Guides<'a>>,
+}
+
+/// Ray reconstruction's guides ([`rr`] makes them), in a state shaders read.
+pub(crate) struct Guides<'a> {
+    /// Diffuse albedo (RGB).
+    pub(crate) diffuse: &'a ID3D12Resource,
+    /// Specular albedo (RGB): the share of light the surface reflects.
+    pub(crate) specular: &'a ID3D12Resource,
+    /// Normals in RGB (in the space `world_to_view` takes to the view's),
+    /// roughness in alpha.
+    pub(crate) normals: &'a ID3D12Resource,
+    /// The reflections' hit distance, if known.
+    pub(crate) hit_distance: Option<&'a ID3D12Resource>,
+    /// Row-major, for row vectors (`v * M`).
+    pub(crate) world_to_view: [f32; 16],
+    pub(crate) view_to_clip: [f32; 16],
 }
 
 /// Records DLSS's evaluation with `feature` at this place of title list
 /// `list`, with the textures FidelityFX would have been given. It runs when
 /// the list's translation gets there; `failed` is called then if it could
 /// not (a texture that is none of the title's, or NGX's refusal). False if
-/// `list` records nothing now (not one of ours, or closed).
+/// `list` records nothing now (not one of ours, or closed). A ray
+/// reconstruction feature makes its guides first ([`rr::evaluate_in`]).
 pub fn dispatch(
     feature: &Arc<Feature>,
     list: *const c_void,
@@ -778,18 +1204,22 @@ pub fn dispatch(
 ) -> bool {
     let feature = feature.clone();
     crate::external::record(list, move |pass| {
-        if let Err(why) = evaluate_in(&feature, pass, &inputs, &frame) {
+        let done = match feature.kind {
+            Kind::SuperResolution => evaluate_in(&feature, pass, &inputs, &frame),
+            Kind::RayReconstruction(_) => rr::evaluate_in(&feature, pass, &inputs, &frame),
+        };
+        if let Err(why) = done {
             failed(why);
         }
     })
 }
 
-fn evaluate_in(
-    feature: &Arc<Feature>,
-    pass: &mut crate::external::Pass,
+/// The title's textures of `i` on `pass`'s list, in the states DLSS takes
+/// them in; no guides.
+fn textures_in<'a>(
+    pass: &mut crate::external::Pass<'a>,
     i: &Inputs,
-    frame: &Frame,
-) -> Result<(), String> {
+) -> Result<Textures<'a>, String> {
     let mut need = |texture: *const c_void, what: &str, write: bool| {
         let state = if write { WRITE } else { READ };
         pass.resource(texture, state, write)
@@ -809,14 +1239,24 @@ fn evaluate_in(
         need(i.reactive, "reactive mask", false).ok()
     };
     let output = need(i.output, "output", true)?;
-    let textures = Textures {
+    Ok(Textures {
         color,
         depth,
         motion,
         exposure,
         reactive,
         output,
-    };
+        guides: None,
+    })
+}
+
+fn evaluate_in(
+    feature: &Arc<Feature>,
+    pass: &mut crate::external::Pass,
+    i: &Inputs,
+    frame: &Frame,
+) -> Result<(), String> {
+    let textures = textures_in(pass, i)?;
     if !feature
         .said
         .swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -853,22 +1293,41 @@ fn say_first(feature: &Feature, t: &Textures, frame: &Frame) {
         motion_scale = ?frame.motion_scale,
         mode = feature.create.mode.name(),
         preset = feature.preset.name(),
+        kind = ?feature.kind,
+        guides = t.guides.is_some(),
         "DLSS: first evaluation"
     );
+    let model = match feature.kind {
+        Kind::SuperResolution => feature.preset.name(),
+        Kind::RayReconstruction(rr) => rr.name(),
+    };
     println!(
-        "dlss           upscaling {}x{} to {}x{} ({}, preset {})",
+        "dlss           {}: {}x{} to {}x{} ({}, preset {model})",
+        feature.kind.name(),
         frame.render.0,
         frame.render.1,
         feature.create.display.0,
         feature.create.display.1,
         feature.create.mode.name(),
-        feature.preset.name()
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlss_is_picked_for_rtx_40_and_later_only() {
+        let nv = 0x10de;
+        for name in ["NVIDIA GeForce RTX 5080", "NVIDIA GeForce RTX 4060 Ti", "NVIDIA GeForce RTX 4090 Laptop GPU", "NVIDIA RTX 6000 Ada Generation", "NVIDIA RTX PRO 6000 Blackwell"] {
+            assert!(dlss_class_card(nv, name), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2060", "NVIDIA GeForce GTX 1080 Ti", "NVIDIA RTX A6000"] {
+            assert!(!dlss_class_card(nv, name), "{name}");
+        }
+        assert!(!dlss_class_card(0x1002, "AMD Radeon RX 7900 XTX"));
+        assert!(!dlss_class_card(0x8086, "Intel(R) Arc(TM) A770"));
+    }
 
     #[test]
     fn modes_give_dlss_render_sizes_at_1440p() {
@@ -1036,6 +1495,7 @@ mod tests {
                 model: model.to_owned(),
                 version,
                 core: "C:/driver/_nvngx.dll".into(),
+                rr: None,
             })
         };
         let check = |switch, mode, preset, model: Option<&Path>| {
@@ -1108,6 +1568,68 @@ mod tests {
             }),
             "no NGXCore key",
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ray_reconstruction_presets_parse() {
+        assert_eq!(RrPreset::pick(None), Ok(RrPreset::Default));
+        assert_eq!(RrPreset::pick(Some(" ")), Ok(RrPreset::Default));
+        assert_eq!(RrPreset::pick(Some("D")), Ok(RrPreset::D));
+        assert_eq!(RrPreset::pick(Some("preset e")), Ok(RrPreset::E));
+        assert_eq!(RrPreset::pick(Some("default")), Ok(RrPreset::Default));
+        let why = RrPreset::pick(Some("M")).unwrap_err();
+        assert!(why.contains("VICTORY_DLSS_RR_PRESET=M"), "{why}");
+        assert_eq!(
+            [RrPreset::Default, RrPreset::D, RrPreset::E].map(RrPreset::ngx),
+            [0, 4, 5]
+        );
+        assert_eq!(
+            (
+                Kind::SuperResolution.feature(),
+                Kind::RayReconstruction(RrPreset::D).feature()
+            ),
+            (1, 13)
+        );
+    }
+
+    #[test]
+    fn ray_reconstruction_is_off_unless_asked_and_its_model_is_there() {
+        let dir = std::env::temp_dir().join(format!("victory-dlss-rr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join(RR_MODEL_FILE);
+        std::fs::write(&model, b"not a dll").unwrap();
+        let v = |_: &Path| Some(Version([310, 9, 16, 0]));
+        assert_eq!(check_rr(None, Some(&model), None, v), Ok(None));
+        assert_eq!(check_rr(Some("0"), Some(&model), None, v), Ok(None));
+        let asked = check_rr(Some("1"), Some(&dir), Some("E"), v)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            asked,
+            RrSetup {
+                model: model.clone(),
+                version: Some(Version([310, 9, 16, 0])),
+                preset: RrPreset::E,
+            }
+        );
+        let why = check_rr(Some("1"), None, None, v).unwrap_err();
+        assert!(why.contains("VICTORY_DLSS_RR_DLL is not set"), "{why}");
+        // The super resolution model is not ray reconstruction's.
+        let wrong = dir.join(MODEL_FILE);
+        std::fs::write(&wrong, b"not a dll").unwrap();
+        let why = check_rr(Some("1"), Some(&wrong), None, v).unwrap_err();
+        assert!(why.contains("only a file named nvngx_dlssd.dll"), "{why}");
+        let why = check_rr(
+            Some("1"),
+            Some(&dir.join("gone").join(RR_MODEL_FILE)),
+            None,
+            v,
+        )
+        .unwrap_err();
+        assert!(why.contains("is not there"), "{why}");
+        let why = check_rr(Some("1"), Some(&model), Some("Z"), v).unwrap_err();
+        assert!(why.contains("VICTORY_DLSS_RR_PRESET=Z"), "{why}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

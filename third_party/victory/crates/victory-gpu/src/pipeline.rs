@@ -67,6 +67,10 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// A pixel program that draws the G-buffer, noted for DLSS ray
+    /// reconstruction's guides (`crate::dlss::rr`).
+    #[cfg(windows)]
+    pub(crate) gbuffer: bool,
     /// The text of `VICTORY_DISPATCH_DUMP_NAMES` it holds (`crate::dispatchdump`).
     #[cfg(all(windows, feature = "diagnostics"))]
     pub(crate) dump: Option<u8>,
@@ -138,6 +142,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                gbuffer: stage == "pixel" && crate::dlss::rr::gbuffer_program(bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
                 dump: crate::dispatchdump::role(bytes, &full.to_hex()[..16]),
                 #[cfg(windows)]
