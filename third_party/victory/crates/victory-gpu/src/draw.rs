@@ -2023,6 +2023,22 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_RT_NORMALS {
+                        // Ours: the pool of the host BLASes' normals. (None
+                        // yet: no instance names a block, so nothing reads it.)
+                        if let Some(gpu) = crate::dxr_normals::pool_gpu_va() {
+                            // SAFETY: an open list; a pool replaced by a larger
+                            // one is retired.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {

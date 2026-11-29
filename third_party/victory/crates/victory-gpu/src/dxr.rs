@@ -159,7 +159,7 @@ impl DxrContext {
 
     /// Allocates an upload-heap buffer and copies `bytes` into it.
     /// A persistently mapped upload buffer of `size` bytes: (buffer, CPU address, GPU address).
-    fn mapped_upload(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8, u64)> {
+    pub(crate) fn mapped_upload(&self, size: u64) -> windows::core::Result<(ID3D12Resource, *mut u8, u64)> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,

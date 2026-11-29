@@ -33,6 +33,9 @@ pub struct CachedBlas {
     pub topology: u64,
     /// The last frame a top level named it or it was built or refit.
     pub used: std::sync::atomic::AtomicU64,
+    /// Its triangles' normals in the pool ([`crate::dxr_normals`]), which
+    /// its instances name; given back when it is dropped.
+    pub normals: Option<crate::dxr_normals::Block>,
 }
 
 /// Frames a BLAS the title builds (not a pre-built one it unpacked, which
@@ -240,6 +243,11 @@ pub struct DxrScene {
     inactive_blas: Option<AccelerationStructure>,
     /// Geometry uploads of the builds recorded into the open list.
     uploads: crate::dxr::UploadArena,
+    /// Whether BLAS builds fill the pool of normals and instances name their
+    /// blocks ([`crate::dxr_normals::normals_on`]).
+    pub hit_normals: bool,
+    /// The pool of the BLASes' normals (made at the first build that fills it).
+    normals: Option<crate::dxr_normals::NormalsPool>,
 }
 
 // SAFETY: D3D12 devices and resources are free-threaded; `DxrScene` is
@@ -267,7 +275,24 @@ impl DxrScene {
             empty_tlas: None,
             inactive_blas: None,
             uploads: crate::dxr::UploadArena::default(),
+            hit_normals: crate::dxr_normals::normals_on(),
+            normals: None,
         })
+    }
+
+    /// Bytes of the pool of normals and of the blocks in it, and the blocks
+    /// it had no room for.
+    pub fn normals_bytes(&self) -> (u64, u64, u64) {
+        self.normals.as_ref().map_or((0, 0, 0), |p| {
+            let (all, used) = p.bytes();
+            (all, used, p.refused)
+        })
+    }
+
+    /// The GPU address of the pool of normals (tests).
+    #[cfg(test)]
+    fn normals_gpu_va(&self) -> u64 {
+        self.normals.as_ref().map_or(0, |p| p.gpu_va())
     }
 
     /// Ensures a valid 0-instance fallback TLAS has been built on `list` so
@@ -468,6 +493,8 @@ impl DxrScene {
         let mut shape: Vec<(u32, u32)> = Vec::with_capacity(meshes.len());
         let mut real = 0usize;
         let stand_in = DecodedMesh::inactive();
+        // Each host geometry's triangle normals, in the host's geometry order.
+        let mut normals: Vec<Vec<u32>> = Vec::new();
 
         for mesh in meshes {
             let empty = mesh.vertices.is_empty() || mesh.indices.len() < 3;
@@ -478,6 +505,9 @@ impl DxrScene {
             let mesh = if empty { &stand_in } else { mesh };
             let clean = sanitized(mesh);
             let mesh = clean.as_ref().unwrap_or(mesh);
+            if self.hit_normals {
+                normals.push(crate::dxr_normals::geometry_normals(&mesh.vertices, &mesh.indices));
+            }
             real += usize::from(!inactive);
             // SAFETY: `mesh.vertices` and `mesh.indices` are plain POD slices.
             let vbytes = unsafe {
@@ -532,9 +562,15 @@ impl DxrScene {
             }
             h
         };
+        let normals = self.hit_normals.then(|| crate::dxr_normals::block_words(&normals));
         if update && refit_now() {
             if let Some(cached) = self.blases.get(&title_blas_va).filter(|b| b.shape == shape && b.topology == topology) {
                 cached.used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+                // The same triangles moved: their normals again, in place
+                // (a list in flight may read some of each, as the structure).
+                if let (Some(block), Some(words), Some(pool)) = (&cached.normals, &normals, self.normals.as_mut()) {
+                    pool.rewrite(block, words);
+                }
                 let scratch = self.dxr.update_blas(list, &geoms, &cached.as_buf)?;
                 keep.push(scratch);
                 return Ok((BuildKeepAlive { buffers: keep }, None));
@@ -548,6 +584,7 @@ impl DxrScene {
         };
         let (as_buf, scratch) = self.dxr.build_blas(list, &geoms, flags)?;
         keep.push(scratch);
+        let normals = normals.and_then(|words| self.normals.get_or_insert_with(Default::default).place(&self.dxr, &words));
         let old = self.blases.insert(
             title_blas_va,
             Arc::new(CachedBlas {
@@ -557,6 +594,7 @@ impl DxrScene {
                 shape,
                 topology,
                 used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+                normals,
             }),
         );
         Ok((BuildKeepAlive { buffers: keep }, old))
@@ -634,7 +672,14 @@ impl DxrScene {
                 transform: [[t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]], [t[8], t[9], t[10], t[11]]],
                 instance_id: inst.id_mask & 0x00ff_ffff,
                 instance_mask: if sane { (inst.id_mask >> 24) as u8 } else { 0 },
-                hit_group_offset: inst.hit_flags & 0x00ff_ffff,
+                // With the normals, the BLAS's block in the pool (inline ray
+                // queries do not use the field; the title's own value is in
+                // its instance node, which the walk reads).
+                hit_group_offset: if self.hit_normals {
+                    blas.normals.as_ref().map_or(0, |b| b.start)
+                } else {
+                    inst.hit_flags & 0x00ff_ffff
+                },
                 flags: (inst.hit_flags >> 24) as u8,
                 blas_gpu_va: blas_va,
             });
@@ -1339,7 +1384,7 @@ mod tests {
         rays[0] = ray([0.5, 0.5, 0.0]);
         rays[1] = ray([11.5, 1.5, 0.0]);
         rays[2] = ray([5.0, 5.0, 0.0]);
-        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 3, None);
 
         assert_eq!(out[0][0], 1, "ray 0 hits");
         assert_eq!(out[0][2], 2, "ray 0: the title's instance index");
@@ -1353,8 +1398,130 @@ mod tests {
         assert_eq!(out[2][0], 0, "ray 2 misses");
     }
 
+    /// The hit normals on the card: with the pool filled at the BLAS builds
+    /// and the instances naming their blocks, a traced hit looks up (as the
+    /// closest-hit lowering does) the normal of the triangle the hardware
+    /// hit, by its geometry and primitive in the host BLAS, stand-ins and
+    /// all, under a rotated instance in object space; an instance without a
+    /// block and a miss find none. A refit writes the moved triangles'
+    /// normals into the same block.
+    #[test]
+    fn a_traced_hit_reads_its_triangles_normal_from_the_pool() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some(mut scene) = DxrScene::new(&host.device) else {
+            return;
+        };
+        scene.hit_normals = true;
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+
+        let blas_va = 0x7_0000_1000u64;
+        let turned_va = 0x7_0000_2000u64;
+        let bare_va = 0x7_0000_3000u64;
+        let tlas_va = 0x7_0000_9000u64;
+        // Geometry 2: a quad at z = 5 whose second triangle is wound the
+        // other way; geometry 3: a triangle slanted in x and z.
+        let quad = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 5.0]],
+            indices: vec![0, 1, 2, 3, 1, 2],
+            opaque: true,
+        };
+        let slant = DecodedMesh {
+            vertices: vec![[20.0, 0.0, 6.0], [24.0, 0.0, 10.0], [20.0, 4.0, 6.0]],
+            indices: vec![0, 1, 2],
+            opaque: true,
+        };
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), quad.clone(), slant];
+        let (_keep_b, _) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, false).expect("blas");
+        let (_keep_s, _) = scene.build_blas_from_meshes(&list.list, turned_va, &[quad.clone()], false).expect("blas");
+        // One without a block: the switch off for its build.
+        scene.hit_normals = false;
+        let (_keep_n, _) = scene.build_blas_from_meshes(&list.list, bare_va, &[quad], false).expect("blas");
+        scene.hit_normals = true;
+        let block = scene.blases[&blas_va].normals.as_ref().map(|b| b.start).expect("a block");
+        assert!(scene.blases[&bare_va].normals.is_none());
+
+        let ident = |x: f32| [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let inst = |transform: [f32; 12], structure: u64| rtcores::Instance {
+            transform,
+            id_mask: 0x44 | (0xFF << 24),
+            hit_flags: 0x00ab_cdef,
+            structure,
+        };
+        // Instance 1: the quad alone, turned 90 degrees about y and moved to
+        // x = 100 (object z is world x): its plane is world x = 105.
+        let turned = [0.0, 0.0, 1.0, 100.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0];
+        let instances = [inst(ident(0.0), blas_va), inst(turned, turned_va), inst(ident(50.0), bare_va)];
+        let (resolved, _keep_t, _) = scene.build_tlas(&list.list, tlas_va, &instances).expect("tlas");
+        assert_eq!(resolved, 3);
+        let host_tlas_va = scene.tlas_gpu_va(tlas_va).expect("TLAS registered");
+        let pool = scene.normals_gpu_va();
+        assert_ne!(pool, 0, "the pool is made");
+
+        let ray = |o: [f32; 3], d: [f32; 3]| -> [u32; 12] {
+            let b = |x: f32| x.to_bits();
+            [b(o[0]), b(o[1]), b(o[2]), b(0.001), b(d[0]), b(d[1]), b(d[2]), b(100.0), 0, 0xFF, 0, 0]
+        };
+        let mut rays = [[0u32; 12]; 32];
+        rays[0] = ray([0.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[1] = ray([1.5, 1.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[2] = ray([21.0, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        // Into the turned quad from -x: world x = 105, object z = 5.
+        rays[3] = ray([90.0, 0.5, -0.5], [1.0, 0.0, 0.0]);
+        rays[4] = ray([50.5, 0.5, 0.0], [0.0, 0.0, 1.0]);
+        rays[5] = ray([-5.0, -5.0, 0.0], [0.0, 0.0, 1.0]);
+        let out = trace_ids(host, &mut scene, &list, host_tlas_va, &rays, 6, Some(pool));
+        let normal = |r: usize| victory_shader::emit::unpack_normal(out[r][6]);
+        let near = |r: usize, want: [f32; 3]| {
+            let n = normal(r).unwrap_or_else(|| panic!("ray {r} found a normal: {:?}", out[r]));
+            assert!(n.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "ray {r}: {n:?}, not {want:?}");
+        };
+
+        assert_eq!(out[0][0], 1, "ray 0 hits");
+        assert_eq!((out[0][7], out[0][3]), (2, 0), "geometry 2, primitive 0");
+        near(0, [0.0, 0.0, 1.0]);
+        assert_eq!((out[1][7], out[1][3]), (2, 1), "geometry 2, primitive 1");
+        near(1, [0.0, 0.0, -1.0]);
+        assert_eq!((out[2][7], out[2][3]), (3, 0), "geometry 3");
+        // (4, 0, 4) x (0, 4, 0) = (-16, 0, 16).
+        near(2, [-0.5, 0.0, 0.5]);
+        assert_eq!((out[3][0], out[3][2]), (1, 1), "the turned instance");
+        assert!((f32::from_bits(out[3][1]) - 15.0).abs() < 1e-3, "at x = 105");
+        near(3, [0.0, 0.0, 1.0]);
+        assert_eq!((out[4][0], out[4][2]), (1, 2), "the instance without a block hits");
+        assert_eq!(normal(4), None, "and finds no normal");
+        assert_eq!(out[5][0], 0, "ray 5 misses");
+        assert_eq!(normal(5), None);
+
+        // A refit with the quad's far corner raised: geometry 2's second
+        // triangle tilts, in the same block.
+        let raised = DecodedMesh {
+            vertices: vec![[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [0.0, 2.0, 5.0], [2.0, 2.0, 7.0]],
+            indices: vec![0, 1, 2, 3, 1, 2],
+            opaque: true,
+        };
+        let meshes = [DecodedMesh::default(), DecodedMesh::inactive(), raised, meshes[3].clone()];
+        let list = host.new_list().expect("list");
+        list.close();
+        list.reset();
+        let (_keep_r, displaced) = scene.build_blas_from_meshes(&list.list, blas_va, &meshes, true).expect("refit");
+        assert!(displaced.is_none(), "refit in place");
+        let again = scene.blases[&blas_va].normals.as_ref().map(|b| b.start);
+        assert_eq!(again, Some(block), "the same block");
+        let words = scene.normals.as_ref().unwrap().words(scene.blases[&blas_va].normals.as_ref().unwrap()).to_vec();
+        let n = victory_shader::emit::unpack_normal(crate::dxr_normals::block_lookup(&words, 2, 1)).unwrap();
+        // (0, -2, -2) x (-2, 0, -2) = (4, 4, -4).
+        assert!((n[0] - 1.0 / 3.0).abs() < 1e-3 && (n[1] - 1.0 / 3.0).abs() < 1e-3 && (n[2] + 1.0 / 3.0).abs() < 1e-3, "tilted: {n:?}");
+        list.close();
+        host.execute(&[&list]);
+    }
+
     /// Runs `probe_trace_ids_cs` over `rays` against `tlas` on `list` and reads
-    /// back the first `n` hit records.
+    /// back the first `n` hit records; with `normals` (the pool's address)
+    /// `probe_trace_normals_cs`, whose dword 6 is the hit's packed normal.
     fn trace_ids(
         host: &crate::host::Host,
         scene: &mut DxrScene,
@@ -1362,6 +1529,7 @@ mod tests {
         tlas: u64,
         rays: &[[u32; 12]; 32],
         n: usize,
+        normals: Option<u64>,
     ) -> Vec<[u32; 8]> {
         let rbytes = unsafe { std::slice::from_raw_parts(rays.as_ptr().cast::<u8>(), size_of_val(rays)) };
         let rbuf = scene.dxr.create_upload_buffer(rbytes).expect("ray upload");
@@ -1411,10 +1579,24 @@ mod tests {
             scene.dxr.device5.CreateShaderResourceView(&rbuf, Some(&rays_srv), slot(1));
             scene.dxr.device5.CreateUnorderedAccessView(&hbuf, None, Some(&hits_uav), slot(2));
         }
+        // With the normals: the pool as the one root SRV.
+        let pool_param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(victory_shader::emit::SLOT_RT_NORMALS),
+                    RegisterSpace: victory_shader::emit::ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        };
         let rs_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
                 Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: u32::from(normals.is_some()),
+                    pParameters: if normals.is_some() { &pool_param } else { std::ptr::null() },
                     Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
                     ..Default::default()
                 },
@@ -1425,7 +1607,11 @@ mod tests {
         let blob = blob.expect("rs blob");
         let rs_bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
         let rs: ID3D12RootSignature = unsafe { scene.dxr.device5.CreateRootSignature(0, rs_bytes) }.expect("rs");
-        let cs_bytes = victory_shader::emit::rayquery::probe_trace_ids_cs();
+        let cs_bytes = if normals.is_some() {
+            victory_shader::emit::rayquery::probe_trace_normals_cs()
+        } else {
+            victory_shader::emit::rayquery::probe_trace_ids_cs()
+        };
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: unsafe { std::mem::transmute_copy(&rs) },
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs_bytes.as_ptr().cast(), BytecodeLength: cs_bytes.len() },
@@ -1447,6 +1633,9 @@ mod tests {
         unsafe {
             list.list.SetDescriptorHeaps(&[Some(heap)]);
             list.list.SetComputeRootSignature(&rs);
+            if let Some(pool) = normals {
+                list.list.SetComputeRootShaderResourceView(0, pool);
+            }
             list.list.SetPipelineState(&pso);
             list.list.Dispatch(1, 1, 1);
             list.list.ResourceBarrier(&[to_copy]);

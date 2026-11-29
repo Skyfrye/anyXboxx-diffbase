@@ -1044,6 +1044,14 @@ impl State {
                 all >> 20,
                 statics >> 20
             );
+            if scene.hit_normals {
+                let (pool, used, refused) = scene.normals_bytes();
+                tracing::info!(
+                    "host BLAS normals: a pool of {} MB, {:.1} MB in blocks, {refused} BLASes found no room",
+                    pool >> 20,
+                    used as f64 / 1048576.0
+                );
+            }
         }
         let ms = |slot: usize| TIMES[slot].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6 / frames;
         tracing::info!(

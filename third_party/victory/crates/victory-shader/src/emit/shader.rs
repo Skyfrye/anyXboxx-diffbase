@@ -49,6 +49,19 @@ pub fn is_tlas_slot(slot: u8) -> bool {
 /// written by hardware `RayQuery` closest-hit lowering and read by the shader's
 /// console BVH metadata loads through `SLOT_MEMORY` at `SYNTH_HIT_BASE_VA`.
 pub const SLOT_RT_HITS: u8 = 250;
+/// The root SRV `t<SLOT_RT_NORMALS>` in [`ROOT_CBV_SPACE`]: the host's pool of
+/// per-triangle normals of its BLASes for the closest-hit lowering
+/// (`VICTORY_RT_CORES_HIT_NORMALS`), a raw buffer of blocks, one a BLAS, in
+/// units of [`RT_NORMALS_UNIT`] bytes. A hit's block is at the unit its
+/// instance's `InstanceContributionToHitGroupIndex` names (0: none; inline
+/// ray queries do not use the field). A block (dwords): `G` the geometry
+/// count; `G + 1` starts (dwords from the block's start) of each geometry's
+/// normals, the last the end; then one packed normal a triangle
+/// ([`crate::emit::pack_normal`], 0: none) in the host BLAS's geometry and
+/// primitive order.
+pub const SLOT_RT_NORMALS: u8 = 243;
+/// Bytes of one unit of the [`SLOT_RT_NORMALS`] pool.
+pub const RT_NORMALS_UNIT: u32 = 16;
 /// The title address of the window the closest-hit lowering's synthetic
 /// nodes lie in (`SLOT_RT_HITS`'s buffer, mapped there in title memory's
 /// directory): the last 16 MiB the directory covers.

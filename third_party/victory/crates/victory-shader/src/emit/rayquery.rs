@@ -28,6 +28,7 @@ pub mod op {
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
     pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX: u32 = 215;
 }
 
 /// D3D12 `RAY_FLAG` constants used by `TraceRayInline`.
@@ -153,6 +154,54 @@ impl Shader {
             &[query, elem],
         )
     }
+
+    /// The packed normal of a committed hit from the host's pool of BLAS
+    /// normals (root SRV [`super::SLOT_RT_NORMALS`]; its layout there):
+    /// `block` the hit's `InstanceContributionToHitGroupIndex`, `geometry` and
+    /// `primitive` its indices. Begun in `from`; returns the block it ends in
+    /// and the packed normal, 0 when the instance has no block or the
+    /// indices lie past it (nothing read then).
+    pub fn hit_normal_lookup(&mut self, from: usize, block: V, geometry: V, primitive: V) -> (usize, V) {
+        use super::bitcode::Ty;
+        let pool = self.root_srv_handle(super::SLOT_RT_NORMALS);
+        let i32t: Ty = self.t.i32;
+        let ret = self.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let undef = self.m.undef(i32t);
+        let align4 = self.m.i32(4);
+        let (mask_x, mask_xy) = (self.m.i8(0x1), self.m.i8(0x3));
+        let (k0, k2, k4) = (self.m.i32(0), self.m.i32(2), self.m.i32(4));
+        let unit_shift = self.m.i32(super::RT_NORMALS_UNIT.trailing_zeros());
+        let (count_blk, starts_blk, read_blk, end) =
+            (self.m.new_block(), self.m.new_block(), self.m.new_block(), self.m.new_block());
+        let has = self.m.cmp(from, super::bitcode::pred::NE, block, k0);
+        self.m.terminate(from, Term::CondBr(has, count_blk, end));
+        // The geometry count.
+        let base = self.m.bin(count_blk, Bin::Shl, block, unit_shift);
+        let got = self.op(count_blk, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[pool, base, undef, mask_x, align4]);
+        let count = self.m.extract(count_blk, got, 0);
+        let known = self.m.cmp(count_blk, super::bitcode::pred::IULT, geometry, count);
+        self.m.terminate(count_blk, Term::CondBr(known, starts_blk, end));
+        // The geometry's start and the next one's.
+        let g4 = self.m.bin(starts_blk, Bin::Shl, geometry, k2);
+        let at = self.m.bin(starts_blk, Bin::Add, base, g4);
+        let at = self.m.bin(starts_blk, Bin::Add, at, k4);
+        let got = self.op(starts_blk, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[pool, at, undef, mask_xy, align4]);
+        let start = self.m.extract(starts_blk, got, 0);
+        let next = self.m.extract(starts_blk, got, 1);
+        let span = self.m.bin(starts_blk, Bin::Sub, next, start);
+        let inside = self.m.cmp(starts_blk, super::bitcode::pred::IULT, primitive, span);
+        self.m.terminate(starts_blk, Term::CondBr(inside, read_blk, end));
+        // The triangle's.
+        let word = self.m.bin(read_blk, Bin::Add, start, primitive);
+        let word = self.m.bin(read_blk, Bin::Shl, word, k2);
+        let at = self.m.bin(read_blk, Bin::Add, base, word);
+        let got = self.op(read_blk, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[pool, at, undef, mask_x, align4]);
+        let packed = self.m.extract(read_blk, got, 0);
+        self.m.terminate(read_blk, Term::Br(end));
+        let out = self.m.phi(end, i32t);
+        self.m.set_phi(out, vec![(k0, from), (k0, count_blk), (k0, starts_blk), (packed, read_blk)]);
+        (end, out)
+    }
 }
 
 /// Emits a standalone SM 6.6 hardware `RayQuery` compute shader (`cs_6_6`,
@@ -165,17 +214,25 @@ impl Shader {
 /// - slot 2: raw UAV (`RWByteAddressBuffer`) of 32-byte hit records per thread:
 ///   `[status_u32, t_f32, instance_id_u32, primitive_idx_u32, bary_u_f32, bary_v_f32, front_face_u32, geometry_idx_u32]`
 pub fn probe_trace_cs() -> Vec<u8> {
-    probe_cs(false)
+    probe_cs(false, false)
 }
 
 /// [`probe_trace_cs`] with the instance's index in the TLAS
 /// (`CommittedInstanceIndex`) in the place of its `InstanceID`:
 /// `[status, t, instance_index, primitive_idx, bary_u, bary_v, front_face, geometry_idx]`.
 pub fn probe_trace_ids_cs() -> Vec<u8> {
-    probe_cs(true)
+    probe_cs(true, false)
 }
 
-fn probe_cs(instance_index: bool) -> Vec<u8> {
+/// [`probe_trace_ids_cs`] that also looks the hit's normal up as the
+/// closest-hit lowering does ([`Shader::hit_normal_lookup`], the pool at root
+/// SRV [`super::SLOT_RT_NORMALS`], the only root parameter):
+/// `[status, t, instance_index, primitive_idx, bary_u, bary_v, packed_normal, geometry_idx]`.
+pub fn probe_trace_normals_cs() -> Vec<u8> {
+    probe_cs(true, true)
+}
+
+fn probe_cs(instance_index: bool, normals: bool) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.threads = Some([32, 1, 1]);
 
@@ -254,6 +311,14 @@ fn probe_cs(instance_index: bool) -> Vec<u8> {
     let front = s.m.cast(done, Cast::ZExt, front_i1, i32t);
     let geom_idx = s.ray_query_state_i32(done, op::COMMITTED_GEOMETRY_INDEX, q);
 
+    let (done, front) = if normals {
+        let contribution = s.ray_query_state_i32(done, op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
+        let hit = s.m.cmp(done, super::bitcode::pred::EQ, status, c1);
+        let block = s.m.select(done, hit, contribution, c0);
+        s.hit_normal_lookup(done, block, geom_idx, prim_idx)
+    } else {
+        (done, front)
+    };
     let hit_off0 = s.m.bin(done, Bin::Mul, tid, c32);
     let hit_off1 = s.m.bin(done, Bin::Add, hit_off0, c16);
     let void = s.t.void;

@@ -530,6 +530,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_RT_NORMALS
                             // The host's TLAS: bound as a root SRV
                             // (`draw.rs`), never as a one-view table.
                             || victory_shader::emit::is_tlas_slot(slot)

@@ -53,6 +53,7 @@ pub mod dxgi;
 pub mod dxr;
 #[cfg(windows)]
 pub mod dxr_geom;
+pub mod dxr_normals;
 #[cfg(windows)]
 pub mod dxr_scene;
 #[cfg(windows)]

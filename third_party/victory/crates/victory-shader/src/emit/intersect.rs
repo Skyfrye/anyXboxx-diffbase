@@ -173,9 +173,66 @@ pub fn hit_face() -> u8 {
     }
 }
 
+/// Whether the closest-hit lowering gives the walk the hit triangle's real
+/// plane (`VICTORY_RT_CORES_HIT_NORMALS`, on unless `=0`): the three vertices
+/// it writes lie in the plane of the host BLAS's triangle (its normal from
+/// the host's pool, [`SLOT_RT_NORMALS`]), turned to the face the walk is told
+/// ([`hit_face`]), instead of facing the ray. Facing the ray, the program's
+/// geometric normal at every hit was the ray turned round: the screen probes
+/// read their light along it, behind the surface, and left dark blots on
+/// walls and doors (runs pc72 and pe74, 2026-11-29). Without a normal for a
+/// hit (no block in the pool) the vertices face the ray, as before.
+///
+/// [`SLOT_RT_NORMALS`]: crate::emit::SLOT_RT_NORMALS
+pub fn hit_normals() -> bool {
+    #[cfg(test)]
+    if FORCE_SWITCHES.get() {
+        return FORCE_NORMALS.get();
+    }
+    std::env::var_os("VICTORY_RT_CORES_HIT_NORMALS").is_none_or(|v| v != "0")
+}
+
+/// A triangle normal (any length) packed for the pool of
+/// [`SLOT_RT_NORMALS`](crate::emit::SLOT_RT_NORMALS): octahedral, x in the
+/// low 16 bits and y in the high, each a signed 16-bit fraction of 32767.
+/// 0 means none (a degenerate, not finite or inactive triangle); the one
+/// direction that would pack to 0, `+z`, packs to 1 (1/32767 off).
+pub fn pack_normal(n: [f32; 3]) -> u32 {
+    let s = n[0].abs() + n[1].abs() + n[2].abs();
+    if !s.is_finite() || s < 1e-30 {
+        return 0;
+    }
+    let (mut x, mut y, z) = (n[0] / s, n[1] / s, n[2] / s);
+    if z < 0.0 {
+        let (ox, oy) = (x, y);
+        x = (1.0 - oy.abs()).copysign(ox);
+        y = (1.0 - ox.abs()).copysign(oy);
+    }
+    let q = |c: f32| (c * 32767.0).round().clamp(-32767.0, 32767.0) as i16 as u16 as u32;
+    match q(x) | q(y) << 16 {
+        0 => 1,
+        w => w,
+    }
+}
+
+/// [`pack_normal`] undone as the closest-hit lowering does: the direction,
+/// its components' magnitudes summing to 1; `None` for 0.
+pub fn unpack_normal(w: u32) -> Option<[f32; 3]> {
+    if w == 0 {
+        return None;
+    }
+    let x = f32::from(w as u16 as i16) * (1.0 / 32767.0);
+    let y = f32::from((w >> 16) as u16 as i16) * (1.0 / 32767.0);
+    let z = 1.0 - x.abs() - y.abs();
+    if z < 0.0 {
+        return Some([(1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y), z]);
+    }
+    Some([x, y, z])
+}
+
 /// The diagnostics switches of the closest-hit lowering, for the cache key.
 pub fn hit_diag_key() -> Vec<u8> {
-    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha(), hit_face()];
+    let mut k = vec![u8::from(hit_discard()), u8::from(hit_first()), hit_alpha(), hit_face(), u8::from(hit_normals())];
     k.extend_from_slice(&hit_tmax().unwrap_or(-1.0).to_le_bytes());
     k
 }
@@ -225,6 +282,8 @@ thread_local! {
     pub(in crate::emit) static FORCE_SWITCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// With [`FORCE_SWITCHES`]: the tests' stand-in for [`hit_headers`].
     pub(in crate::emit) static FORCE_HEADERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With [`FORCE_SWITCHES`]: the tests' stand-in for [`hit_normals`].
+    pub(in crate::emit) static FORCE_NORMALS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1072,7 +1131,20 @@ impl<'a> Lower<'a> {
         let came_back = self.s.m.cmp(b, pred::NE, before, invalid);
         let child0 = self.s.m.select(b, came_back, before, inst_ptr);
         let child1 = self.s.m.select(b, came_back, inst_ptr, invalid);
-        self.s.m.terminate(b, Term::Br(join));
+        // The hit triangle's normal, from the host's pool (0: none), for the
+        // vertices the walk's triangle test writes ([`hit_normals`]). Kept
+        // in a variable of the lane's as the slot is: the walk tests the
+        // triangle of the last trace.
+        let normal_var = self.s.m.private_global("rt_hits_normal", k0);
+        let store_end = if hit_normals() {
+            let block = self.s.ray_query_state_i32(b, rq_op::COMMITTED_INSTANCE_CONTRIBUTION_TO_HIT_GROUP_INDEX, q);
+            let (end, packed) = self.s.hit_normal_lookup(b, block, geom_idx, prim_idx);
+            self.s.m.store(end, normal_var, packed);
+            end
+        } else {
+            b
+        };
+        self.s.m.terminate(store_end, Term::Br(join));
 
         // 2) The window's BLAS root: this lane's triangle.
         let tri_ptr = self.s.m.bin(root_blk, Bin::Shl, slot, k3);
@@ -1088,7 +1160,8 @@ impl<'a> Lower<'a> {
         let v_num_l = self.s.m.extract(b, loaded, 2);
         let flip_l = self.s.m.bin(b, Bin::And, t_num_l, sign_bit);
         let den = self.s.m.bin(b, Bin::Or, flip_l, f1_bits);
-        let vertices = self.bvh_facing_vertices(b, ray, t_num_l, u_num_l, v_num_l, flip_l);
+        let plane = hit_normals().then(|| self.s.m.load(b, normal_var));
+        let vertices = self.bvh_facing_vertices(b, ray, t_num_l, u_num_l, v_num_l, flip_l, plane);
         let o0 = slot_byte;
         let o16 = at(self, b, 16);
         let o32 = at(self, b, 32);
@@ -1101,7 +1174,7 @@ impl<'a> Lower<'a> {
         self.cur = join;
         let outs: [(usize, [V; 4]); 9] = [
             (done_blk, [before, invalid, invalid, invalid]),
-            (store_hit, [child0, child1, invalid, invalid]),
+            (store_end, [child0, child1, invalid, invalid]),
             (after_trace, [invalid; 4]),
             (root_blk, [tri_ptr, invalid, invalid, invalid]),
             (tri_end, [t_num_l, den, u_num_l, v_num_l]),
@@ -1130,7 +1203,15 @@ impl<'a> Lower<'a> {
     /// (`0`: positive, a front face): the program's normal from them then
     /// faces the ray after its own facing flip. `t`, `u`, `v` are the cached
     /// bits, sign-flipped by `flip`. Emitted into block `b` (left current).
-    fn bvh_facing_vertices(&mut self, b: usize, ray: &Ray, t: V, u: V, v: V, flip: V) -> [V; 9] {
+    ///
+    /// With `plane`, a packed normal ([`pack_normal`]; 0: none) of the hit
+    /// triangle in the operands' object space (the host BLAS's, which the
+    /// title's instance node takes the ray into): the triangle lies in that
+    /// plane instead, the normal turned to the ray's side (`n . d > 0` as `d`)
+    /// so the winding gives the same face as before and the program's normal
+    /// is the surface's on the side the walk is told.
+    #[allow(clippy::too_many_arguments)]
+    fn bvh_facing_vertices(&mut self, b: usize, ray: &Ray, t: V, u: V, v: V, flip: V, plane: Option<V>) -> [V; 9] {
         self.cur = b;
         let f32t = self.s.t.f32;
         let i32t = self.s.t.i32;
@@ -1165,6 +1246,61 @@ impl<'a> Lower<'a> {
                 self.s.m.select(b, usable, x, fallback[c])
             });
             d
+        };
+        // The triangle's plane in the place of the ray's (its normal at the
+        // same size: the components' magnitudes sum to 1).
+        let d = match plane {
+            Some(packed) => {
+                let i32t = self.s.t.i32;
+                let k0 = self.s.m.i32(0);
+                let k16 = self.s.m.i32(16);
+                let sign = self.s.m.i32(0x8000_0000);
+                let has = self.s.m.cmp(b, pred::NE, packed, k0);
+                let lo = self.s.m.bin(b, Bin::Shl, packed, k16);
+                let lo = self.s.m.bin(b, Bin::AShr, lo, k16);
+                let hi = self.s.m.bin(b, Bin::AShr, packed, k16);
+                let frac = self.s.m.f32((1.0f32 / 32767.0).to_bits());
+                let one = self.s.m.f32(1.0f32.to_bits());
+                let fzero = self.s.m.f32(0.0f32.to_bits());
+                let x = self.s.m.cast(b, Cast::SiToFp, lo, f32t);
+                let x = fmul(self, x, frac);
+                let y = self.s.m.cast(b, Cast::SiToFp, hi, f32t);
+                let y = fmul(self, y, frac);
+                self.cur = b;
+                let (ax, ay) = (self.unary(6, x), self.unary(6, y));
+                let z = self.s.m.bin(b, Bin::Sub, one, ax);
+                let z = self.s.m.bin(b, Bin::Sub, z, ay);
+                // Below the equator: folded back (`(1 - |y|, 1 - |x|)` with
+                // the signs of `x` and `y`).
+                let folded = self.s.m.cmp(b, pred::OLT, z, fzero);
+                let with_sign = |l: &mut Self, mag: V, of: V| {
+                    let m = l.s.m.cast(b, Cast::Bitcast, mag, i32t);
+                    let o = l.s.m.cast(b, Cast::Bitcast, of, i32t);
+                    let o = l.s.m.bin(b, Bin::And, o, sign);
+                    let m = l.s.m.bin(b, Bin::Or, m, o);
+                    l.s.m.cast(b, Cast::Bitcast, m, f32t)
+                };
+                let fx = self.s.m.bin(b, Bin::Sub, one, ay);
+                let fx = with_sign(self, fx, x);
+                let fy = self.s.m.bin(b, Bin::Sub, one, ax);
+                let fy = with_sign(self, fy, y);
+                let n = [self.s.m.select(b, folded, fx, x), self.s.m.select(b, folded, fy, y), z];
+                // Turned to the ray's side.
+                let p0 = fmul(self, n[0], d[0]);
+                let p1 = fmul(self, n[1], d[1]);
+                let p2 = fmul(self, n[2], d[2]);
+                let dot = self.s.m.bin(b, Bin::Add, p0, p1);
+                let dot = self.s.m.bin(b, Bin::Add, dot, p2);
+                let away = self.s.m.cmp(b, pred::OLT, dot, fzero);
+                let turn = self.s.m.select(b, away, sign, k0);
+                std::array::from_fn(|c| {
+                    let bits = self.s.m.cast(b, Cast::Bitcast, n[c], i32t);
+                    let bits = self.s.m.bin(b, Bin::Xor, bits, turn);
+                    let m = self.s.m.cast(b, Cast::Bitcast, bits, f32t);
+                    self.s.m.select(b, has, m, d[c])
+                })
+            }
+            None => d,
         };
         // (The hit point still from the ray as the program has it.)
         let dir = ray.direction;
