@@ -57,6 +57,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: an internal global the program writes (a thread's own
+    /// variable, HLSL's `static`), not a constant.
+    mutable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -362,8 +365,22 @@ impl Module {
             ptr,
             space,
             init: None,
+            mutable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// An internal global of each thread's own (HLSL's `static`), starting
+    /// at the constant `init` in every invocation.
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        if let Some(n) = self.globals.iter().position(|g| g.mutable && g.name == name) {
+            return V::Global(n as u32);
+        }
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].mutable = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -627,7 +644,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.mutable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

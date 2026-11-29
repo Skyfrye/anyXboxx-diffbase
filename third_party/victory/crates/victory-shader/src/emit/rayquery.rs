@@ -165,6 +165,17 @@ impl Shader {
 /// - slot 2: raw UAV (`RWByteAddressBuffer`) of 32-byte hit records per thread:
 ///   `[status_u32, t_f32, instance_id_u32, primitive_idx_u32, bary_u_f32, bary_v_f32, front_face_u32, geometry_idx_u32]`
 pub fn probe_trace_cs() -> Vec<u8> {
+    probe_cs(false)
+}
+
+/// [`probe_trace_cs`] with the instance's index in the TLAS
+/// (`CommittedInstanceIndex`) in the place of its `InstanceID`:
+/// `[status, t, instance_index, primitive_idx, bary_u, bary_v, front_face, geometry_idx]`.
+pub fn probe_trace_ids_cs() -> Vec<u8> {
+    probe_cs(true)
+}
+
+fn probe_cs(instance_index: bool) -> Vec<u8> {
     let mut s = Shader::new(false);
     s.threads = Some([32, 1, 1]);
 
@@ -232,7 +243,8 @@ pub fn probe_trace_cs() -> Vec<u8> {
     let status = s.ray_query_state_i32(done, op::COMMITTED_STATUS, q);
     let ray_t_f = s.ray_query_state_f32(done, op::COMMITTED_RAY_T, q);
     let ray_t = s.m.cast(done, Cast::Bitcast, ray_t_f, i32t);
-    let inst_id = s.ray_query_state_i32(done, op::COMMITTED_INSTANCE_ID, q);
+    let which = if instance_index { op::COMMITTED_INSTANCE_INDEX } else { op::COMMITTED_INSTANCE_ID };
+    let inst_id = s.ray_query_state_i32(done, which, q);
     let prim_idx = s.ray_query_state_i32(done, op::COMMITTED_PRIMITIVE_INDEX, q);
     let bary_u_f = s.ray_query_barycentric(done, q, 0);
     let bary_v_f = s.ray_query_barycentric(done, q, 1);

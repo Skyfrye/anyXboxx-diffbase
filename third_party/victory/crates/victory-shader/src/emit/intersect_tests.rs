@@ -670,6 +670,25 @@ fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     }
 }
 
+/// The closest-hit hardware lowering of the 64-bit node test lowers and
+/// validates, and binds the TLAS and the hit window; the 32-bit form keeps
+/// the emulated test.
+#[test]
+fn the_closest_hit_lowering_validates_and_binds_the_hit_window() {
+    use super::lower::intersect::{FORCE_SWITCHES, RayQueryMode, ray_query_mode};
+    FORCE_SWITCHES.set(true);
+    ray_query_mode(RayQueryMode::ClosestHit);
+    let wide = build(true, WHOLE);
+    let narrow = build(false, WHOLE);
+    ray_query_mode(RayQueryMode::ShadowsOnly);
+    FORCE_SWITCHES.set(false);
+    let (shader, _) = wide.expect("the 64-bit form lowers");
+    assert!(shader.root_srvs.contains(&super::SLOT_TLAS), "binds the TLAS");
+    assert!(shader.root_uavs.contains(&super::SLOT_RT_HITS), "binds the hit window");
+    let (shader, _) = narrow.expect("the 32-bit form lowers");
+    assert!(!shader.root_uavs.contains(&super::SLOT_RT_HITS), "the 32-bit form is emulated");
+}
+
 #[test]
 fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
     // Triangle return mode 0 (bit 24 of dword 3 clear): the last two
