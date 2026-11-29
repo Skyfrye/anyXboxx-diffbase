@@ -3934,6 +3934,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // What a slot read there is gone. (With no length, its first block: the
     // kernel then refuses to be asked about the rest, which tells the slots
     // there, `crate::descriptor::host::HostHeap::texture_slots_moved`.)
+    crate::shadow::write_combined_freed(at, len);
     crate::pagegen::readdressed(at, len.max(1));
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

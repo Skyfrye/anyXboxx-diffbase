@@ -10368,6 +10368,9 @@ impl Meter {
             spans::line(frames);
             crate::shadow::back_line(frames);
             split_line(frames);
+            if let Some(mb) = crate::shadow::wc_left_mb(frames) {
+                tracing::info!("write-combined title memory, per frame: {mb:.1} MB declared written by shaders left on the card (VICTORY_WC_NO_BACK)");
+            }
             {
                 let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 if passes + compares > 0.0 {
